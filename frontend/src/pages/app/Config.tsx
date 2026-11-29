@@ -27,6 +27,7 @@ import { settingsQuery } from "../../queries";
 import { useAction } from "../../lib/useAction";
 import { fleetSnapshotsBeforeUpdate } from "../../lib/backupPolicy";
 import { control } from "../../components/Field";
+import { ManifestUpdate } from "../../components/ManifestUpdate";
 
 const POLICY: Record<SpecDraft["updatePolicy"], string> = {
   manual: "Manual — you update when you choose",
@@ -281,7 +282,7 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
           <Row label="Reads">
             {access.reads.length ? access.reads.join(" and ") : <Dim>nothing beyond its own</Dim>}
           </Row>
-          {access.posts && <Row label="Posts">into chat, in the rooms fog's bot is in, as itself</Row>}
+          {access.notifies && <Row label="Notifies">the household's people, where each asked to be reached</Row>}
           {access.apps.length > 0 && (
             <Row label="Connected to">
               {access.apps.join(", ")}
@@ -332,8 +333,11 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
     <div className="min-w-0">
       {saved && <p className="pb-2 text-sm font-medium text-accent">✓ {saved}</p>}
 
-      {shown.map((s, i) => (
-        <section key={s.id} id={s.id} className={i === 0 ? "" : "mt-9"}>
+      <ManifestUpdate name={name} isGit={isGit} dirty={dirty}
+        onSaved={async (message) => { await onSaved(); setOpen(null); flashSaved(message); }} />
+
+      {shown.map((s) => (
+        <section key={s.id} id={s.id} className="mt-9">
           <SectionHead
             title={s.title}
             right={s.editor && (
@@ -481,9 +485,10 @@ function tidy(d: SpecDraft): SpecDraft {
 
 // accessOf splits a draft's uses into what it reads from Fog, what it may
 // do through Fog, and the apps it is connected to.
-function accessOf(uses: string): { reads: string[]; posts: boolean; apps: string[] } {
+function accessOf(uses: string): { reads: string[]; notifies: boolean; apps: string[] } {
   const list = uses.split(",").map((u) => u.trim()).filter(Boolean);
-  const reads = [list.includes("events") && "the event stream", list.includes("home") && "the home view"]
+  const reads = [list.includes("events") && "the event stream", list.includes("home") && "the home view", list.includes("drive") && "Drive's file names, for you"]
     .filter((r): r is string => !!r);
-  return { reads, posts: list.includes("chat"), apps: list.filter((u) => u !== "events" && u !== "home" && u !== "chat") };
+  const grants = ["events", "home", "drive", "notify"];
+  return { reads, notifies: list.includes("notify"), apps: list.filter((u) => !grants.includes(u)) };
 }

@@ -6,19 +6,20 @@
 
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { get, type IssuesResponse, type OffsiteTargetsResponse, type PeopleDirectory } from "../../api";
+import { get, type OffsiteTargetsResponse } from "../../api";
 import { ButtonLink } from "../../components/Button";
 import PageHeader from "../../components/PageHeader";
 import { Section, StatusLine } from "../../components/Section";
 import { RowItem, RowList } from "../../components/SettingRow";
 import { formatBytes } from "../../lib/format";
+import { plainLine } from "../../lib/plainLine";
 import { paths } from "../../lib/paths";
 import { SETTINGS_AREAS, type SettingsAreaId, type SettingsTo } from "../../lib/settings";
 import { Dot } from "../app/cockpit";
 import { useDependencies } from "./ContainerFacts";
 import { useDomainStatus } from "./Domain";
 import { offsiteKey } from "./Offsite";
-import { backupsStatusQuery, mcpTokensQuery, settingsQuery, systemQuery, tunnelQuery, vpnQuery } from "../../queries";
+import { backupsStatusQuery, issuesQuery, mcpTokensQuery, peopleQuery, settingsQuery, systemQuery, tunnelQuery, vpnQuery } from "../../queries";
 
 export default function Overview() {
   const rows = useRows();
@@ -66,7 +67,7 @@ function useRows(): Row[] {
   const settings = useQuery(settingsQuery);
   const offsite = useQuery({ queryKey: offsiteKey, queryFn: () => get<OffsiteTargetsResponse>("/api/offsite/targets") });
   const backups = useQuery({ ...backupsStatusQuery, refetchInterval: 60_000 });
-  const people = useQuery({ queryKey: ["people"], queryFn: () => get<PeopleDirectory>("/api/people") });
+  const people = useQuery(peopleQuery);
   const tokens = useQuery(mcpTokensQuery);
 
   const rows: Row[] = [];
@@ -115,9 +116,10 @@ function useRows(): Row[] {
     const failing = !!st && !st.running && !!(st.lastError || st.installError);
     rows.push({
       area: "network", name: "Cloudflare Tunnel", role: "Reach from outside without opening ports",
-      tone: !st ? "unknown" : st.running ? "ok" : failing ? "warn" : "idle",
+      tone: !st ? "unknown" : st.waitingForInternet ? "warn" : st.running ? "ok" : failing ? "warn" : "idle",
       status: !st
         ? tunnel.isError ? "status unavailable" : "checking…"
+        : st.waitingForInternet ? "waiting for the Internet"
         : st.running ? `running${st.restarts ? ` · ${st.restarts} restarts` : ""}`
           : failing ? "failing" : st.tokenConfigured ? "stopped" : "not set up",
       to: paths.settings("network/tunnel"),
@@ -232,11 +234,7 @@ function useRows(): Row[] {
 // Settings page, and anything on the cards below that is amber. Quiet when
 // there is nothing — a page that always shouts is a page nobody reads.
 function AttentionSection({ rows }: { rows: Row[] }) {
-  const issues = useQuery({
-    queryKey: ["issues", "open"],
-    queryFn: () => get<IssuesResponse>("/api/issues?status=open"),
-    refetchInterval: 15_000,
-  });
+  const issues = useQuery({ ...issuesQuery("open"), refetchInterval: 15_000 });
   const fixes = (issues.data?.issues ?? []).filter((i) => i.fixUrl?.startsWith("/settings"));
   // An amber card row that an issue already speaks for would say it twice.
   const covered = new Set(fixes.map((i) => i.fixUrl!.split("#")[0]));
@@ -253,7 +251,7 @@ function AttentionSection({ rows }: { rows: Row[] }) {
           <RowItem
             key={`issue-${i.id}`}
             title={<span className="flex items-center gap-2"><Dot tone={i.severity === "info" ? "off" : "warn"} />{i.title}</span>}
-            meta={i.fix || i.detail}
+            meta={plainLine(i.fix || i.detail || "")}
             actions={<ButtonLink size="sm" to={i.fixUrl!}>Fix</ButtonLink>}
           />
         ))}

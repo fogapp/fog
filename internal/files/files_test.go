@@ -16,15 +16,17 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
+	"gitea.lan/matthew/fog/internal/chunkstore"
 	"gitea.lan/matthew/fog/internal/jobs"
+	fogstore "gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
@@ -490,6 +492,27 @@ func TestTrashRoundTrip(t *testing.T) {
 
 // Deleting an app with its data trashes its own folder in Drive, and only
 // that; an app that never had one deletes without complaint.
+// A trashed entry whose receipt can't be written goes back where it was:
+// without the receipt nothing could list or restore it. Not parallel: it
+// swaps a package seam.
+func TestTrashPutsBackWithoutReceipt(t *testing.T) {
+	m := newManager(t)
+	write(t, m, "keep.txt", "x")
+	m.Walk(context.Background())
+	real := writeTrashReceipt
+	writeTrashReceipt = func(*os.Root, string, TrashItem) error { return errors.New("disk full") }
+	t.Cleanup(func() { writeTrashReceipt = real })
+	if _, err := m.Trash([]string{"keep.txt"}); err == nil {
+		t.Fatal("trash succeeded without a receipt")
+	}
+	if _, err := m.Stat("keep.txt"); err != nil {
+		t.Errorf("the entry was not put back: %v", err)
+	}
+	if listed, _ := m.ListTrash(); len(listed) != 0 {
+		t.Errorf("trash = %+v, want empty", listed)
+	}
+}
+
 func TestTrashAppFolder(t *testing.T) {
 	t.Parallel()
 
@@ -684,21 +707,16 @@ func mustRoot(t *testing.T, m *Manager) *os.Root {
 	return r
 }
 
-func inode(t *testing.T, p string) uint64 {
-	t.Helper()
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return st.Sys().(*syscall.Stat_t).Ino
-}
-
-func TestSnapshotsLinkUnchangedFiles(t *testing.T) {
+// Night after night: a file unchanged since the snapshot before is carried
+// over without being read, a changed or new one is stored, and a deleted
+// one stays in the nights that had it. An older night lists, opens and
+// restores as it was; history thins by the policy apps' backups follow and
+// never to nothing.
+func TestSnapshotsCarryUnchangedFilesOver(t *testing.T) {
 	t.Parallel()
 
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, cs, _ := storeManager(t)
+	ctx := context.Background()
 	write(t, m, "docs/a.txt", "aaaa")
 	write(t, m, "docs/b.txt", "bb")
 	write(t, m, "skip/secret.txt", "s")
@@ -708,59 +726,68 @@ func TestSnapshotsLinkUnchangedFiles(t *testing.T) {
 	}
 
 	p := jobs.NewProgress()
-	first, err := m.RunSnapshot(context.Background(), p)
+	first, err := m.RunSnapshot(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Mode != "links" || first.Files != 3 || first.Bytes != 7 || first.NewBytes != 7 {
+	if first.Mode != ModeStore || first.Files != 3 || first.Bytes != 7 || first.NewBytes == 0 {
 		t.Fatalf("first = %+v", first)
 	}
-	if _, err := os.Stat(filepath.Join(first.Path, "skip")); err == nil {
-		t.Error("excluded folder was backed up")
-	}
-	if _, err := os.Readlink(filepath.Join(backups, "files", "latest")); err != nil {
-		t.Error("no latest symlink")
+	if _, err := m.SnapshotList(first.ID, "skip", ListOpts{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("excluded folder was backed up: %v", err)
 	}
 
-	// Night two: one file changed, one deleted, one new.
+	// Night two: one file changed, one deleted, one new. The unchanged one
+	// cannot be opened tonight, and need not be.
 	time.Sleep(20 * time.Millisecond)
 	write(t, m, "docs/a.txt", "aaaa-changed")
 	os.Remove(filepath.Join(m.Root(), "gone.txt"))
 	write(t, m, "new.txt", "n")
-	second, err := m.RunSnapshot(context.Background(), p)
-	if err != nil {
-		t.Fatal(err)
+	if os.Geteuid() != 0 {
+		unread := filepath.Join(m.Root(), "docs", "b.txt")
+		os.Chmod(unread, 0)
+		t.Cleanup(func() { os.Chmod(unread, 0o644) })
 	}
-	if second.Files != 3 || second.NewBytes != 13 {
+	second, err := m.RunSnapshot(ctx, p)
+	if err != nil {
+		t.Fatalf("an unchanged file was read again: %v", err)
+	}
+	if second.Files != 3 || second.Bytes != 15 {
 		t.Fatalf("second = %+v", second)
 	}
-	if inode(t, filepath.Join(first.Path, "docs", "b.txt")) != inode(t, filepath.Join(second.Path, "docs", "b.txt")) {
-		t.Error("unchanged file was copied, not linked")
+	entries := func(row fogstore.FileSnapshot) map[string]chunkstore.Entry {
+		_, se, err := m.storeEntries(cs, &row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]chunkstore.Entry{}
+		for _, e := range se.list {
+			if e.Type == chunkstore.TypeFile {
+				out[e.Path] = e
+			}
+		}
+		return out
 	}
-	if inode(t, filepath.Join(first.Path, "docs", "a.txt")) == inode(t, filepath.Join(second.Path, "docs", "a.txt")) {
-		t.Error("changed file was linked, not copied")
+	was, is := entries(first), entries(second)
+	if !slices.Equal(was["docs/b.txt"].Chunks, is["docs/b.txt"].Chunks) || is["docs/b.txt"].SHA256 != was["docs/b.txt"].SHA256 {
+		t.Error("unchanged file was stored again, not carried over")
 	}
-	if _, err := os.Stat(filepath.Join(second.Path, "gone.txt")); err == nil {
+	if slices.Equal(was["docs/a.txt"].Chunks, is["docs/a.txt"].Chunks) {
+		t.Error("changed file was carried over, not stored")
+	}
+	if _, ok := is["gone.txt"]; ok {
 		t.Error("deleted file present in the new snapshot")
 	}
-	if _, err := os.Stat(filepath.Join(first.Path, "gone.txt")); err != nil {
+	if _, ok := was["gone.txt"]; !ok {
 		t.Error("deleted file missing from the old snapshot")
 	}
-	mf, err := readManifest(second.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	linked := 0
-	for _, f := range mf.Files {
-		if f.Linked {
-			linked++
-		}
-		if f.SHA256 == "" {
-			t.Errorf("no digest for %s", f.Path)
+	for rel, e := range is {
+		if e.SHA256 == "" {
+			t.Errorf("no digest for %s", rel)
 		}
 	}
-	if linked != 1 {
-		t.Errorf("linked = %d, want 1", linked)
+	if got, err := snapshotFile(t, m, second.ID, "docs/b.txt"); err != nil || got != "bb" {
+		t.Errorf("the carried-over file reads %q %v", got, err)
 	}
 
 	// Time travel: the old snapshot lists what the root had then.
@@ -808,24 +835,42 @@ func TestSnapshotsLinkUnchangedFiles(t *testing.T) {
 		t.Errorf("restore over existing: %v", err)
 	}
 
-	// Retention keeps the newest N and never the last.
-	m.Store.SetSetting("backup_retention", "1")
-	third, err := m.RunSnapshot(context.Background(), p)
+	// History is the apps' policy (backup_history), not a count of nights:
+	// the three newest always stay, and of older ones the newest of each
+	// day. Three nights taken on one day and a fourth after: the oldest
+	// goes, out of the store too.
+	third, err := m.RunSnapshot(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Truncate(24 * time.Hour)
+	for i, id := range []int64{first.ID, second.ID, third.ID} {
+		at := yesterday.Add(time.Duration(i+1) * time.Hour).Format(time.RFC3339)
+		if _, err := m.Store.DB().Exec(`UPDATE file_snapshots SET created_at = ? WHERE id = ?`, at, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fourth, err := m.RunSnapshot(ctx, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows, _ := m.ListSnapshots()
-	if len(rows) != 1 || rows[0].ID != third.ID {
-		t.Errorf("after retention: %+v", rows)
+	if len(rows) != 3 || rows[0].ID != fourth.ID || rows[1].ID != third.ID || rows[2].ID != second.ID {
+		t.Errorf("after thinning: %+v", rows)
 	}
-	if _, err := os.Stat(first.Path); err == nil {
-		t.Error("pruned snapshot still on disk")
+	if _, err := cs.Snapshot(first.StoreSnapshot); err == nil {
+		t.Error("thinned snapshot still in the store")
 	}
-	if err := m.DeleteSnapshot(third.ID); !errors.Is(err, ErrLastSnapshot) {
+	for _, id := range []int64{second.ID, third.ID} {
+		if err := m.DeleteSnapshot(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DeleteSnapshot(fourth.ID); !errors.Is(err, ErrLastSnapshot) {
 		t.Errorf("delete last: %v", err)
 	}
 	st := m.BackupStatus(time.Now().UTC())
-	if !st.Enabled || st.Snapshots != 1 || st.LastMode != "links" || st.Excluded != 1 {
+	if !st.Enabled || st.Snapshots != 1 || st.LastMode != ModeStore || st.Excluded != 1 {
 		t.Errorf("status = %+v", st)
 	}
 	// Verification passes on an intact snapshot and records it.
@@ -1079,28 +1124,19 @@ func TestMaterializeMismatchKeepsExistingFile(t *testing.T) {
 	}
 }
 
-func TestSnapshotSurvivesVanishingFilesAndLeftovers(t *testing.T) {
+// A file listed and then gone before it is read (an app's cache churning)
+// is simply not in tonight's snapshot; the run does not fail for it.
+func TestSnapshotSurvivesVanishingFiles(t *testing.T) {
 	t.Parallel()
 
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, _, _ := storeManager(t)
 	write(t, m, "cache/a.txt", "a")
 	write(t, m, "cache/b.txt", "b")
 	write(t, m, "keep.txt", "k")
 
-	// A run fogd never finished, and a record whose directory is gone.
-	orphan := filepath.Join(backups, "files", "20260101-000000.partial")
-	os.MkdirAll(filepath.Join(orphan, "x"), 0o755)
-	os.WriteFile(filepath.Join(orphan, "x", "y"), []byte("y"), 0o644)
-	ghost, err := m.Store.CreateFileSnapshot(filepath.Join(backups, "files", "20260101-000001"), "links", 1, 1, 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Whichever cache file the copying walk reaches first deletes the other:
-	// listed, then gone before it is copied. (The preflight walks first;
-	// the hook fires on the second sighting, once.)
+	// Whichever cache file the reading walk reaches first deletes the
+	// other: listed, then gone before it is read. (The measuring walk goes
+	// first; the hook fires on the second sighting, once.)
 	sightings, fired := map[string]int{}, false
 	m.BackupSkip = func(rel string) bool {
 		sightings[rel]++
@@ -1121,17 +1157,38 @@ func TestSnapshotSurvivesVanishingFilesAndLeftovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a vanished file failed the snapshot: %v", err)
 	}
+	if !fired {
+		t.Fatal("no file vanished mid-run")
+	}
 	if snap.Files != 2 {
 		t.Errorf("files = %d, want 2", snap.Files)
 	}
-	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
-		t.Error("abandoned partial left behind")
+}
+
+// A record whose snapshot directory is gone can't be browsed or restored,
+// and keeping it would promise a backup that isn't there: the next run
+// drops it.
+func TestSnapshotDropsRecordsWhoseDirectoryIsGone(t *testing.T) {
+	t.Parallel()
+
+	m, _, backups := storeManager(t)
+	write(t, m, "keep.txt", "k")
+	ghost, err := m.Store.CreateFileSnapshot(filepath.Join(backups, "files", "20260101-000001"), "links", 1, 1, 1, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	rows, _ := m.ListSnapshots()
-	for _, r := range rows {
-		if r.ID == ghost {
-			t.Error("record for a missing directory kept")
-		}
+	snap, err := m.RunSnapshot(context.Background(), jobs.NewProgress())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Store.FileSnapshotByID(ghost); err == nil {
+		t.Error("record for a missing directory kept")
+	}
+	if st := m.BackupStatus(time.Now().UTC()); st.Snapshots != 1 {
+		t.Errorf("status counts %d snapshots, want the 1 that exists", st.Snapshots)
+	}
+	if err := m.DeleteSnapshot(snap.ID); !errors.Is(err, ErrLastSnapshot) {
+		t.Errorf("the only snapshot there is was deleted: %v", err)
 	}
 }
 
@@ -1147,41 +1204,8 @@ func TestCheckSpaceRefusesToFillTheDisk(t *testing.T) {
 	}
 }
 
-func TestSnapshotThatCannotFitWritesNothing(t *testing.T) {
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
-	write(t, m, "Movies/big.mkv", strings.Repeat("m", 4096))
-	write(t, m, "docs/a.txt", "aaaa")
-	// A 100 GiB disk exactly at its 5 GiB floor: nothing more fits.
-	stubDiskSpace(t, 5<<30, 100<<30)
-	_, err := m.RunSnapshot(context.Background(), jobs.NewProgress())
-	if !errors.Is(err, ErrBackupDiskFull) {
-		t.Fatalf("err = %v", err)
-	}
-	// Refused before copying: no partial tree was ever started.
-	entries, _ := os.ReadDir(filepath.Join(backups, "files"))
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".partial") {
-			t.Fatalf("a partial snapshot was written: %s", e.Name())
-		}
-	}
-	notices, _ := m.Store.ActiveNotices()
-	found := false
-	for _, n := range notices {
-		if n.Kind == NoticeFilesBackupNoSpace && strings.Contains(n.Body, "Movies") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("the notice doesn't name the biggest folder: %+v", notices)
-	}
-}
-
 func TestSchedulerWaitsForTomorrowAfterADiskFullRun(t *testing.T) {
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, _, _ := storeManager(t)
 	if err := m.Store.SetSetting(backup.SettingBackupHourUTC, "1"); err != nil {
 		t.Fatal(err)
 	}

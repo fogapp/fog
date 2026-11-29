@@ -1,7 +1,7 @@
-import { useState } from "react";
 import { formatDiskSize } from "../../src/lib/format";
+import { useAction } from "../../src/lib/useAction";
 import Button from "../../src/components/Button";
-import { Spinner, errorText } from "../../src/components/Async";
+import { ErrorLine, Spinner } from "../../src/components/Async";
 import type { Inventory, KitInfo } from "../types";
 
 export function ReviewScreen({
@@ -23,8 +23,7 @@ export function ReviewScreen({
   onBack: () => void;
   onInstall: () => Promise<void>;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { run, busy, error } = useAction();
   const target = inv?.disks.find((d) => d.path === disk);
 
   const rows: [string, string][] = [
@@ -54,7 +53,7 @@ export function ReviewScreen({
         {mode === "restore" &&
           " Your backup kit is already verified and held in memory — a wrong passphrase or corrupt kit can no longer surface after the erase."}
       </p>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={error} />
       <div className="flex gap-3">
         <Button className="flex-1" onClick={onBack} disabled={busy}>
           Back
@@ -63,16 +62,7 @@ export function ReviewScreen({
           variant="primary"
           className="flex-1"
           disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setError("");
-            try {
-              await onInstall();
-            } catch (err) {
-              setError(errorText(err, "The install could not start."));
-              setBusy(false);
-            }
-          }}
+          onClick={() => run(onInstall, "The install could not start.", { holdOnSuccess: true })}
         >
           {busy ? <Spinner /> : mode === "restore" ? "Erase disk and restore Fog" : "Erase disk and install Fog"}
         </Button>

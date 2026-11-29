@@ -256,11 +256,14 @@ func TestFilesFederationReceivingSide(t *testing.T) {
 	os.WriteFile(filepath.Join(rootA, "Album", "three.txt"), []byte("3"), 0o644)
 	os.Remove(filepath.Join(rootA, "Album", "one.jpg"))
 	do(t, p.aH, "GET", "/api/files/ls?path=Album", "", withCookie(p.aCookie)) // A notices
-	p.a.filesFed.FlushNudges(context.Background())
-	if err := p.b.filesFed.Sync(context.Background(), sub.ID, nil); err != nil && err != filesfed.ErrSyncBusy {
-		t.Fatalf("second sync: %v", err)
-	}
+	// A hears of its own change a moment after the listing returns, so a
+	// pull that gets in first finds the share as it was: pull until B has
+	// the change, as its own loop would.
 	waitFor(t, 10*time.Second, func() bool {
+		p.a.filesFed.FlushNudges(context.Background())
+		if err := p.b.filesFed.Sync(context.Background(), sub.ID, nil); err != nil && err != filesfed.ErrSyncBusy {
+			t.Fatalf("second sync: %v", err)
+		}
 		_, e1 := os.Stat(filepath.Join(p.b.files.Root(), "Peers", "fog", "Album", "three.txt"))
 		_, e2 := os.Stat(filepath.Join(p.b.files.Root(), "Peers", "fog", "Album", "one.jpg"))
 		return e1 == nil && os.IsNotExist(e2)

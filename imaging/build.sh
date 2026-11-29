@@ -28,7 +28,12 @@ fi
 
 run_stage() {  # <stage> [apt-cache-volume]
   echo "imaging: stage $1"
-  docker run --rm --platform linux/amd64 \
+  # CAP_SYS_ADMIN, outside Docker's AppArmor profile (which refuses a
+  # fresh proc mount even with the capability), lets install_pkgs mount
+  # /proc in the chroot: postinsts need it (python3-minimal's py3compile,
+  # pulled in by cifs-utils, fails without it). The default seccomp
+  # profile still applies, and the container is a throwaway build.
+  docker run --rm --platform linux/amd64 --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
     -v "$PWD":/src -v "${2:-fog-imaging-apt}":/var/cache/apt/archives \
     -e DEBIAN_FRONTEND=noninteractive \
     "$IMG" bash "/src/imaging/stages/$1.sh"

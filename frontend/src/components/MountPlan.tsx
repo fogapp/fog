@@ -23,7 +23,7 @@ import { filesStatKey, useFilesStatus } from "../lib/useFiles";
 import {
   AREA_LABELS, AREA_WHY, APPS_DIR, CONTENT_DIR, appDataFolder, appFolderFor, decodePlacement,
   defaultContentFolder, driveAreaOf, encodePlacement, filesCrumbs, placementOf,
-  type Placement, type PlacementContext,
+  type VolumePlacement, type PlacementContext,
 } from "../lib/volumePlacement";
 import { nasQuery } from "../queries";
 import SettingsLink from "./SettingsLink";
@@ -170,8 +170,8 @@ function MountRow({ m, app, entry, ctx, filesRoot, filesKnown, filesError, value
 }) {
   const [open, setOpen] = useState(false);
   const [browsing, setBrowsing] = useState<"" | "files" | "host">("");
-  const placement: Placement = value ? decodePlacement(value, ctx) : placementOf(m.volume, ctx);
-  const set = (p: Placement) => onChange(encodePlacement(p));
+  const placement: VolumePlacement = value ? decodePlacement(value, ctx) : placementOf(m.volume, ctx);
+  const set = (p: VolumePlacement) => onChange(encodePlacement(p));
   const rel = placement.kind === "files" ? placement.rel : "";
   const mount = m.volume.mount;
   const label = m.option?.label ?? titled(m.volume.name);
@@ -387,7 +387,7 @@ function BrowseBtn({ onClick }: { onClick: () => void }) {
 
 // A small folder mark, toned by where the folder is: the accent for Drive
 // (the same tone the Drive page gives folders), fog for anywhere else.
-function FolderGlyph({ kind }: { kind: Placement["kind"] }) {
+function FolderGlyph({ kind }: { kind: VolumePlacement["kind"] }) {
   const tone = kind === "files" || kind === "peer" ? "text-accent" : "text-ink-muted";
   return (
     <svg viewBox="0 0 24 24" className={`h-4 w-4 shrink-0 ${tone}`} fill="currentColor" aria-hidden>

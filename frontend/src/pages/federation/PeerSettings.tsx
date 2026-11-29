@@ -6,7 +6,7 @@
 import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, get, post, put, type FedPeer, type FedPeerMirror, type FedRecheck } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine } from "../../components/Async";
 import Button from "../../components/Button";
 import Field, { control } from "../../components/Field";
 import Modal from "../../components/Modal";
@@ -14,6 +14,7 @@ import { SectionHead } from "../../components/Section";
 import Toggle from "../../components/Toggle";
 import { peerLabel, timeAgo } from "../../lib/format";
 import { useApps } from "../../lib/useApps";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { federationQuery } from "../../queries";
 
 type CapabilityMutation = {
@@ -25,14 +26,15 @@ const select = control;
 
 export function PeerSettingsModal({ peer, onClose }: { peer: FedPeer; onClose: () => void }) {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const refresh = () => qc.invalidateQueries({ queryKey: federationQuery.queryKey });
 
   const setCapability = useMutation({
     mutationFn: (c: { capability: string; direction: string; enabled: boolean; config?: unknown }) =>
       put(`/api/federation/peers/${peer.id}`, { capabilities: [c] }),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => setError(errorText(e, "Couldn't update the peer")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("Couldn't update the peer"),
   });
 
   const acceptsErrors = peer.capabilities.some((c) => c.capability === "flare.ingest" && c.direction === "grant");
@@ -96,15 +98,23 @@ export function PeerSettingsModal({ peer, onClose }: { peer: FedPeer; onClose: (
           </label>
         </Part>
 
+        <Part title="Fixes" hint="When their mechanic meets an error this household has already patched, it can ask for the patch.">
+          <Toggle
+            checked={peer.capabilities.some((c) => c.capability === "fixes.share" && c.direction === "grant")}
+            disabled={setCapability.isPending}
+            onChange={(on) => setCapability.mutate({ capability: "fixes.share", direction: "grant", enabled: on })}
+            label="Share this fog's fixes with them"
+          />
+        </Part>
+
         <FeedbackPart peer={peer} setCapability={setCapability} />
         <TheyGrant peer={peer} setCapability={setCapability} />
         <WeShare peer={peer} setCapability={setCapability} />
         <PeoplePart peer={peer} setCapability={setCapability} />
-        <ChatPart peer={peer} setCapability={setCapability} />
         <Mirror peer={peer} />
         <Bandwidth peer={peer} />
 
-        {error && <p className="text-hint text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="text-hint text-warn" />
       </div>
     </Modal>
   );
@@ -131,11 +141,12 @@ function TextSetting({ initial, placeholder, label, hint, onSave }: {
 }) {
   const qc = useQueryClient();
   const [value, setValue] = useState(initial);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const save = useMutation({
     mutationFn: (v: string) => onSave(v),
-    onSuccess: () => { setError(""); return qc.invalidateQueries({ queryKey: federationQuery.queryKey }); },
-    onError: (e) => setError(errorText(e, "Couldn't save")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
+    onError: err.fail("Couldn't save"),
   });
   const dirty = value.trim() !== initial;
   return (
@@ -146,7 +157,7 @@ function TextSetting({ initial, placeholder, label, hint, onSave }: {
       }}
     >
       <Field label={label} value={value} onChange={(e) => setValue(e.target.value)} placeholder={placeholder} maxLength={label === "Shown as" ? 64 : undefined}
-        hint={error || hint} aria-invalid={!!error} />
+        hint={err.error || hint} aria-invalid={!!err.error} />
       {dirty && (
         <div className="mt-2 flex justify-end gap-2">
           <Button size="sm" variant="ghost" type="button" onClick={() => setValue(initial)}>Cancel</Button>
@@ -250,10 +261,10 @@ function TheyGrant({ peer, setCapability }: { peer: FedPeer; setCapability: Capa
 // Who is in this household, as the peer sees it (people.directory,
 // docs/signin-contract.md): names, handles and person addresses —
 // never email, sessions, or which apps anyone uses. Shared with every new
-// pairing; chat needs it, since nobody can be reached who is not known.
+// pairing; an app that reaches across households needs it,
+// since nobody can be reached who is not known.
 function PeoplePart({ peer, setCapability }: { peer: FedPeer; setCapability: CapabilityMutation }) {
   const grant = peer.capabilities.find((c) => c.capability === "people.directory" && c.direction === "grant");
-  const chatOn = peer.capabilities.some((c) => c.capability === "chat" && c.direction === "grant");
   return (
     <Part title="People" hint="Who lives here, as their fog sees it. Never email, sessions, or which apps anyone uses.">
       <Toggle
@@ -262,12 +273,9 @@ function PeoplePart({ peer, setCapability }: { peer: FedPeer; setCapability: Cap
         onChange={(on) => setCapability.mutate({ capability: "people.directory", direction: "grant", enabled: on, config: on ? { people: "members" } : undefined })}
         label={`Let ${peerLabel(peer)} see who is in this household`}
       />
-      {!grant && chatOn && (
-        <p className="text-hint text-warn">Chat is on, but nobody here can be reached from {peerLabel(peer)} without this.</p>
-      )}
       {!peer.personAddresses && (
         <p className="text-hint text-ink-muted">
-          {peerLabel(peer)}'s fog doesn't send person addresses yet, so chat with them keeps using handles. It will once they update.
+          {peerLabel(peer)}'s fog doesn't send person addresses yet, so apps here know their people by handle only. It will once they update.
         </p>
       )}
       <VisitToggle peer={peer} setCapability={setCapability} directory={!!grant} />
@@ -292,39 +300,6 @@ function VisitToggle({ peer, setCapability, directory }: { peer: FedPeer; setCap
         {peerLabel(peer)} decides which of its apps, and what a visitor may do there. Switching this off signs everyone out of them.
       </p>
     </>
-  );
-}
-
-// Chat across households (docs/chat-contract.md). The grant lets their
-// people share rooms with ours — and their fog fetch our key material and
-// follow rooms hubbed here; the third-household switch is the one refusal a
-// follower can make. Both sides must grant before a room can span.
-function ChatPart({ peer, setCapability }: { peer: FedPeer; setCapability: CapabilityMutation }) {
-  const grant = peer.capabilities.find((c) => c.capability === "chat" && c.direction === "grant");
-  const accepts = grant ? grant.config?.acceptThirdHouseholds !== false : true;
-  const theyGrant = peer.remoteGrants.includes("chat");
-  return (
-    <Part title="Chat" hint="Rooms are end-to-end encrypted: neither fog can read them. What crosses is who is in a room, and ciphertext.">
-      <Toggle
-        checked={!!grant}
-        disabled={setCapability.isPending}
-        onChange={(on) => setCapability.mutate({ capability: "chat", direction: "grant", enabled: on, config: on ? { acceptThirdHouseholds: true } : undefined })}
-        label={`Let ${peerLabel(peer)}'s people share rooms with mine`}
-      />
-      {grant && (
-        <Toggle
-          checked={accepts}
-          disabled={setCapability.isPending}
-          onChange={(on) => setCapability.mutate({ capability: "chat", direction: "grant", enabled: true, config: { acceptThirdHouseholds: on } })}
-          label="Accept their rooms that include households I am not paired with"
-        />
-      )}
-      <p className="text-hint text-ink-muted">
-        {theyGrant
-          ? "They grant chat to this household too, so rooms can span both."
-          : "They have not granted chat back yet; until they do, their people cannot be added here and ours cannot be added there."}
-      </p>
-    </Part>
   );
 }
 
@@ -430,12 +405,13 @@ function Bandwidth({ peer }: { peer: FedPeer }) {
   const useCap = peer.capabilities.find((c) => c.capability === "files.share" && c.direction === "use");
   const capBps = Number((useCap?.config as { bandwidthBps?: number } | undefined)?.bandwidthBps ?? 0);
   const [text, setText] = useState<string | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const setCap = useMutation({
     mutationFn: (bandwidthBps: number) =>
       put(`/api/federation/peers/${peer.id}`, { capabilities: [{ capability: "files.share", direction: "use", enabled: true, config: { bandwidthBps } }] }),
-    onSuccess: () => { setText(null); setError(""); return qc.invalidateQueries({ queryKey: federationQuery.queryKey }); },
-    onError: (e) => setError(errorText(e, "Couldn't set the cap")),
+    onMutate: err.clear,
+    onSuccess: () => { setText(null); return qc.invalidateQueries({ queryKey: federationQuery.queryKey }); },
+    onError: err.fail("Couldn't set the cap"),
   });
   const commit = () => {
     if (text === null) return;
@@ -462,7 +438,7 @@ function Bandwidth({ peer }: { peer: FedPeer }) {
         />
         MB/s
       </p>
-      {error && <p className="text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="text-hint text-warn" />
     </Part>
   );
 }
@@ -473,20 +449,22 @@ function Bandwidth({ peer }: { peer: FedPeer }) {
 export function UnpairedModal({ peer, onClose, onRemoved }: { peer: FedPeer; onClose: () => void; onRemoved: () => void }) {
   const qc = useQueryClient();
   const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const name = peerLabel(peer);
   const recheck = useMutation({
     mutationFn: () => post<FedRecheck>(`/api/federation/peers/${peer.id}/recheck`),
-    onSuccess: () => { setError(""); return qc.invalidateQueries({ queryKey: federationQuery.queryKey }); },
-    onError: (e) => setError(errorText(e, "Couldn't run the check")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
+    onError: err.fail("Couldn't run the check"),
   });
   const remove = useMutation({
     mutationFn: () => del(`/api/federation/peers/${peer.id}`),
+    onMutate: err.clear,
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: federationQuery.queryKey });
       onRemoved();
     },
-    onError: (e) => setError(errorText(e, "Couldn't remove the peer")),
+    onError: err.fail("Couldn't remove the peer"),
   });
 
   return (
@@ -540,7 +518,7 @@ export function UnpairedModal({ peer, onClose, onRemoved }: { peer: FedPeer; onC
             credentials minted for them. It cannot be undone.
           </p>
         )}
-        {error && <p className="text-hint text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="text-hint text-warn" />
       </div>
     </Modal>
   );

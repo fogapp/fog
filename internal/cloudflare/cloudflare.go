@@ -152,9 +152,17 @@ type Record struct {
 // a public one whenever the ISP feels like it — so the record that is
 // asserted from outside carries the shortest TTL Cloudflare allows on an
 // unproxied record, and a phone on the road recovers within a minute of
-// the change instead of five.
+// the change.
+//
+// The LAN record carries the longest Cloudflare allows, a day. It is the
+// only thing that lets a device at home find its apps while the Internet
+// is down: the name lives in a public zone, so once the answer a device
+// holds expires there is nobody left to ask. The cost is a box given a
+// new LAN address — devices may hold the old one for up to a day — which
+// a DHCP reservation avoids, and which a home DNS server answering these
+// names locally makes moot.
 const (
-	TTLLAN = 300
+	TTLLAN = 86400
 	TTLWAN = 60
 )
 

@@ -2,7 +2,8 @@ import { useRef, useState } from "react";
 import { postForm } from "../../src/api";
 import Button from "../../src/components/Button";
 import Field from "../../src/components/Field";
-import { Spinner, errorText } from "../../src/components/Async";
+import { ErrorLine, Spinner } from "../../src/components/Async";
+import { useAction } from "../../src/lib/useAction";
 import type { KitInfo } from "../types";
 
 export function RestoreScreen({
@@ -21,8 +22,7 @@ export function RestoreScreen({
   onBack: () => void;
 }) {
   const [passphrase, setPassphrase] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { run, busy, error, setError } = useAction();
   const fileRef = useRef<HTMLInputElement>(null);
 
   const verify = async () => {
@@ -31,19 +31,13 @@ export function RestoreScreen({
       setError("Choose your recovery kit file (fog-recovery-kit-….enc).");
       return;
     }
-    setBusy(true);
-    setError("");
-    try {
+    await run(async () => {
       const form = new FormData();
       form.append("kit", file);
       form.append("passphrase", passphrase);
       const res = await postForm<{ kit: KitInfo }>("/api/setup/kit", form);
       onLoaded(res.kit);
-    } catch (err) {
-      setError(errorText(err, "The kit could not be verified."));
-    } finally {
-      setBusy(false);
-    }
+    }, "The kit could not be verified.");
   };
 
   return (
@@ -95,7 +89,7 @@ export function RestoreScreen({
           />
         </>
       )}
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={error} />
       <div className="flex gap-3">
         <Button className="flex-1" onClick={onBack} disabled={busy}>
           Back

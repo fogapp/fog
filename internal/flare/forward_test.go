@@ -30,7 +30,7 @@ func TestFlushDropsOversizedOutboxRow(t *testing.T) {
 	if err := s.SetFedCapability(p.ID, store.CapFlareIngest, store.DirUse, `{"mode":"full"}`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnqueueFedOutbox(p.ID, "flare", "manor", strings.Repeat("x", forwardRowMax+1)); err != nil {
+	if _, err := s.EnqueueFedOutbox(p.ID, "flare", "manor", strings.Repeat("x", forwardRowMax+1)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -82,5 +82,55 @@ func TestForwardingStopsTheMomentItIsTurnedOff(t *testing.T) {
 	rows := []fed.OutboxRow[string]{{ID: batch[0].ID, Payload: batch[0].Payload}}
 	if _, err := src.Encode(p, rows); !errors.Is(err, errNotForwarding) {
 		t.Fatalf("a batch read before the switch was encoded after it: %v", err)
+	}
+}
+
+// A peer away for long enough fills its queue, and from then each report
+// pushes the oldest out. That is said once, in the Inbox, and taken back
+// when a report next fits.
+func TestAFullQueueIsSaidOnceAndTakenBack(t *testing.T) {
+	s, err := storetest.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p, _ := s.CreatePairedPeer("inst1", "peer1", "http://peer.lan", "pubkey")
+	raised := 0
+	s.OnNotice(func(kind, app, _, _ string) {
+		if kind == NoticeQueueFull && app == "peer1" {
+			raised++
+		}
+	})
+	up := func() bool {
+		ns, _ := s.ActiveNotices()
+		for _, n := range ns {
+			if n.Kind == NoticeQueueFull {
+				return true
+			}
+		}
+		return false
+	}
+	f := &Forwarder{Store: s, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	f.noteQueue(*p, false)
+	if up() {
+		t.Fatal("a notice with nothing dropped")
+	}
+	f.noteQueue(*p, true)
+	f.noteQueue(*p, true)
+	f.noteQueue(*p, true)
+	if !up() || raised != 1 {
+		t.Fatalf("dropping: notice up = %v, raised %d times, want once", up(), raised)
+	}
+	f.noteQueue(*p, false)
+	if up() {
+		t.Error("the notice stayed up after a report fitted again")
+	}
+
+	// One left from before a restart is settled by the first report queued.
+	s.CreateNotice(NoticeQueueFull, "peer1", "t", "b")
+	(&Forwarder{Store: s, Log: f.Log}).noteQueue(*p, false)
+	if up() {
+		t.Error("a notice from before a restart outlived a queue with room")
 	}
 }

@@ -13,14 +13,21 @@ import (
 	"gitea.lan/matthew/fog/internal/pg"
 )
 
+// postgresStatus is GET /api/system/postgres: the cluster as its data
+// directory describes it, and the live or last upgrade.
+type postgresStatus struct {
+	Cluster pg.ClusterStatus `json:"cluster"`
+	Upgrade pg.UpgradeStatus `json:"upgrade"`
+}
+
 func (s *Server) handlePostgresStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pgUpgrader == nil {
 		writeErr(w, http.StatusServiceUnavailable, "the managed Postgres is not wired")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"cluster": s.pgUpgrader.PG.ClusterStatus(),
-		"upgrade": s.pgUpgrader.Status(),
+	writeJSON(w, http.StatusOK, postgresStatus{
+		Cluster: s.pgUpgrader.PG.ClusterStatus(),
+		Upgrade: s.pgUpgrader.Status(),
 	})
 }
 

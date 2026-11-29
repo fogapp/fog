@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/jobs"
@@ -106,9 +105,16 @@ func (m *Manager) syncAll(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	moved := false
+	moved, away := false, false
 	for _, t := range targets {
 		if t.Role != "active" {
+			continue
+		}
+		// A locker out of reach because the Internet is down gets no
+		// sync: it would hash and spool every backup only to fail the
+		// first upload. The backlog goes up when the Internet is back.
+		if m.away(t.Endpoint) {
+			away = true
 			continue
 		}
 		before, _ := m.Store.OffsiteCopiesFingerprint(t.ID)
@@ -127,6 +133,11 @@ func (m *Manager) syncAll(ctx context.Context) {
 	// The alarm keys on copies landing, so a pass that moved one clears it
 	// at once; otherwise its day-long windows need no more than an hourly
 	// look, and each look reads every app's backups.
+	// "Nothing has reached the locker" is true during an outage and is
+	// already said, once, by the outage's own notice.
+	if away {
+		return
+	}
 	if moved || m.now().Sub(m.stalenessAt) >= stalenessEvery {
 		m.stalenessAt = m.now()
 		m.checkStaleness()
@@ -569,10 +580,7 @@ func (m *Manager) syncOne(ctx context.Context, t *store.OffsiteTarget, r *Reader
 	if err != nil {
 		return err
 	}
-	mode := apps.BackupModeVolumes
-	if b.Format == backup.ArtifactFormat {
-		mode = apps.BackupModeDelegated
-	}
+	mode := rowMode(b)
 	row := AppRow{Format: Format, App: app.Name, Stamp: stamp, Kind: b.Kind, Mode: mode, CreatedAt: b.CreatedAt,
 		SizeBytes: b.SizeBytes, SnapshotSHA256: res.SHA256, ArtifactFormat: b.Format, ArtifactSHA256: b.SHA256,
 		Manifest: b.Manifest, VerifiedAt: b.VerifiedAt, Files: names, SourceBackupID: b.ID}
@@ -792,8 +800,8 @@ func (m *Manager) inherit(ctx context.Context, r *Reader, ix *Index) {
 		}
 		line, ok := prevFiles[stamp]
 		if !ok {
-			var snap FilesSnapshot
-			if err := r.Document(ctx, r.Layout.FilesSnapshot(stamp), &snap); err != nil {
+			var snap FilesSnapshot // its totals; the list is passed over
+			if err := r.filesSnapshot(ctx, stamp, &snap, nil); err != nil {
 				m.Log.Warn("offsite: Files snapshot left out of the index", "stamp", stamp, "err", err)
 				continue
 			}

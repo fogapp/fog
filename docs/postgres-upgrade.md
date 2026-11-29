@@ -109,9 +109,17 @@ header` — reported as exactly that, "dumped by pg_dump 18, whose archive
 format fog's Postgres 16 cannot read" — until the cluster moves. The
 artifacts are fine; verify again after the upgrade.
 
-`data.pgN` stays until you reclaim it (Settings → Storage → Orphaned
-data). Give it a week of the apps running on M first. A
-`data.pgM.failed-<stamp>` from a rollback is reclaimed the same way.
+When the upgrade finishes it writes `fog-upgrade-complete` into
+`data.pgN`. From then on `data.pgN` stays until every app on the cluster
+has a verified backup taken after the upgrade, or for two weeks when they
+don't; the janitor then removes it on its daily sweep. You can reclaim it
+sooner (Settings → Storage → Orphaned data); give it a week of the apps
+running on M first.
+
+A `data.pgN` without that file was set aside by an upgrade that never
+finished (fogd killed or the power cut mid-move). It may be the only copy
+of the data, so the janitor never removes it: check it, then reclaim it
+yourself. The same goes for a `data.pgM.failed-<stamp>` from a rollback.
 
 Minutes, at home-server sizes. The apps are down for the whole of it.
 

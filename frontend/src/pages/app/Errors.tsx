@@ -2,7 +2,9 @@
 // status filters, and a detail view with the stacktrace and lifecycle
 // actions. The fleet-wide inbox (/errors) reuses the badges from here.
 
-import { useMemo, useRef, useState } from "react";
+import { DevopOpinion } from "../../components/HandOffButton";
+import InvestigateButton from "../../components/InvestigateButton";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -10,17 +12,45 @@ import {
   type ErrorEventDetail, type ErrorGroup, type ErrorGroupDetail,
   type SentryException, type SentryFrame,
 } from "../../api";
-import { LoadError, Loading, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
-import { timeAgo } from "../../lib/format";
-import { useDismissable } from "../../lib/useDismissable";
+import { timeAgo, formatDateTime } from "../../lib/format";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/fog-ui/ui/dropdown-menu";
 import { useFlash } from "../../lib/useFlash";
 import { appsKey } from "../../lib/useApps";
-import { inboxSummaryKey } from "../../lib/useInbox";
+import { inboxSummaryKey, useMarkViewed } from "../../lib/useInbox";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { appErrorsKey, errorGroupKey, fleetErrorsKey } from "../../queries";
 import { control } from "../../components/Field";
+import { DataTable, type Column } from "@/fog-ui/fog/data-table";
+import { useRowSelection } from "@/fog-ui/fog/table-state";
+import { BulkBar as FogBulkBar, TableCount, TableSearch, TableToolbar } from "@/fog-ui/fog/table-toolbar";
 
 const FILTERS = ["all", "open", "regressed", "resolved", "ignored"] as const;
+
+const COLUMNS: Column<ErrorGroup>[] = [
+  {
+    key: "error",
+    header: "Error",
+    className: "overflow-hidden",
+    cell: (g) => (
+      <>
+        <p className="truncate font-medium text-ink">{g.title}</p>
+        <p className="mt-0.5 truncate text-xs text-ink-muted">{g.culprit || g.errorClass}</p>
+      </>
+    ),
+  },
+  { key: "status", header: "Status", className: "w-44", cell: (g) => <GroupBadges group={g} /> },
+  { key: "events", header: "Events", numeric: true, className: "w-20 text-ink-muted", cell: (g) => `${g.eventsCount}×` },
+  {
+    key: "lastSeen",
+    header: "Last seen",
+    align: "right",
+    className: "w-32 whitespace-nowrap",
+    cellClassName: "text-xs text-ink-muted",
+    cell: (g) => timeAgo(g.lastSeen),
+  },
+];
 
 export function Errors({ name }: { name: string }) {
   // A ?g= param (from the fleet inbox) deep-links straight into a group.
@@ -40,7 +70,6 @@ function GroupList({ name, onSelect }: { name: string; onSelect: (id: number) =>
   // click away and still says which set you're looking at.
   const [filter, setFilter] = useState<(typeof FILTERS)[number]>("open");
   const [q, setQ] = useState("");
-  const [sel, setSel] = useState<ReadonlySet<number>>(new Set());
   const [note, flash] = useFlash();
   const groups = useQuery({
     queryKey: [...appErrorsKey, name, filter],
@@ -51,10 +80,11 @@ function GroupList({ name, onSelect }: { name: string; onSelect: (id: number) =>
 
   const all = groups.data;
   const rows = useMemo(() => search(all ?? [], q, (g) => [g.title, g.culprit, g.errorClass]), [all, q]);
-  // Selection is intersected with what's on screen, so a group that gets
-  // filtered away — or resolved out of this list — can't be acted on from
-  // behind a filter that no longer shows it.
-  const picked = rows.filter((g) => sel.has(g.id));
+  // Selection is kept to what's on screen, so a group that gets filtered
+  // away — or resolved out of this list — can't be acted on from behind a
+  // filter that no longer shows it.
+  const shownIds = useMemo(() => rows.map((g) => String(g.id)), [rows]);
+  const selection = useRowSelection(shownIds);
   const phase = phaseOf(groups, all?.length);
 
   return (
@@ -91,60 +121,31 @@ function GroupList({ name, onSelect }: { name: string; onSelect: (id: number) =>
         </div>
       ) : (
         <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
-          <TableToolbar q={q} onQ={setQ} shown={rows.length} total={all!.length} note={note} />
-          {picked.length > 0 && (
-            <BulkBar
-              ids={picked.map((g) => g.id)}
-              urlFor={(id) => `/api/apps/${name}/errors/${id}`}
-              onClear={() => setSel(new Set())}
-              onResult={flash}
-            />
-          )}
-          {rows.length === 0 ? (
-            <p className="px-4 py-8 text-center text-sm text-ink-muted">
-              No {filter === "all" ? "" : `${filter} `}errors match “{q.trim()}”.
-            </p>
-          ) : (
-            <table className="w-full table-fixed text-left text-cell">
-              <thead>
-                <tr className="caps-label border-b border-hair-strong">
-                  <th className="w-10 py-2.5 pl-4">
-                    <SelectAll rows={rows} sel={sel} onChange={setSel} />
-                  </th>
-                  <th className="py-2.5 pl-3 pr-3 font-medium">Error</th>
-                  <th className="w-44 px-3 py-2.5 font-medium">Status</th>
-                  <th className="w-20 px-3 py-2.5 text-right font-medium">Events</th>
-                  <th className="w-32 px-4 py-2.5 text-right font-medium">Last seen</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((g) => (
-                  <tr
-                    key={g.id}
-                    onClick={() => onSelect(g.id)}
-                    className={`cursor-pointer border-b border-divider last:border-0 ${
-                      sel.has(g.id) ? "bg-fog-800/50" : "hover:bg-hover"
-                    }`}
-                  >
-                    <td className="py-2.5 pl-4" onClick={(e) => e.stopPropagation()}>
-                      <RowCheck id={g.id} sel={sel} onChange={setSel} />
-                    </td>
-                    <td className="overflow-hidden py-2.5 pl-3 pr-3">
-                      <p className="truncate font-medium text-ink">{g.title}</p>
-                      <p className="mt-0.5 truncate text-xs text-ink-muted">{g.culprit || g.errorClass}</p>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <GroupBadges group={g} />
-                    </td>
-                    <td className="px-3 py-2.5 text-right tabular-nums text-ink-muted">{g.eventsCount}×</td>
-                    <td className="whitespace-nowrap px-4 py-2.5 text-right text-xs text-ink-muted">
-                      {timeAgo(g.lastSeen)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          <TableToolbar className="border-b border-hair px-3">
+            <TableSearch value={q} onChange={setQ} placeholder="Search errors…" className="max-w-none min-w-48" />
+            {note && (
+              <span className={`shrink-0 text-xs ${note.includes("failed") ? "text-warn" : "text-accent"}`}>{note}</span>
+            )}
+            {q.trim() && <TableCount shown={rows.length} total={all!.length} />}
+          </TableToolbar>
+          <BulkBar
+            ids={selection.selected.map(Number)}
+            urlFor={(id) => `/api/apps/${name}/errors/${id}`}
+            onClear={selection.clear}
+            onResult={flash}
+          />
+          <DataTable
+            caption="Error groups"
+            columns={COLUMNS}
+            rows={rows}
+            rowKey={(g) => String(g.id)}
+            onRowClick={(g) => onSelect(g.id)}
+            selection={{ ...selection, rowLabel: (g) => `Select ${g.title}`, allLabel: "Select all errors" }}
+            filtered={Boolean(q.trim())}
+            noMatch={`No ${filter === "all" ? "" : `${filter} `}errors match “${q.trim()}”.`}
+            fixed
+            tableClassName="text-cell"
+          />
         </div>
       )}
     </div>
@@ -158,44 +159,6 @@ export function search<T>(rows: T[], q: string, fields: (row: T) => (string | un
   const needle = q.trim().toLowerCase();
   if (!needle) return rows;
   return rows.filter((r) => fields(r).some((f) => f?.toLowerCase().includes(needle)));
-}
-
-// The strip above the rows: what you're searching, and — while a search is
-// narrowing things — how much of the list you are actually looking at.
-export function TableToolbar({ q, onQ, shown, total, note, children }: {
-  q: string; onQ: (v: string) => void; shown: number; total: number; note?: string; children?: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-hair px-3 py-2">
-      {children}
-      <div className="relative min-w-48 flex-1">
-        <input
-          value={q}
-          onChange={(e) => onQ(e.target.value)}
-          onKeyDown={(e) => e.key === "Escape" && onQ("")}
-          placeholder="Search errors…"
-          aria-label="Search errors"
-          className={`${control} w-full pr-7`}
-        />
-        {q && (
-          <button onClick={() => onQ("")} aria-label="Clear search"
-            className="absolute right-1 top-1/2 -translate-y-1/2 px-1.5 text-ink-muted hover:text-ink">
-            ✕
-          </button>
-        )}
-      </div>
-      {q.trim() && (
-        <span className="shrink-0 text-xs tabular-nums text-ink-muted">
-          {shown} of {total}
-        </span>
-      )}
-      {note && (
-        <span className={`shrink-0 text-xs ${note.includes("failed") ? "text-warn" : "text-accent"}`}>
-          {note}
-        </span>
-      )}
-    </div>
-  );
 }
 
 export function RowCheck({ id, sel, onChange }: {
@@ -275,17 +238,13 @@ export function BulkBar({ ids, urlFor, actions, onClear, onResult }: {
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-hair bg-fog-800/40 px-3 py-2">
-      <span className="text-xs font-medium text-ink">{ids.length} selected</span>
+    <FogBulkBar count={ids.length} onClear={onClear} className="border-hair bg-fog-800/40 px-3">
       {BULK.filter((b) => !actions || actions.includes(b.action)).map((b) => (
         <Button key={b.action} size="sm" onClick={() => run(b.action, b.body, b.done)} disabled={!!busy}>
           {busy === b.action ? "…" : b.label}
         </Button>
       ))}
-      <button onClick={onClear} className="text-xs text-ink-muted hover:text-ink">
-        Clear
-      </button>
-    </div>
+    </FogBulkBar>
   );
 }
 
@@ -319,12 +278,10 @@ export function GroupBadges({ group }: { group: ErrorGroup }) {
 // beside it and needs no such link, so it leaves it off.
 export function GroupDetail({ base, id, onBack }: { base: string; id: number; onBack?: () => void }) {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [eventId, setEventId] = useState<number | null>(null);
-  const [ignoreMenu, setIgnoreMenu] = useState(false);
-  const ignoreRef = useRef<HTMLDivElement>(null);
-  useDismissable(ignoreRef, ignoreMenu, () => setIgnoreMenu(false));
 
+  useMarkViewed("errors", id);
   const detail = useQuery({
     queryKey: [...errorGroupKey, base, id],
     queryFn: () => get<ErrorGroupDetail>(`${base}/${id}`),
@@ -344,12 +301,9 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
   const act = useMutation({
     mutationFn: ({ action, body }: { action: string; body?: unknown }) =>
       post(`${base}/${id}/${action}`, body ?? {}),
-    onSuccess: () => {
-      setError("");
-      setIgnoreMenu(false);
-      return refresh();
-    },
-    onError: (e) => setError(errorText(e, "Action failed")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("Action failed"),
   });
 
   if (!detail.data) {
@@ -379,6 +333,9 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
             <p className="mt-0.5 text-sm text-ink-muted">{g.culprit || g.errorClass}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {(g.status === "open" || g.status === "regressed") && !!g.appId && (
+              <InvestigateButton source={`error:${g.id}`} app={g.appName} devop={detail.data.devop} />
+            )}
             {(g.status === "open" || g.status === "regressed") && (
               <>
                 <Button size="sm" onClick={() => act.mutate({ action: "resolve", body: { nextDeploy: true } })} disabled={busy}>
@@ -387,29 +344,25 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
                 <Button size="sm" onClick={() => act.mutate({ action: "resolve", body: { nextDeploy: false } })} disabled={busy}>
                   Resolve
                 </Button>
-                <div ref={ignoreRef} className="relative">
-                  <Button size="sm" onClick={() => setIgnoreMenu(!ignoreMenu)} disabled={busy}>
-                    Ignore ▾
-                  </Button>
-                  {ignoreMenu && (
-                    <div className="absolute right-0 z-20 mt-1 w-48 overflow-hidden rounded-lg border border-veil-edge bg-fog-900 py-1 shadow-xl shadow-black/40">
-                      {[
-                        { label: "Forever", body: {} },
-                        { label: "For 24 hours", body: { forHours: 24 } },
-                        { label: "For 7 days", body: { forHours: 168 } },
-                        { label: "Until 100 more events", body: { untilCount: g.eventsCount + 100 } },
-                      ].map((o) => (
-                        <button
-                          key={o.label}
-                          onClick={() => act.mutate({ action: "ignore", body: o.body })}
-                          className="block w-full px-3 py-1.5 text-left text-sm text-ink hover:bg-fog-800 hover:text-ink"
-                        >
-                          {o.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" disabled={busy}>
+                      Ignore ▾
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-48">
+                    {[
+                      { label: "Forever", body: {} },
+                      { label: "For 24 hours", body: { forHours: 24 } },
+                      { label: "For 7 days", body: { forHours: 168 } },
+                      { label: "Until 100 more events", body: { untilCount: g.eventsCount + 100 } },
+                    ].map((o) => (
+                      <DropdownMenuItem key={o.label} onSelect={() => act.mutate({ action: "ignore", body: o.body })}>
+                        {o.label}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </>
             )}
             {(g.status === "resolved" || g.status === "ignored") && (
@@ -419,6 +372,7 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
             )}
           </div>
         </div>
+        {!!g.appId && <DevopOpinion source={`error:${g.id}`} />}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-muted">
           <GroupBadges group={g} />
           <span className="tabular-nums text-ink-muted">{g.eventsCount}× total</span>
@@ -435,12 +389,12 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
           {g.status === "resolved" && g.resolvedRelease && (
             <span className="font-mono">resolved as of {g.resolvedRelease.slice(0, 12)}</span>
           )}
-          {g.status === "ignored" && g.ignoredUntil && <span>ignored until {new Date(g.ignoredUntil).toLocaleString()}</span>}
+          {g.status === "ignored" && g.ignoredUntil && <span>ignored until {formatDateTime(g.ignoredUntil)}</span>}
           {g.status === "ignored" && (g.ignoreUntilCount ?? 0) > 0 && (
             <span>ignored until {g.ignoreUntilCount} events</span>
           )}
         </div>
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </div>
 
       {events.length > 1 && (
@@ -455,7 +409,7 @@ export function GroupDetail({ base, id, onBack }: { base: string; id: number; on
           >
             {events.map((e) => (
               <option key={e.id} value={e.id}>
-                {new Date(e.receivedAt).toLocaleString()}
+                {formatDateTime(e.receivedAt)}
                 {e.release ? ` · ${e.release.slice(0, 12)}` : ""}
               </option>
             ))}
@@ -494,7 +448,7 @@ function EventView({ base, groupId, eventId }: { base: string; groupId: number; 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-muted">
-        <span>{new Date(ev.data.receivedAt).toLocaleString()}</span>
+        <span>{formatDateTime(ev.data.receivedAt)}</span>
         {ev.data.environment && <span>{ev.data.environment}</span>}
         {ev.data.release && <span className="font-mono">{ev.data.release.slice(0, 12)}</span>}
         {p.server_name && <span>{String(p.server_name)}</span>}

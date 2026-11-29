@@ -6,10 +6,15 @@ import { Suspense, lazy } from "react";
 // reads as the plain text it is.
 const MarkdownImpl = lazy(() => import("./MarkdownImpl"));
 
-export default function Markdown({ children }: { children: string }) {
+export default function Markdown({ children, breaks, className = "text-ink" }: {
+  children: string;
+  breaks?: boolean;
+  className?: string;
+}) {
   return (
-    <Suspense fallback={<div className="whitespace-pre-wrap text-sm leading-relaxed text-ink">{children}</div>}>
-      <MarkdownImpl>{children}</MarkdownImpl>
+    <Suspense fallback={<div className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${className}`}>{children}</div>}>
+      <MarkdownImpl breaks={breaks} className={className}>{children}</MarkdownImpl>
     </Suspense>
   );
 }
+

@@ -37,6 +37,25 @@ func (s *Store) SetSetting(key, value string) error {
 	return err
 }
 
+// SetSettings writes several settings as one: all of them, or on an error
+// none. A form that saves five settings must not leave three of them saved
+// when the fourth fails.
+func (s *Store) SetSettings(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	return s.withTx(func(tx *sql.Tx) error {
+		at := now()
+		for k, v := range values {
+			if _, err := tx.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, k, v, at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) DeleteSetting(key string) error {
 	_, err := s.db.Exec(`DELETE FROM settings WHERE key = ?`, key)
 	return err

@@ -303,6 +303,16 @@ func TestStartToleratesASecretTakenAway(t *testing.T) {
 	if _, err := e.mergedEnv(app.ID, &AppSpec{Secrets: []string{"GLASS_API_KEY"}}); err == nil {
 		t.Fatal("a deploy's environment passed without its secret")
 	}
+	// A deploy that goes through had the secret, and says so: the issue's
+	// own fix is "deploy its latest revision".
+	e.rulesRefused.Store("app", "refused")
+	e.settled("app")
+	if got := e.SecretsMissing()["app"]; got != nil {
+		t.Fatalf("a deploy left the missing secrets standing: %v", got)
+	}
+	if got := e.RulesRefused()["app"]; got != "" {
+		t.Fatalf("a deploy left the refusal standing: %q", got)
+	}
 }
 
 // A provider is deleted while a consumer binds a folder in the provider's

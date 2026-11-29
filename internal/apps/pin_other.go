@@ -4,10 +4,9 @@ package apps
 
 import "errors"
 
-// pinSupported: pinning needs Linux mounts; elsewhere (macOS development)
-// fog binds paths as they are and refuses what that would make unsafe
-// within one app (checkNestedVolumes).
-const pinSupported = false
+// Pinning needs Linux mounts; elsewhere (macOS development) fog binds paths
+// as they are and refuses what that would make unsafe within one app
+// (checkNestedVolumes).
 
 var errNoPin = errors.New("pinned bind mounts need Linux")
 

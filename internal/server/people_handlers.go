@@ -1,9 +1,8 @@
-// People: the household directory (docs/chat-contract.md). Three
+// People: the household directory. Three
 // audiences share this file — the operator administering people and invites
 // (session-authed, /api/people/*), a person joining or signing in (public,
 // /api/people/join and /api/people/login), and a signed-in person managing
-// their own credentials (/api/people/me/*). Chat-facing identity and device
-// endpoints are in chatme_handlers.go.
+// their own credentials (/api/people/me/*).
 package server
 
 import (
@@ -58,13 +57,10 @@ func (s *Server) actor(r *http.Request) string {
 type tokenSource int
 
 const (
-	fromNowhere         tokenSource = iota
-	fromHostCookie                  // __Host-fog_session: only fog's own host can hold it
-	fromPlainCookie                 // fog_session, on a plain-http bare address
-	fromBearer                      // Authorization: Bearer, a native chat client
-	fromQuery                       // ?token= on the chat stream
-	fromChatHostCookie              // __Host-fog_chat: a browser's chat device
-	fromChatPlainCookie             // fog_chat, on an http setup or a bare address
+	fromNowhere     tokenSource = iota
+	fromHostCookie              // __Host-fog_session: only fog's own host can hold it
+	fromPlainCookie             // fog_session, on a plain-http bare address
+	fromBearer                  // Authorization: Bearer
 )
 
 // tokenCandidate is one token a request carries, and how.
@@ -73,12 +69,9 @@ type tokenCandidate struct {
 	source tokenSource
 }
 
-// sessionCandidates are the tokens a request carries in the three shapes fog
+// sessionCandidates are the tokens a request carries in the two shapes fog
 // accepts: the session cookie — every value of it, since a host-only cookie
-// and a planted domain-wide one share a name — an Authorization header
-// (native clients), and, for the chat stream alone, a query parameter,
-// because a browser cannot set headers on a WebSocket and a native client
-// has no cookie.
+// and a planted domain-wide one share a name — and an Authorization header.
 func (s *Server) sessionCandidates(r *http.Request) []tokenCandidate {
 	var out []tokenCandidate
 	// Only the cookie fog sets on this kind of request: never a plain
@@ -94,11 +87,6 @@ func (s *Server) sessionCandidates(r *http.Request) []tokenCandidate {
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		out = append(out, tokenCandidate{strings.TrimPrefix(h, "Bearer "), fromBearer})
-	}
-	if r.URL.Path == "/api/chat/stream" {
-		if t := r.URL.Query().Get("token"); t != "" {
-			out = append(out, tokenCandidate{t, fromQuery})
-		}
 	}
 	return out
 }
@@ -123,7 +111,7 @@ func (s *Server) sessionToken(r *http.Request) string {
 // setup is sent to every port of that address, a direct-port app's included.
 // How a session may be used follows from how fog handed it out (IssuedAs,
 // 0075), never from the name or header a request presents it under:
-//   - plain (a plain cookie, a web chat device's included): works only from
+//   - plain (a plain cookie): works only from
 //     the address it was signed in from (an IPv6 /64), however presented.
 //     An app replaying it from its container, anyone it sent it to, a
 //     cookie a sibling planted, and the same value renamed __Host- are all
@@ -133,8 +121,9 @@ func (s *Server) sessionToken(r *http.Request) string {
 //     browser moves between networks. Presented any other way — a plain
 //     cookie on a bare address, a bearer — it has left that cookie, and is
 //     pinned like any other.
-//   - device (a native chat client's bearer token): never accepted as a
-//     cookie, and not pinned, so the client keeps working as it moves.
+//
+// A session older releases minted for a device — a native client's token, a
+// browser's device credential — is no one (signin_handlers_browser.go).
 //
 // When more than one cookie session would count — one planted beside fog's
 // — the one bound to the browser cookie fog set with it wins
@@ -150,35 +139,22 @@ func (s *Server) resolvePerson(r *http.Request) (*personCtx, bool) {
 
 // resolveSession is resolvePerson, also returning the token that resolved.
 func (s *Server) resolveSession(r *http.Request) (*personCtx, string, bool) {
-	return s.resolveSessionFor(r, deviceTokenReaches(r))
-}
-
-// resolveSessionFor is resolveSession, with chat saying whether a chat
-// device's credential may count: on chat's own routes, a browser's chat
-// cookie comes first (signin_handlers_device.go); elsewhere, and when the
-// browser's own session is wanted (browserSession), it is never read.
-func (s *Server) resolveSessionFor(r *http.Request, chat bool) (*personCtx, string, bool) {
 	if s.fromContainerNet(r) {
 		return nil, "", false
 	}
-	if chat {
-		if pc, tok, ok := s.pickSession(r, s.chatCandidates(r), true); ok {
-			return pc, tok, true
-		}
-	}
-	return s.pickSession(r, s.sessionCandidates(r), chat)
+	return s.pickSession(r, s.sessionCandidates(r))
 }
 
 // pickSession is the session among cands that counts on r (see
-// resolvePerson), chat saying whether r is on chat's routes.
-func (s *Server) pickSession(r *http.Request, cands []tokenCandidate, chat bool) (*personCtx, string, bool) {
+// resolvePerson).
+func (s *Server) pickSession(r *http.Request, cands []tokenCandidate) (*personCtx, string, bool) {
 	type counted struct {
 		pc    *personCtx
 		token string
 	}
 	var cookies []counted
 	for _, c := range cands {
-		asCookie := c.source != fromBearer && c.source != fromQuery
+		asCookie := c.source != fromBearer
 		if !asCookie && len(cookies) > 0 {
 			break // a cookie session counts before any other kind
 		}
@@ -186,30 +162,16 @@ func (s *Server) pickSession(r *http.Request, cands []tokenCandidate, chat bool)
 		if err != nil || p.Status != store.PersonStatusActive {
 			continue
 		}
-		chatCookie := c.source == fromChatHostCookie || c.source == fromChatPlainCookie
-		// A session tied to a chat device — a native token, a browser's
-		// chat credential, one from before either — reaches chat alone,
-		// by its record, however it is presented.
-		isChat := store.IsChatCredential(sess.IssuedAs)
-		if (sess.DeviceID != 0 || sess.IssuedAs == store.SessionDevice || isChat) && !chat {
+		// What older releases minted for devices — a native token, a
+		// browser's device credential — is no one now (signin_handlers_browser.go).
+		if retiredSession(sess) {
 			continue
 		}
-		switch {
-		case isChat && !chatCookie:
-			continue // a chat credential is its cookie's alone
-		case !isChat && chatCookie:
+		// A host session presented as the host cookie is not pinned;
+		// anything else — a plain session, one moved out of its cookie —
+		// works only from where it was signed in.
+		if !(sess.IssuedAs == store.SessionHost && c.source == fromHostCookie) && !sameClient(sess.RemoteAddr, s.clientIP(r)) {
 			continue
-		case isChat && !s.chatCredentialFits(r, sess):
-			continue // not this browser's (signin_handlers_device.go)
-		case sess.IssuedAs == store.SessionDevice && asCookie:
-			continue // a native token is a bearer's alone
-		case sess.IssuedAs == store.SessionDevice:
-		case sess.IssuedAs == store.SessionHost && c.source == fromHostCookie:
-		case sess.IssuedAs == store.SessionChatHost && c.source == fromChatHostCookie:
-		default: // plain, a session moved out of its cookie, anything unknown
-			if !sameClient(sess.RemoteAddr, s.clientIP(r)) {
-				continue
-			}
 		}
 		pc := &personCtx{Person: p, Session: sess, Operator: p.Role == store.PersonRoleOperator}
 		if !asCookie {
@@ -264,20 +226,6 @@ func (s *Server) requirePerson(next http.HandlerFunc) http.Handler {
 	})
 }
 
-// chatLimited charges a chat call to its person's budget: one budget per
-// person across every chat call, so a runaway client (or a person's
-// compromised device) cannot starve the household. Sits inside
-// requirePerson, which put the person on the request.
-func (s *Server) chatLimited(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		pc := s.currentPerson(r)
-		if pc != nil && !limit(w, s.chatLimiter, "person:"+strconv.FormatInt(pc.Person.ID, 10), "too many chat requests; slow down") {
-			return
-		}
-		next(w, r)
-	}
-}
-
 // mintPersonSession creates a session for a person and returns the plaintext
 // token; the caller decides cookie or bearer.
 //
@@ -285,7 +233,7 @@ func (s *Server) chatLimited(next http.HandlerFunc) http.HandlerFunc {
 // that asks for a passkey (docs/signin-contract.md) reads it.
 //
 // How the token will be handed out is recorded with it (0075), because it
-// decides how the token may be used (resolveSession): a native chat
+// decides how the token may be used (resolveSession): a native
 // device's bearer token (clientKind "native" with a device), or a browser
 // cookie — __Host-fog_session where this request gets that
 // (hostOnlySessions), else the plain fog_session. Every caller hands the
@@ -306,10 +254,7 @@ func (s *Server) mintPersonSession(r *http.Request, personID, deviceID int64, cl
 		return "", 0, err
 	}
 	kind := store.SessionPlain
-	switch {
-	case clientKind == "native" && deviceID != 0:
-		kind = store.SessionDevice
-	case s.hostOnlySessions(r):
+	if s.hostOnlySessions(r) {
 		kind = store.SessionHost
 	}
 	if err := s.store.SetSessionIssuedAs(id, kind); err != nil {
@@ -337,23 +282,13 @@ func householdNameOf(st *store.Store) string {
 
 type personAdminView struct {
 	store.Person
-	Devices         int      `json:"devices"`
-	VerifiedDevices int      `json:"verifiedDevices"`
-	Credentials     []string `json:"credentials"`
-	HasIdentity     bool     `json:"hasIdentity"`
+	Credentials []string `json:"credentials"`
 }
 
 func (s *Server) personAdminView(p store.Person) personAdminView {
-	v := personAdminView{Person: p, Credentials: []string{}, HasIdentity: len(p.IdentityKey) > 0}
+	v := personAdminView{Person: p, Credentials: []string{}}
+	// The identity key older releases kept on a person's row is not fog's to show.
 	v.Person.IdentityKey = nil
-	if devs, err := s.store.PersonDevices(p.ID); err == nil {
-		v.Devices = len(devs)
-		for _, d := range devs {
-			if d.Verified() {
-				v.VerifiedDevices++
-			}
-		}
-	}
 	if creds, err := s.store.PersonCredentials(p.ID); err == nil {
 		seen := map[string]bool{}
 		for _, c := range creds {
@@ -613,41 +548,10 @@ func (s *Server) handleDeletePerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	s.chat.PersonDeleted(p) // out of every room; nothing left for the handle's next holder (internal/chat/identity.go)
 	// The delete's triggers owe every app a logout and every SCIM app an
 	// active: false (0052, 0073); send them now rather than at the next tick.
 	s.kickLogouts()
 	s.audit(r, "people.remove", p.Handle, nil)
-	writeOK(w)
-}
-
-// handleResetPersonIdentity is the operator-assisted recovery: the person
-// lost every device and the recovery phrase. Their identity key is cleared
-// and every device revoked; the next device to sign in starts a new
-// identity, which every room shows as a reset to verify again.
-func (s *Server) handleResetPersonIdentity(w http.ResponseWriter, r *http.Request) {
-	p := s.personFromPath(w, r)
-	if p == nil {
-		return
-	}
-	// Revoking someone's devices is a credential change: the operator's own
-	// browser session, freshly proven — and never on their own account, as
-	// with a password (handleSetPersonPassword): a stolen operator session
-	// must not be able to swap the operator's chat identity for one it holds.
-	pc := s.currentPerson(r)
-	if p.ID == pc.Person.ID {
-		forbidden(w, "your own chat identity is reset from your own devices, not the People page")
-		return
-	}
-	if !s.credentialSession(w, r, pc, true) {
-		return
-	}
-	if err := s.store.ResetPersonIdentity(p.ID); err != nil {
-		writeError(w, err)
-		return
-	}
-	s.chat.IdentityReset(p) // out of every room, with a warning there (internal/chat/identity.go)
-	s.audit(r, "people.identity.reset", p.Handle, nil)
 	writeOK(w)
 }
 
@@ -909,32 +813,20 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	creds, _ := s.store.PersonCredentials(p.ID)
-	ok, tried := false, false
-	for _, c := range creds {
-		if c.Kind != store.CredentialPassword {
-			continue
-		}
-		tried = true
-		good, err := auth.CheckPasswordAs(req.Password, c.Data, caller)
-		if busyHashing(w, err, limits...) {
-			return
-		}
-		if good {
-			ok = true
-			s.store.UpdatePersonCredential(c.ID, c.Data)
-			break
-		}
+	cred, tried, answered := s.matchPassword(w, r, p.ID, req.Password, account, limits)
+	if answered {
+		return
 	}
 	if !tried {
 		if _, err := auth.CheckPasswordAs(req.Password, dummyPasswordHash(), caller); busyHashing(w, err, limits...) {
 			return
 		}
 	}
-	if !ok {
+	if cred == nil {
 		fail()
 		return
 	}
+	s.store.UpdatePersonCredential(cred.ID, cred.Data) // last used: now
 	refund(limits...)
 	keepSuccess()
 	s.clearAccount(account)
@@ -945,6 +837,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.store.TouchPersonSeen(p.ID)
 	s.auditAs(p.Handle, "auth.login", p.Handle, map[string]any{"role": p.Role})
 	writeJSON(w, http.StatusOK, personLogin{Person: p, Role: p.Role, Username: p.Handle})
+}
+
+// matchPassword checks a typed password against the passwords a person
+// has, as one caller in the hashing line under account (one account holds
+// at most one place in it): the one check behind signing in, confirming a
+// session and changing a password, so the three can't come to disagree
+// about what a right password is. It answers the credential that matched,
+// nil for none; tried says the person has a password at all; answered says
+// the hashing line was full and the request has had its 429.
+func (s *Server) matchPassword(w http.ResponseWriter, r *http.Request, personID int64, password, account string, limits []bucket) (cred *store.PersonCredential, tried, answered bool) {
+	creds, _ := s.store.PersonCredentials(personID)
+	caller := s.hashCaller(r, true)
+	caller.Account = account
+	for i := range creds {
+		c := &creds[i]
+		if c.Kind != store.CredentialPassword {
+			continue
+		}
+		tried = true
+		good, err := auth.CheckPasswordAs(password, c.Data, caller)
+		if busyHashing(w, err, limits...) {
+			return nil, tried, true
+		}
+		if good {
+			return c, tried, false
+		}
+	}
+	return nil, tried, false
 }
 
 // loginAccountKey is the account bucket for password guesses at one
@@ -972,12 +892,11 @@ func (s *Server) startWebSession(w http.ResponseWriter, r *http.Request, personI
 	}
 	// Only the session the browser was really using: a value planted beside
 	// it names someone else's session, which isn't the browser's to end.
-	if _, prev, ok := s.resolveSessionFor(r, false); ok && prev != token {
+	if _, prev, ok := s.resolveSession(r); ok && prev != token {
 		s.store.DeletePersonSessionByDigest(auth.DigestToken(prev))
 		s.kickLogouts()
 	}
-	// A chat credential this browser holds for someone else ends too.
-	s.endChatCredentials(w, r, personID)
+	// A device credential this browser holds for someone else ends too.
 	s.setSessionCookie(w, r, token)
 	return nil
 }
@@ -991,7 +910,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// not obeyed. The browser's own cookies are cleared either way.
 	token := s.sessionToken(r)
 	s.clearSessionCookie(w, r)
-	s.endChatCredentials(w, r, 0) // this browser's chat goes with it
 	if token == "" {
 		unauthorized(w)
 		return
@@ -1069,21 +987,13 @@ func (s *Server) handleSetOwnPassword(w http.ResponseWriter, r *http.Request) {
 	if refuseLimited(w, "too many attempts; try again later", limits...) {
 		return
 	}
-	creds, _ := s.store.PersonCredentials(pc.Person.ID)
-	for _, c := range creds {
-		if c.Kind != store.CredentialPassword {
-			continue
-		}
-		caller := s.hashCaller(r, true)
-		caller.Account = key
-		ok, err := auth.CheckPasswordAs(req.Current, c.Data, caller)
-		if busyHashing(w, err, limits...) {
-			return
-		}
-		if !ok {
-			forbidden(w, "current password is wrong")
-			return
-		}
+	cred, tried, answered := s.matchPassword(w, r, pc.Person.ID, req.Current, key, limits)
+	if answered {
+		return
+	}
+	if tried && cred == nil {
+		forbidden(w, "current password is wrong")
+		return
 	}
 	refund(limits...)
 	s.clearAccount(key)
@@ -1117,18 +1027,18 @@ func (s *Server) handleSetOwnPassword(w http.ResponseWriter, r *http.Request) {
 
 // credentialProofAge is how recently a session must have been proven to
 // add or remove a way in: long enough to confirm and then add a passkey,
-// short enough that a session left open, stolen, or held by a chat device
+// short enough that a session left open, stolen, or held by a device
 // can't quietly add a credential of its own.
 const credentialProofAge = 10 * time.Minute
 
 // credentialSession says whether this request may change how its person
 // signs in. Only a browser's own fog session may — never a bearer token,
-// which is what a chat device signs in with — and, when fresh is set, only
+// which is what a device signs in with — and, when fresh is set, only
 // one proven within credentialProofAge (a sign-in, a join, or /confirm).
 // A stale one is answered 409 reauth_required, so the page sends the person
 // to confirm and back.
 func (s *Server) credentialSession(w http.ResponseWriter, r *http.Request, pc *personCtx, fresh bool) bool {
-	if pc.Session.DeviceID != 0 || pc.Session.IssuedAs == store.SessionDevice || !s.sessionFromCookie(r) {
+	if retiredSession(pc.Session) || !s.sessionFromCookie(r) {
 		forbidden(w, "a device's sign-in can't change how you sign in; use fog in your browser")
 		return false
 	}
@@ -1143,8 +1053,7 @@ func (s *Server) credentialSession(w http.ResponseWriter, r *http.Request, pc *p
 // came from fog's session cookie, not an Authorization header or a query
 // token.
 func (s *Server) sessionFromCookie(r *http.Request) bool {
-	// The browser's own session, never its chat credential, on any route.
-	_, tok, ok := s.resolveSessionFor(r, false)
+	_, tok, ok := s.resolveSession(r)
 	if !ok {
 		return false
 	}
@@ -1410,4 +1319,49 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 	s.store.TouchPersonSeen(matched.ID)
 	s.auditAs(matched.Handle, "people.login", matched.Handle, map[string]any{"via": "passkey"})
 	writeJSON(w, http.StatusOK, personSignedIn{Person: matched})
+}
+
+// isPersonULID reports whether ref is a person ULID rather than a handle.
+func isPersonULID(ref string) bool {
+	if len(ref) != 26 {
+		return false
+	}
+	for _, c := range ref {
+		if !strings.ContainsRune("0123456789ABCDEFGHJKMNPQRSTVWXYZ", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleAdminPersonSessions(w http.ResponseWriter, r *http.Request) {
+	p := s.personFromPath(w, r)
+	if p == nil {
+		return
+	}
+	rows, err := s.store.ListPersonSessions(p.ID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if rows == nil {
+		rows = []store.PersonSessionView{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": rows})
+}
+
+// handleAdminPersonSignout ends every session a person holds: the lever for
+// a lost phone when the person cannot get in themselves. The apps they are
+// signed in to are told (the back-channel logout).
+func (s *Server) handleAdminPersonSignout(w http.ResponseWriter, r *http.Request) {
+	p := s.personFromPath(w, r)
+	if p == nil {
+		return
+	}
+	if err := s.store.DeletePersonSessions(p.ID); err != nil {
+		writeError(w, err)
+		return
+	}
+	s.audit(r, "people.signout", p.Handle, nil)
+	writeOK(w)
 }

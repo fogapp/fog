@@ -36,6 +36,10 @@ type Materializer struct {
 	// Files folder resolves against it at render time. Unset (tests, a
 	// fogd without Files) means such a volume cannot be rendered.
 	FilesRoot func() string
+	// BaseDomain answers the household's domain ("" before one is set);
+	// with it, each app's containers find fog.<domain> on the host without
+	// asking DNS.
+	BaseDomain func() string
 	// EnsureFilesDir creates a Files folder on the app's behalf, through
 	// the Files manager — so it is owned like everything else in Files,
 	// indexed, and refused if Files itself is unusable (a stale share).
@@ -326,6 +330,18 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 	if spec.Sealed() {
 		hostGateway = "host.docker.internal:" + sealedGateway
 	}
+	extraHosts := []string{hostGateway}
+	// fog.<domain> is where an app sends people to sign in and where it
+	// fetches fog's signing keys, and it is a public name: with the
+	// Internet down a container cannot resolve it, and sign-in through fog
+	// stops for every app at once. Pinned to the host, where the proxy
+	// answers that name on :443, it needs no lookup at all. A sealed app
+	// keeps the reach it was given and no more.
+	if m.BaseDomain != nil && !spec.Sealed() {
+		if d := m.BaseDomain(); d != "" && ValidRouteHost(d) {
+			extraHosts = append(extraHosts, "fog."+d+":host-gateway")
+		}
+	}
 	// attach is the networks a main or worker container joins: the app's own
 	// network, which no other app's containers share (netwire.go). Only the
 	// main service carries the app's names: its own, and the one fog's
@@ -356,7 +372,7 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 			// containers have no route to the host by default. host-gateway
 			// pins host.docker.internal to the docker bridge gateway — the
 			// same line Caddy's compose uses to proxy back to fogd.
-			"extra_hosts": []string{hostGateway},
+			"extra_hosts": extraHosts,
 			"cap_drop":    dropCaps(spec),
 		}
 		if len(env) > 0 {

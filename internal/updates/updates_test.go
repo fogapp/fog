@@ -78,7 +78,7 @@ func testChecker(t *testing.T) (*Checker, *[]string) {
 	var sent []string
 	c := &Checker{
 		Store:  st,
-		Engine: &apps.Engine{},
+		Engine: &apps.Engine{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Notify: func(title, msg string, ok bool) { sent = append(sent, title) },
 	}
@@ -239,10 +239,10 @@ func TestDeployedDigestPrefersWhatWasDeployed(t *testing.T) {
 	}
 	const older = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const newer = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	if err := c.Store.RecordAppVersion(app.ID, "image", newer, "x/y:latest", 1, "matthew"); err != nil {
+	if err := c.Store.RecordAppVersion(app.ID, "image", newer, "x/y:latest", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Store.RecordAppVersion(app.ID, "image", older, "x/y@"+older, 1, "matthew"); err != nil {
+	if err := c.Store.RecordAppVersion(app.ID, "image", older, "x/y@"+older, 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	got, err := c.deployedDigest(app)
@@ -297,7 +297,7 @@ func TestDeployedDigestIgnoresGitVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Store.RecordAppVersion(app.ID, "git", "0123456789abcdef", "fog/manor:0123456789ab", 1, "matthew"); err != nil {
+	if err := c.Store.RecordAppVersion(app.ID, "git", "0123456789abcdef", "fog/manor:0123456789ab", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := c.deployedDigest(app); err != nil || got != "" {
@@ -351,12 +351,29 @@ func TestRollbackRefusesVersionFromAnotherSource(t *testing.T) {
 	if _, err := c.Store.CreateRevision(app.ID, `{"source":{"type":"git","repo":"git@host:m.git"}}`, "", "t"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Store.RecordAppVersion(app.ID, "image", "sha256:aaaa", "x/y:latest", 1, "matthew"); err != nil {
+	if err := c.Store.RecordAppVersion(app.ID, "image", "sha256:aaaa", "x/y:latest", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	err = c.Rollback(context.Background(), "music", "sha256:aaaa", "matthew")
 	if err == nil || !strings.Contains(err.Error(), "no longer be deployed") {
 		t.Fatalf("got %v, want a refusal naming the source change", err)
+	}
+
+	// It stopped before any deploy started, and still went into the deploy
+	// history — as a failure, by whoever asked, with the log that says why.
+	failed, err := c.Store.ListFailedDeploys(app.ID, "", 10, 4000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failed) != 1 {
+		t.Fatalf("recorded %d failed deploys, want 1", len(failed))
+	}
+	d := failed[0]
+	if d.Status != "failed" || d.Actor != "matthew" || d.FinishedAt == "" {
+		t.Errorf("failed deploy recorded as %+v", d)
+	}
+	if !strings.Contains(d.Log, "starting rollback") || !strings.Contains(d.Log, "ERROR: ") || !strings.Contains(d.Log, "no longer be deployed") {
+		t.Errorf("log doesn't carry the operation and its error: %q", d.Log)
 	}
 }
 
@@ -428,5 +445,32 @@ func TestPauseAutoUpdatesLeavesOtherPoliciesAlone(t *testing.T) {
 		if rev.Rev != int64(i+1) {
 			t.Errorf("policy %q: a revision was written (rev %d)", policy, rev.Rev)
 		}
+	}
+}
+
+// A queued fog update holds auto-updates: nothing is attempted, and no
+// stand-down is recorded, so the first pass after fog restarts applies it.
+func TestAutoUpdateHeldWhileFogUpdateQueued(t *testing.T) {
+	c, sent := testChecker(t)
+	app, err := c.Store.CreateApp("music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := true
+	c.Hold = func() bool { return held }
+
+	res := CheckResult{App: "music", UpdateAvailable: true, To: "aaaaaaaaaaaa"}
+	c.autoUpdate(context.Background(), *app, res)
+	if len(*sent) != 0 {
+		t.Fatalf("held auto-update attempted: %v", *sent)
+	}
+	if ref, _ := c.lastActed(app.ID); ref != "" {
+		t.Fatalf("held auto-update recorded a stand-down on %q", ref)
+	}
+
+	held = false // fog restarted on its update
+	c.autoUpdate(context.Background(), *app, res)
+	if len(*sent) != 1 {
+		t.Fatalf("released auto-update: notifications %v, want one attempt", *sent)
 	}
 }

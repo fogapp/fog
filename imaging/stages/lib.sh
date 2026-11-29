@@ -49,12 +49,11 @@ PEOF
 # install_pkgs <rootdir> <packages...>
 install_pkgs() {
   local root=$1; shift
-  # Docker's default seccomp profile blocks mount(2) in this unprivileged
-  # container, so the chroot normally runs without /proc — today's package
-  # set installs fine that way. Say so instead of hiding it: if a future
-  # package's postinst needs /proc, the cause is in the log, not a mystery.
+  # Postinsts need /proc (python3-minimal's does), so build.sh gives the
+  # container CAP_SYS_ADMIN to mount it. Run without that, say so instead
+  # of hiding it: the cause of a postinst failure below is then in the log.
   if ! mount -t proc proc "$root/proc" 2>/dev/null; then
-    echo "imaging: note — /proc not mounted in the chroot (unprivileged container); a postinst failure below may mean a package now needs it"
+    echo "imaging: note — /proc not mounted in the chroot (no CAP_SYS_ADMIN); a postinst failure below may be why"
   fi
   cp /etc/resolv.conf "$root/etc/resolv.conf"
   run_chroot "$root" apt-get update -q

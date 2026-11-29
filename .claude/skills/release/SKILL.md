@@ -12,9 +12,10 @@ disable-model-invocation: true
 1. the release's tree as one `Sync to vX.Y.Z` commit — private commits,
    subjects and tags stay private;
 2. the GitHub release `vX.Y.Z`, tagged at that commit, carrying the signed
-   files `/ship` left in `bin/release/` (binaries, `latest.json` and its
-   `.sig`, `install.sh`, `flash.sh`, `fogd.service`, `fogd-rollback`,
-   `SHA256SUMS`). This is what strangers install from and what their
+   files `/ship` left in `bin/release/` (binaries and their `.zst` twins,
+   `latest.json` and its `.sig`, `install.sh`, `flash.sh`, `fogd.service`,
+   `fogd.socket`, `fogd-rollback`, the installer image
+   `fog-installer-x86_64.img`, `SHA256SUMS`). This is what strangers install from and what their
    servers update from: `https://github.com/fogapp/fog` is the public
    default source, and it reads `releases/latest/download/latest.json`.
 

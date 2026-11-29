@@ -10,7 +10,7 @@ import (
 )
 
 // The verify sample streams the manifest: it reads both the compact form
-// written now and the indented one earlier fogd wrote, counts every file,
+// the classic writer's last releases wrote and the indented one before them, counts every file,
 // returns distinct real entries, and refuses a foreign format.
 func TestSampleManifest(t *testing.T) {
 	t.Parallel()
@@ -20,11 +20,10 @@ func TestSampleManifest(t *testing.T) {
 		mf.Files = append(mf.Files, snapFile{Path: fmt.Sprintf("f%04d", i), Size: int64(i), SHA256: "s"})
 	}
 	compact := t.TempDir()
-	if err := writeManifest(compact, mf); err != nil {
-		t.Fatal(err)
-	}
+	b, _ := json.Marshal(mf)
+	os.WriteFile(filepath.Join(compact, snapshotManifest), b, 0o600)
 	indented := t.TempDir()
-	b, _ := json.MarshalIndent(mf, "", " ")
+	b, _ = json.MarshalIndent(mf, "", " ")
 	os.WriteFile(filepath.Join(indented, snapshotManifest), b, 0o600)
 
 	for _, dir := range []string{compact, indented} {

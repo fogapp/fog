@@ -1,18 +1,15 @@
 import { defineConfig } from "vite";
-import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { fileURLToPath } from "node:url";
 
 // Builds into internal/ui/dist/app so go:embed picks it up. The app/
 // subdirectory (gitignored) is what emptyOutDir wipes; the tracked
 // placeholder at dist/index.html is never touched by a build.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  // The chat SDK is source-distributed from clients/chat-sdk and bundled
-  // here; a standalone app aliases it the same way.
-  resolve: {
-    alias: { "@fog/chat-sdk": fileURLToPath(new URL("../clients/chat-sdk/src/index.ts", import.meta.url)) },
-  },
+  // fog-ui components import each other as @/fog-ui/… (the alias every fog app has).
+  resolve: { alias: [{ find: "@", replacement: fileURLToPath(new URL("./src", import.meta.url)) }, { find: /^cn$/, replacement: fileURLToPath(new URL("./src/fog-ui.cn.ts", import.meta.url)) }] },
   build: {
     outDir: "../internal/ui/dist/app",
     emptyOutDir: true,

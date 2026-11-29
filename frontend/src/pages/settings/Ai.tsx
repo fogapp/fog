@@ -12,7 +12,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, post, type MCPToken } from "../../api";
-import { LoadError, Loading, errorText } from "../../components/Async";
+import { ErrorLine, LoadError, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import CopyButton from "../../components/CopyButton";
@@ -23,19 +23,22 @@ import SettingsLink from "../../components/SettingsLink";
 import Toggle from "../../components/Toggle";
 import { SettingsPage } from "./Frame";
 import { mcpTokensQuery } from "../../queries";
+import { useErrorLine } from "../../lib/useErrorLine";
+import { formatDate, formatDateTime } from "../../lib/format";
 
 const READ_TOOLS: [string, string][] = [
   ["fog_apps_list", "every app with live state, health, resource use, and pending updates"],
   ["fog_app_get", "one app in depth: source, deploy history, and a diagnosis when the last deploy failed"],
   ["fog_app_logs", "the tail of an app's container logs"],
+  ["fog_app_log_lines", "the structured (JSON) lines an app wrote since a time, such as each request's duration and size"],
   ["fog_issues_list", "the configuration scanner's findings, with suggested fixes"],
   ["fog_issues_summary", "open issue counts by severity"],
   ["fog_system_status", "Fog version, app counts, CPU / memory / disk / load"],
   ["fog_backups_list", "an app's recorded backups"],
   ["fog_audit_recent", "the audit log: who did what, when"],
+  ["fog_errors_list / fog_error_get", "flare's error groups, and one group's latest occurrence with its stack — quoted as untrusted evidence, since the failing app wrote it"],
   ["fog_files_list / fog_files_search", "browse and search the Drive tree by name — except Apps/ and hidden files, unless the token may read them"],
   ["fog_files_read", "read a text file from Drive (Markdown, JSON, YAML, code — up to 256 KiB), with the same exceptions"],
-  ["fog_chat_rooms / fog_chat_read / fog_chat_search", "the rooms fog itself is in, and their messages — nothing else in chat is readable here; every other room is sealed to its members' devices"],
 ];
 
 const MANAGE_TOOLS: [string, string][] = [
@@ -45,14 +48,13 @@ const MANAGE_TOOLS: [string, string][] = [
   ["fog_issues_scan", "run a configuration scan now"],
   ["fog_app_backup_set", "change an app's backup settings — on or off, mode, hour, before-update snapshot"],
   ["fog_updates_check", "check registries and git remotes for app updates (reports only — applies nothing)"],
-  ["fog_chat_send", "post into a room fog is in, as fog — only with a token created with \"may post to chat\""],
 ];
 
 export default function Ai() {
   const qc = useQueryClient();
   const list = useQuery(mcpTokensQuery);
   const [creating, setCreating] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   // The newly minted plaintext, kept next to the token it belongs to so a
   // second create can't leave the first one's secret labelled wrongly.
   const [fresh, setFresh] = useState<{ id: number; name: string; token: string } | null>(null);
@@ -60,14 +62,14 @@ export default function Ai() {
 
   const revoke = useMutation({
     mutationFn: (id: number) => del(`/api/settings/mcp-tokens/${id}`),
+    onMutate: err.clear,
     onSuccess: (_data, id) => {
-      setError("");
       // Drop a plaintext still on screen for the token just revoked — it
       // stopped working, and showing it would claim otherwise.
       if (fresh?.id === id) setFresh(null);
       return qc.invalidateQueries({ queryKey: mcpTokensQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "Couldn't revoke the token")),
+    onError: err.fail("Couldn't revoke the token"),
   });
 
   const tokens = list.data?.tokens;
@@ -125,11 +127,6 @@ export default function Ai() {
                 title={
                   <span className="flex items-center gap-2">
                     <span className="truncate">{t.name}</span>
-                    {t.canPostChat && (
-                      <span className="rounded-full border border-accent/30 px-1.5 text-[11px] font-normal text-accent" title="This token may post into rooms fog is in">
-                        posts to chat
-                      </span>
-                    )}
                     {t.canReadAllFiles && (
                       <span className="rounded-full border border-warn/30 px-1.5 text-[11px] font-normal text-warn" title="This token's Drive tools reach Apps/ and hidden files">
                         reads app data
@@ -139,8 +136,8 @@ export default function Ai() {
                 }
                 meta={
                   <>
-                    Created {new Date(t.createdAt).toLocaleDateString()} ·{" "}
-                    {t.lastUsedAt ? `last used ${new Date(t.lastUsedAt).toLocaleString()}` : "never used"}
+                    Created {formatDate(t.createdAt)} ·{" "}
+                    {t.lastUsedAt ? `last used ${formatDateTime(t.lastUsedAt)}` : "never used"}
                   </>
                 }
                 actions={
@@ -161,7 +158,7 @@ export default function Ai() {
             ))}
           </RowList>
         )}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </Section>
 
       <ConnectSection />
@@ -231,18 +228,17 @@ function TokenForm({ onCreated, onCancel }: {
 }) {
   const qc = useQueryClient();
   const [name, setName] = useState("");
-  const [canPostChat, setCanPostChat] = useState(false);
   const [canReadAllFiles, setCanReadAllFiles] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const create = useMutation({
     mutationFn: (clientName: string) =>
-      post<MCPToken & { token: string }>("/api/settings/mcp-tokens", { name: clientName, canPostChat, canReadAllFiles }),
+      post<MCPToken & { token: string }>("/api/settings/mcp-tokens", { name: clientName, canReadAllFiles }),
+    onMutate: err.clear,
     onSuccess: (created) => {
-      setError("");
       onCreated({ id: created.id, name: created.name, token: created.token });
       return qc.invalidateQueries({ queryKey: mcpTokensQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "Couldn't create the token")),
+    onError: err.fail("Couldn't create the token"),
   });
   return (
     <form
@@ -257,12 +253,6 @@ function TokenForm({ onCreated, onCancel }: {
       </div>
       <SettingRows>
         <SettingRow
-          label="May post to chat"
-          hint="The assistant can send messages, as fog, into rooms people have added fog to. Reading those rooms needs no extra right; every other room is unreadable here."
-        >
-          <Toggle checked={canPostChat} onChange={setCanPostChat} aria-label="May post to chat" />
-        </SettingRow>
-        <SettingRow
           label="May read app data and hidden files"
           hint="Without this, the Drive tools skip Apps/ — every app's own data, including the passwords and keys apps keep there — and hidden (dot) files. Turn it on only for an assistant you'd hand those to."
         >
@@ -275,7 +265,7 @@ function TokenForm({ onCreated, onCancel }: {
         </Button>
         <Button type="button" onClick={onCancel}>Cancel</Button>
       </div>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
     </form>
   );
 }

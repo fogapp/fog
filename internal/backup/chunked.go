@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/chunkstore"
+	"gitea.lan/matthew/fog/internal/fsx"
+	"gitea.lan/matthew/fog/internal/glass"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -91,6 +94,23 @@ func (m *Manager) ChunkStore() (*chunkstore.Store, error) {
 	return s, nil
 }
 
+// storeIdle is how long the store goes unused — no backup, restore,
+// verify, Drive snapshot or offsite copy reading or writing it — before it
+// gives back its index connection and codecs.
+const storeIdle = 10 * time.Minute
+
+// releaseIdleStore lets an idle store give back what it holds open. The
+// store itself stays open and takes it all up again on its next use, so
+// whoever still holds it (a download streaming a backup file, Drive, the
+// offsite copier) is unaffected; that is why this does not close it.
+func (m *Manager) releaseIdleStore() {
+	m.chunks.mu.Lock()
+	defer m.chunks.mu.Unlock()
+	if m.chunks.s != nil {
+		m.chunks.s.ReleaseIdle(storeIdle)
+	}
+}
+
 // CloseChunkStore releases the store (shutdown, tests).
 func (m *Manager) CloseChunkStore() {
 	m.chunks.mu.Lock()
@@ -117,6 +137,21 @@ func (m *Manager) storeBackup(ctx context.Context, appName string, id int64) {
 	if err != nil {
 		return
 	}
+	// The snapshot directory is on the disk already; the store copy needs
+	// room for what it adds. Refused, the directory stays the backup of
+	// record and the row says why the store has no copy.
+	size := b.SizeBytes
+	if size <= 0 {
+		size = fsx.DirSize(ctx, b.Path)
+	}
+	rctx, roomed := step(ctx, "store-room")
+	err = m.ensureRoom(rctx, "its copy in the backup store", m.storeAdds(b.AppID, b.ID, size)+packScratch)
+	roomed(err)
+	if err != nil {
+		m.Log.Warn("backup store copy skipped", "app", appName, "backup", id, "err", err)
+		m.Store.SetBackupStore(id, "", "", err.Error())
+		return
+	}
 	snapID, err := m.writeToStore(ctx, appName, b)
 	if err != nil {
 		m.Log.Warn("backup store copy failed", "app", appName, "backup", id, "err", err)
@@ -129,7 +164,9 @@ func (m *Manager) storeBackup(ctx context.Context, appName string, id int64) {
 	}
 	// The store holds it whole: the directory can go (retireClassic keeps
 	// an anchor while the app has not yet proven its store copies restore).
+	_, retired := step(ctx, "store-retire")
 	m.retireClassic(appName)
+	retired(nil)
 }
 
 func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Backup) (string, error) {
@@ -137,19 +174,34 @@ func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Bac
 	if err != nil {
 		return "", err
 	}
-	ents, err := os.ReadDir(b.Path)
+	wctx, wrote := step(ctx, "store-write")
+	snap, err := m.writeSnapshot(wctx, cs, appName, b)
+	wrote(err)
 	if err != nil {
 		return "", err
+	}
+	vctx, verified := step(ctx, "store-verify")
+	err = m.verifyInStore(vctx, cs, snap, b)
+	verified(err)
+	return snap.ID, err
+}
+
+// writeSnapshot chunks a backup's snapshot directory into the store as
+// one snapshot of the app's series.
+func (m *Manager) writeSnapshot(ctx context.Context, cs *chunkstore.Store, appName string, b *store.Backup) (*chunkstore.Snapshot, error) {
+	ents, err := os.ReadDir(b.Path)
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	w, err := cs.Begin(Series(appName))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer w.Abort()
 	for _, e := range ents {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return nil, err
 		}
 		// A snapshot directory is flat: artifact.tar and manifest.json, or
 		// meta.json, volume tars and dumps. Anything else (a link, a
@@ -159,11 +211,11 @@ func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Bac
 		}
 		info, err := e.Info()
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		f, err := os.Open(filepath.Join(b.Path, e.Name()))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		name, r, err := storedForm(e.Name(), f)
 		if err == nil {
@@ -172,7 +224,7 @@ func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Bac
 		}
 		f.Close()
 		if err != nil {
-			return "", fmt.Errorf("%s: %w", e.Name(), err)
+			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 	}
 	created, _ := time.Parse(time.RFC3339, b.CreatedAt)
@@ -181,11 +233,7 @@ func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Bac
 	}
 	meta, _ := json.Marshal(StoreMeta{App: appName, Kind: b.Kind, Mode: backupMode(b), CreatedAt: b.CreatedAt,
 		Format: b.Format, SHA256: b.SHA256, Manifest: b.Manifest, SourceBackupID: b.ID})
-	snap, err := w.Commit(filepath.Base(b.Path), created, meta)
-	if err != nil {
-		return "", err
-	}
-	return snap.ID, m.verifyInStore(ctx, cs, snap, b)
+	return w.Commit(filepath.Base(b.Path), created, meta)
 }
 
 // storedForm is how a snapshot directory's file goes into the store: as it
@@ -241,6 +289,21 @@ func (m *Manager) verifyInStore(ctx context.Context, cs *chunkstore.Store, snap 
 		err = fmt.Errorf("the store snapshot has no artifact.tar")
 	}
 	return err
+}
+
+// StoreHasSnapshot reports whether the incremental store still holds the
+// named snapshot: the question of whether a backup that keeps no directory
+// of its own can still be restored from.
+func (m *Manager) StoreHasSnapshot(id string) bool {
+	if id == "" {
+		return false
+	}
+	cs, err := m.ChunkStore()
+	if err != nil {
+		return false
+	}
+	_, err = cs.Snapshot(id)
+	return err == nil
 }
 
 // dropFromStore removes a backup's store snapshot ahead of its row. Its
@@ -333,13 +396,17 @@ func (m *Manager) dropSeriesFromStore(appName string) error {
 // restarted mid-night catches up. Between upkeeps, a nearly full disk is
 // still seen to within the hour (guardSpaceBetween).
 func (m *Manager) maintainStore(ctx context.Context, now time.Time, hour int) {
-	if !maintenanceDue(m.Store, now, hour) {
+	if !maintenanceDue(m.Store, now, hour) || now.Before(m.healRetryAt) {
 		m.guardSpaceBetween(ctx, now)
 		return
 	}
 	if err := m.convertStore(ctx); err != nil {
 		m.Log.Error("backup store: applying the encryption setting", "err", err)
-		m.Notify("Backup encryption change failed", "Fog could not rewrite the backups for the new encryption setting and left them as they were; it will try again tomorrow night. "+err.Error(), false)
+		msg := "Fog could not rewrite the backups for the new encryption setting and left them as they were; it will try again tomorrow night. " + err.Error()
+		m.Store.CreateNotice(NoticeConvertFailed, "", "The backup encryption change did not finish", msg)
+		m.Notify("Backup encryption change failed", msg, false)
+	} else {
+		m.Store.DismissNoticeByKind(NoticeConvertFailed, "")
 	}
 	// A new store key goes into a recovery kit tonight, not when the daily
 	// kit is next due: until then it exists only in fog's own database.
@@ -378,12 +445,102 @@ func (m *Manager) maintainStore(ctx context.Context, now time.Time, hour int) {
 			if m.HealChunks != nil {
 				failed, err := m.HealChunks(ctx, cs, crep.BadChunks)
 				healed = err == nil && len(failed) == 0
+				if errors.Is(err, ErrHealDeferred) {
+					// The offsite copy holds the pieces but could not be
+					// reached. Tonight's upkeep is not marked done, so the
+					// repair is tried again — hourly, not every tick.
+					m.Log.Warn("backup store: repair deferred, the offsite copy could not be reached", "chunks", len(failed))
+					m.healRetryAt = now.Add(time.Hour)
+					return
+				}
 			}
 			if !healed {
-				m.Notify("Backup damage found",
-					fmt.Sprintf("Part of the backup disk no longer reads back as it was written (%d pieces) and there was no other copy to repair it from. Check the backup disk; the backups that use those pieces will fail their next check.", len(crep.BadChunks)), false)
+				msg := fmt.Sprintf("Part of the backup disk no longer reads back as it was written (%d pieces) and there was no other copy to repair it from. Check the backup disk; the backups that use those pieces will fail their next check.", len(crep.BadChunks))
+				m.Store.CreateNotice(NoticeDamage, "", "Part of the backup disk is damaged", msg)
+				m.Notify("Backup damage found", msg, false)
 			}
 		}
 	}
 	m.Store.SetSetting(SettingStoreMaintainedAt, time.Now().UTC().Format(time.RFC3339))
+}
+
+// storeCopyTimeout bounds a store copy that runs on its own, after the
+// change it came before has gone ahead: nothing waits on it to give up.
+const storeCopyTimeout = 2 * time.Hour
+
+// beforeChange reports whether a snapshot of kind stands in front of a
+// change someone is waiting on: an update, a rollback, a maintenance plan.
+func beforeChange(kind string) bool { return strings.HasPrefix(kind, "pre-") }
+
+// storeCopy puts a finished backup into the store. A snapshot in front of
+// a change does it in the background, so the change goes ahead once the
+// snapshot directory is written and checked. The directory is the backup
+// of record and restores on its own, and a store copy never failed the
+// backup anyway. Making the update wait for the copy meant reading the
+// data twice more (chunking it in, then reading it back) while the
+// operator watched. That wait is what made people skip the snapshot.
+//
+// A copy that cannot start now (the backup folder is being moved), or that
+// stops partway, leaves the row without a store snapshot. The nightly
+// upkeep picks it up from there (importClassic).
+func (m *Manager) storeCopy(ctx context.Context, appName, kind string, id int64) {
+	if !beforeChange(kind) {
+		m.storeBackup(ctx, appName, id)
+		return
+	}
+	release, err := m.HoldDir()
+	if err != nil {
+		m.Log.Info("backup store copy left for the nightly upkeep", "app", appName, "backup", id, "err", err)
+		return
+	}
+	done := make(chan struct{})
+	m.pendingStore.Store(id, done)
+	m.storing.Add(1)
+	go func() {
+		defer m.storing.Done()
+		defer release()
+		defer func() {
+			m.pendingStore.Delete(id)
+			close(done)
+		}()
+		defer func() {
+			if v := recover(); v != nil {
+				m.Log.Error("backup store copy panicked", "app", appName, "backup", id, "panic", v)
+			}
+		}()
+		bctx, txn := glass.Start(context.WithoutCancel(ctx), "job", "backup-store")
+		txn.Attr("app", appName)
+		txn.Attr("kind", kind)
+		bctx, cancel := context.WithTimeout(bctx, storeCopyTimeout)
+		defer cancel()
+		m.storeBackup(bctx, appName, id)
+		var err error
+		if b, _ := m.Store.BackupByID(id); b != nil && b.StoreError != "" {
+			err = errors.New(b.StoreError)
+		}
+		txn.End(err)
+	}()
+}
+
+// WaitStored waits for the store copies storeCopy started in the
+// background.
+func (m *Manager) WaitStored() { m.storing.Wait() }
+
+// settled is b once no store copy of it is running, re-read so it says
+// where the files are now: the copy may have moved them into the store and
+// retired the directory b still names.
+func (m *Manager) settled(ctx context.Context, b *store.Backup) (*store.Backup, error) {
+	if m == nil {
+		return b, nil // a directory read needs no manager, and nothing is pending
+	}
+	v, ok := m.pendingStore.Load(b.ID)
+	if !ok {
+		return b, nil
+	}
+	select {
+	case <-v.(chan struct{}):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return m.Store.BackupByID(b.ID)
 }

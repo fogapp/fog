@@ -9,24 +9,35 @@ import {
   type AppBackupStatus,
   type BackupStoreSummary,
   type CatalogResponse,
-  type ComputeOverview,
   type DisksResponse,
   type FederationInfo,
   type FileFedShare,
   type FileFedSubscription,
   type FilesBackupStatus,
   type MCPToken,
+  type MaintenanceProvider,
+  type MaintenanceSettings,
+  type AppDrift,
+  type CaseView,
+  type HandoffView,
+  type IssuesResponse,
   type Me,
   type NasResponse,
+  type PeopleDirectory,
   type PersonMe,
+  type Shell,
   type ReachResponse,
+  type SelfUpdateStatus,
   type Settings,
   type SetupStatus,
   type SystemStatus,
+  type ConnectivityStatus,
+  type DnsView,
   type TunnelStatus,
   type VpnStatus,
 } from "./api";
 import { peerSharesKey } from "./lib/filesFed";
+import { filesKey } from "./lib/useFiles";
 
 export const settingsQuery = queryOptions({
   queryKey: ["settings"],
@@ -63,7 +74,7 @@ export const peerSharesQuery = queryOptions({
 
 // Every inbound file subscription.
 export const subscriptionsQuery = queryOptions({
-  queryKey: ["files", "subscriptions"],
+  queryKey: [...filesKey, "subscriptions"],
   queryFn: () => get<{ subscriptions: FileFedSubscription[] }>("/api/files/subscriptions"),
 });
 
@@ -84,10 +95,36 @@ export const personMeQuery = queryOptions({
   queryFn: () => get<PersonMe>("/api/people/me"),
 });
 
+// The apps the signed-in person may open, with what each asked to show in
+// fog's own pages (docs/shell-contract.md).
+// Everyone with an account here, and the invites still out.
+export const peopleQuery = queryOptions({
+  queryKey: ["people"],
+  queryFn: () => get<PeopleDirectory>("/api/people"),
+});
+
+export const shellQuery = queryOptions({
+  queryKey: ["shell"],
+  queryFn: () => get<Shell>("/api/shell"),
+});
+
 // Away access and the public tunnel: their own pages, and the dependency list.
 export const vpnQuery = queryOptions({
   queryKey: ["vpn"],
   queryFn: () => get<VpnStatus>("/api/vpn"),
+});
+
+// Whether fog can reach the Internet. Readable by every signed-in person,
+// unlike /api/system.
+export const connectivityQuery = queryOptions({
+  queryKey: ["connectivity"],
+  queryFn: () => get<ConnectivityStatus>("/api/connectivity"),
+});
+
+// Settings › Network › DNS: the saved config and the server's state.
+export const dnsQuery = queryOptions({
+  queryKey: ["dns"],
+  queryFn: () => get<DnsView>("/api/dns"),
 });
 
 export const tunnelQuery = queryOptions({
@@ -95,17 +132,41 @@ export const tunnelQuery = queryOptions({
   queryFn: () => get<TunnelStatus>("/api/tunnel"),
 });
 
-// Settings › Compute: paired machines and the pools apps see. Machines come
-// and go online on their own, so it's polled while the page is open.
-export const computeQuery = queryOptions({
-  queryKey: ["compute"],
-  queryFn: () => get<ComputeOverview>("/api/compute"),
-  refetchInterval: 5000,
-});
-
 export const mcpTokensQuery = queryOptions({
   queryKey: ["mcp-tokens"],
   queryFn: () => get<{ tokens: MCPToken[] }>("/api/settings/mcp-tokens"),
+});
+
+export const maintenanceProviderQuery = queryOptions({
+  queryKey: ["maintenance-provider"],
+  queryFn: () => get<MaintenanceProvider>("/api/maintenance/provider"),
+});
+
+// Whether Maintenance is on, and what the mechanic does on its own. The
+// sidebar, the Inbox's Investigate and Settings › Server › Maintenance all
+// read it.
+export const maintenanceSettingsQuery = queryOptions({
+  queryKey: ["maintenance-settings"],
+  queryFn: () => get<MaintenanceSettings>("/api/maintenance/settings"),
+});
+
+export const driftQuery = queryOptions({
+  queryKey: ["maintenance-drift"],
+  queryFn: () => get<AppDrift[]>("/api/maintenance/drift"),
+  refetchInterval: 30_000,
+});
+
+export const casesQuery = queryOptions({
+  queryKey: ["maintenance-cases"],
+  queryFn: () => get<CaseView[]>("/api/maintenance/cases"),
+  refetchInterval: 10_000,
+});
+
+// What fog has handed to Devop, and what Devop last said of each.
+export const handoffsQuery = queryOptions({
+  queryKey: ["maintenance-handoffs"],
+  queryFn: () => get<HandoffView[]>("/api/maintenance/handoffs"),
+  refetchInterval: 30_000,
 });
 
 export const reachQuery = queryOptions({
@@ -132,4 +193,23 @@ export const errorGroupKey = ["error-group"] as const;
 export const backupsStatusQuery = queryOptions({
   queryKey: ["backups-status"],
   queryFn: () => get<{ apps: AppBackupStatus[]; files: FilesBackupStatus; store?: BackupStoreSummary }>("/api/backups/status"),
+});
+
+// Issues, one read per half of the set: open, or done. Anything that
+// changes an issue invalidates issuesKey, which refreshes both.
+export const issuesKey = ["issues"] as const;
+export const issuesQuery = (status: "open" | "done") =>
+  queryOptions({
+    queryKey: [...issuesKey, status],
+    queryFn: () => get<IssuesResponse>(`/api/issues?status=${status}`),
+  });
+
+// Notices are read where they are shown (inbox/Notices.tsx); an issue
+// action refreshes them too.
+export const noticesKey = ["notices"] as const;
+
+// Fog's own release: what is running and what the source offers.
+export const selfUpdateQuery = queryOptions({
+  queryKey: ["self-update"],
+  queryFn: () => get<SelfUpdateStatus>("/api/system/self-update"),
 });

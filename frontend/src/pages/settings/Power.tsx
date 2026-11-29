@@ -4,10 +4,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { get, post, type SetupStatus } from "../../api";
-import { Spinner, errorText } from "../../components/Async";
+import { ErrorLine, Spinner, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { usePollUntilRestart } from "../../lib/usePollUntilRestart";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { SettingsPage } from "./Frame";
 
 // Reboot or shut down the host from the UI — the box usually has no keyboard
@@ -16,7 +17,7 @@ import { SettingsPage } from "./Frame";
 // request, the reboot reloads only once the box has gone down and come back,
 // and the shutdown says "off" only once the box has stopped answering.
 export default function Power() {
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   // The shared poll carries the guard this section pioneered: only a
   // recovery after an observed outage counts — polling too early would see
   // the still-running server and reload into the shutdown.
@@ -26,23 +27,23 @@ export default function Power() {
 
   async function reboot() {
     if (!(await ask({ title: "Reboot the server?", body: "Every app goes down until it's back — usually a minute or two.", action: "Reboot", danger: true }))) return;
-    setError("");
+    err.clear();
     try {
       await post("/api/system/reboot");
       restart.begin({ intervalMs: 3000, deadlineMs: 5 * 60_000 });
     } catch (e) {
-      setError(errorText(e, "Reboot request failed"));
+      err.set(errorText(e, "Reboot request failed"));
     }
   }
 
   async function shutdown() {
     if (!(await ask({ title: "Shut the server down?", body: "Every app goes down with it, and nothing comes back until someone presses the power button on the box.", action: "Shut down", danger: true }))) return;
-    setError("");
+    err.clear();
     try {
       await post("/api/system/shutdown");
       halt.begin();
     } catch (e) {
-      setError(errorText(e, "Shutdown request failed"));
+      err.set(errorText(e, "Shutdown request failed"));
     }
   }
 
@@ -52,7 +53,7 @@ export default function Power() {
         <Button variant="danger" onClick={reboot}>Reboot server</Button>
         <Button variant="danger" onClick={shutdown}>Shut down server</Button>
       </div>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
       {dialog}
       {restart.timedOut && (
         <p className="text-sm text-warn">

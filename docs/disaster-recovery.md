@@ -20,8 +20,7 @@ With a nightly backup hour set (Settings → Storage → Backups):
   damage is repaired from the offsite copy when there is one. Encrypting the
   store is an option (Settings → Storage → Backups); off by default, so a
   backup disk restores even without the recovery kit.
-- **Per-app artifacts** — apps on `backup.mode: delegated` (most of the
-  catalog's own apps, fin, hub and feed among them) produce a single
+- **Per-app artifacts** — apps on `backup.mode: delegated` (Fin among them) produce a single
   `artifact.tar` (database dump + file state + manifest) that fog
   checksum-verifies at download, writes into the store, reads back and
   checks against that same digest. `fog-backup/2` producers leave the
@@ -75,10 +74,10 @@ With a nightly backup hour set (Settings → Storage → Backups):
   what changed. [locker-contract.md](locker-contract.md) is the
   format, readable without a fog.
 
-Feed's media archive is deliberately outside the artifact (multi-TB host
-path). Its artifact manifest declares the archive; back the tree up with
-restic (feed:docs/operations.md), and after a restore the nightly media
-integrity sweep re-fetches anything the tree is missing.
+An app may keep a large media archive deliberately outside its artifact (a
+multi-TB host path). Its artifact manifest declares the archive as
+`external`; inside Drive, Drive's nightly snapshot covers it, and a host path
+outside Drive is yours to back up (restic, say) and restore before the app.
 
 ## Restore one app
 
@@ -97,7 +96,7 @@ integrity sweep re-fetches anything the tree is missing.
 
   The app's preflight has the final word: wrong app, newer schema, corrupt
   components, or mismatched encryption keys refuse; a changed host identity
-  (feed's `FEED_HOST`, manor's WebAuthn RP ID) demands explicit confirmation
+  (a host the app's data is bound to, a WebAuthn RP ID) demands explicit confirmation
   because federation follows / passkeys break silently otherwise.
 
 Secrets note: artifacts carry key **fingerprints**, never values. On the
@@ -149,8 +148,9 @@ step 3 below.
    shows the peers again each copy refills on its next sync (*Sync now*
    on the peer's card hurries it). Files you contributed to a peer's drop
    box are in the snapshot like any other file of yours.
-6. Feed only: remount the media host path (restic-restore it first if the
-   tree was lost); the integrity sweep reconciles the rest.
+6. An app with an `external` archive on a host path outside Drive: remount
+   it (restoring it first from wherever you backed it up, if it was lost)
+   before restoring the app.
 
 ## Rebuilding an app from its manifest
 

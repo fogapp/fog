@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -331,6 +332,35 @@ func TestRepackKeepsData(t *testing.T) {
 	}
 }
 
+// A pack still holding more live than dead bytes is rewritten once less
+// than 70% of it is live, not only once it falls under half.
+func TestRepackDefaultThreshold(t *testing.T) {
+	e := newEnv(t)
+	// One pack big enough to hold both files, so its live share is theirs.
+	s, err := Open(e.dir, Options{IndexPath: e.index, Create: true, Params: smallParams, PackSize: 1 << 20, Now: e.clk.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	w, _ := s.Begin("app/hub")
+	keep := randBytes(12, 120<<10)
+	w.AddBytes("keep", 0o600, keep)
+	w.AddBytes("drop", 0o600, randBytes(13, 80<<10))
+	a, err := w.Commit("20261101-030000", time.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot(t, s, "app/hub", "20261102-030000", map[string][]byte{"keep": keep})
+	s.Delete(a.ID)
+	e.clk.t = e.clk.t.Add(25 * time.Hour)
+	if rep, err := s.GC(context.Background(), GCOptions{DryRun: true, RepackBelow: 0.5}); err != nil || rep.Repacked != 0 {
+		t.Fatalf("a 60%%-live pack repacked under a 50%% threshold: %+v %v", rep, err)
+	}
+	if rep, err := s.GC(context.Background(), GCOptions{DryRun: true}); err != nil || rep.Repacked == 0 {
+		t.Fatalf("a 60%%-live pack was not repacked by default: %+v %v", rep, err)
+	}
+}
+
 func TestCheckFindsDamageAndHealRepairs(t *testing.T) {
 	e := newEnv(t)
 	s := e.open()
@@ -539,5 +569,108 @@ func TestVerifySnapshotReadsEverythingBack(t *testing.T) {
 	f.Close()
 	if err := s.VerifySnapshot(context.Background(), snap); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("damaged snapshot must fail as corrupt: %v", err)
+	}
+}
+
+// Packs and entry lists are spooled through tmp/ while a snapshot is built;
+// nothing may be left there once it is committed or abandoned, and what was
+// spooled must read back whole, plain or sealed, compressible or not.
+func TestSpoolsReadBackAndLeaveNothing(t *testing.T) {
+	for _, key := range [][]byte{nil, bytes.Repeat([]byte{7}, 32)} {
+		e := newEnv(t)
+		e.key = key
+		s := e.open()
+		files := map[string][]byte{
+			"random": randBytes(20, 300<<10),
+			"text":   bytes.Repeat([]byte("fog keeps working offline\n"), 20000),
+		}
+		for i := range 300 {
+			files[fmt.Sprintf("many/%c/%d", 'a'+i%26, i)] = randBytes(uint64(100+i), 100)
+		}
+		snap := snapshot(t, s, "app/hub", "20261101-030000", files)
+		for name, want := range files {
+			if got, err := readFile(t, s, snap, name); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("encrypted=%v %s: %v", key != nil, name, err)
+			}
+		}
+		if rep, err := s.CheckPacks(context.Background(), 0); err != nil || !rep.OK() || rep.Packs < 2 {
+			t.Fatalf("encrypted=%v check %+v %v", key != nil, rep, err)
+		}
+		w, _ := s.Begin("app/hub")
+		w.AddBytes("gone", 0o600, randBytes(21, 100<<10))
+		w.Abort()
+		if ents, _ := os.ReadDir(filepath.Join(e.dir, "tmp")); len(ents) != 0 {
+			t.Fatalf("encrypted=%v: %d files left in tmp/", key != nil, len(ents))
+		}
+	}
+}
+
+// An idle store gives back its index and codecs and takes them up again on
+// its next use, never while a writer is open, and never under a reader:
+// readers and writers carry on while something keeps asking it to let go.
+func TestReleaseIdleIsTransparent(t *testing.T) {
+	e := newEnv(t)
+	s := e.open()
+	data := randBytes(30, 200<<10)
+	snap := snapshot(t, s, "app/hub", "20261101-030000", map[string][]byte{"f": data})
+	if s.ReleaseIdle(time.Hour) {
+		t.Fatal("released a store used a moment ago")
+	}
+	if !s.ReleaseIdle(0) || s.ReleaseIdle(0) {
+		t.Fatal("an idle store should release once")
+	}
+	if got, err := readFile(t, s, snap, "f"); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read after release: %v", err)
+	}
+	w, _ := s.Begin("app/hub")
+	if s.ReleaseIdle(0) {
+		t.Fatal("released under an open writer")
+	}
+	w.AddBytes("g", 0o600, randBytes(31, 100<<10))
+	if _, err := w.Commit("20261102-030000", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var releaser sync.WaitGroup
+	releaser.Add(1)
+	go func() {
+		defer releaser.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				s.ReleaseIdle(0)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 5 {
+				if got, err := readFile(t, s, snap, "f"); err != nil || !bytes.Equal(got, data) {
+					t.Errorf("read while releasing: %v", err)
+					return
+				}
+				b := randBytes(uint64(100+i*10+j), 50<<10)
+				snapshot(t, s, fmt.Sprintf("app/r%d", i), fmt.Sprintf("2026110%d-0300%02d", i+1, j), map[string][]byte{"x": b})
+				if _, err := s.Stats(); err != nil {
+					t.Errorf("stats while releasing: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	releaser.Wait()
+	if _, err := s.GC(context.Background(), GCOptions{}); err != nil {
+		t.Fatalf("collect after releases: %v", err)
+	}
+	s.Close()
+	if _, err := s.Begin("app/hub"); err == nil {
+		t.Fatal("a closed store began a snapshot")
 	}
 }

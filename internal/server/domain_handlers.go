@@ -2,13 +2,15 @@ package server
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"gitea.lan/matthew/fog/internal/dockerx"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+
+	"gitea.lan/matthew/fog/internal/dockerx"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/dnssync"
@@ -78,7 +80,11 @@ func (s *Server) handleDomainStatus(w http.ResponseWriter, r *http.Request) {
 	// has (the move-to-a-new-LAN case) is "stale", never "ok" — reporting it
 	// as fine is how an outage hides behind a green checkmark.
 	res["wildcardRecord"] = "unknown"
-	if tokErr == nil {
+	// Cloudflare's API is on the Internet: with it down the record's state
+	// stays "unknown" and the page says why, at once.
+	offline := s.conn.Offline()
+	res["offline"] = offline
+	if tokErr == nil && !offline {
 		if cf, err := s.keeper().CloudflareClient(); err == nil {
 			if zone, err := cf.FindZone(ctx, domain); err == nil {
 				res["wildcardRecord"] = "missing"
@@ -100,7 +106,12 @@ func (s *Server) handleDomainStatus(w http.ResponseWriter, r *http.Request) {
 
 	if proxyRunning {
 		host := "fog." + domain
-		if ips, err := net.DefaultResolver.LookupHost(ctx, host); err == nil && len(ips) > 0 {
+		// Bounded: a resolver with no upstream can take its whole timeout
+		// to say no, and this page is polled.
+		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		ips, err := net.DefaultResolver.LookupHost(lctx, host)
+		cancel()
+		if err == nil && len(ips) > 0 {
 			res["resolvedIps"] = ips
 			client := &http.Client{Timeout: 2 * time.Second}
 			if resp, err := client.Get("https://" + host + "/api/setup/status"); err == nil {
@@ -338,6 +349,19 @@ func (s *Server) handleReachBeacon(w http.ResponseWriter, r *http.Request) {
 </main></body>`, where, seen.IP)
 }
 
+// domainVerifyClient is the HTTPS check's client, one for every poll: a
+// transport made per request left its idle connection behind each time.
+// It trusts DNS for routing and verifies the certificate normally (the
+// URL's host is the name checked). Keep-alives are off: each poll must
+// dial afresh, or a connection kept from before the name moved (LAN to
+// WAN) would answer for an address the name no longer has.
+var domainVerifyClient = sync.OnceValue(func() *http.Client {
+	return &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+})
+
 func (s *Server) handleDomainApply(w http.ResponseWriter, r *http.Request) {
 	if err := s.proxy.Apply(r.Context()); err != nil {
 		writeError(w, err)
@@ -372,14 +396,7 @@ func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &http.Client{
-		Timeout: 4 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{ServerName: host},
-			// Trust DNS for routing but verify the certificate normally.
-		},
-	}
-	resp, herr := client.Get("https://" + host + "/api/setup/status")
+	resp, herr := domainVerifyClient().Get("https://" + host + "/api/setup/status")
 	if herr == nil {
 		resp.Body.Close()
 		res["httpsOk"] = true
@@ -402,24 +419,48 @@ func (s *Server) handleDomainVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// fqdnTemplatedApps lists apps whose env stamps {{fqdn}} at deploy — they
-// need a redeploy to learn the new hostname.
+// fqdnTemplatedApps lists apps whose env stamps a hostname at deploy — their
+// own {{fqdn}}, or where people open an app they are connected to
+// ({{public_url}} in its offer) — so they need a redeploy to learn the new
+// one.
 func (s *Server) fqdnTemplatedApps() []string {
 	out := []string{}
 	list, err := apps.WithSpecs(s.store)
 	if err != nil {
 		return out
 	}
+	recorded, _ := s.store.AllAppIntegrations()
+	connected, _ := s.store.ConnectedIntegrations()
+	// The offers that name where people open their provider, as
+	// "<provider>/<offer id>".
+	public := map[string]bool{}
+	for _, a := range list {
+		if a.Spec == nil {
+			continue
+		}
+		conn := apps.EffectiveConnection(a.Spec, apps.ParseDeclared(recorded[a.ID]))
+		if conn == nil {
+			continue
+		}
+		for _, o := range conn.Offers {
+			if len(o.SpecEnv()) < len(o.Env) {
+				public[a.Name+"/"+o.ID] = true
+			}
+		}
+	}
 	for _, a := range list {
 		spec := a.Spec
 		if spec == nil {
 			continue
 		}
+		templated := slices.ContainsFunc(connected, func(in store.Integration) bool {
+			return in.AppID == a.ID && public[in.Provider+"/"+in.Offer]
+		})
 		for _, v := range spec.Env {
-			if strings.Contains(v, "{{fqdn}}") {
-				out = append(out, a.Name)
-				break
-			}
+			templated = templated || strings.Contains(v, "{{fqdn}}")
+		}
+		if templated {
+			out = append(out, a.Name)
 		}
 	}
 	return out

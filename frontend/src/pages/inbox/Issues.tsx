@@ -6,17 +6,22 @@
 // archive rather than the two sub-tabs this used to carry, which split a
 // short list into two shorter ones for no gain.
 
+import InvestigateButton from "../../components/InvestigateButton";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { get, post, type Issue, type IssuesResponse, type IssuesSummary } from "../../api";
-import { LoadError, Loading, StaleNote, errorText, phaseOf } from "../../components/Async";
+import { get, post, type Issue, type IssuesSummary } from "../../api";
+import { ErrorLine, LoadError, Loading, StaleNote, errorText, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
+import Markdown from "../../components/Markdown";
+import { plainLine } from "../../lib/plainLine";
 import { timeAgo } from "../../lib/format";
-import { inboxSummaryKey } from "../../lib/useInbox";
+import { inboxSummaryKey, useMarkViewed } from "../../lib/useInbox";
+import { issuesKey, issuesQuery, noticesKey } from "../../queries";
 import { NoticeBadge, NoticeDetail, noticeSel, useDismissNotice, useNotices } from "./Notices";
 import { DetailPane, EmptyList, InboxRow, InboxSplit, NoSelection, Tag } from "./Split";
 import { displayName } from "../../lib/displayName";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 const CATEGORY_LABELS: Record<string, string> = {
   database: "Database",
@@ -25,6 +30,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   storage: "Storage",
   runtime: "Runtime",
   host: "Fog host",
+  app: "Reported by an app",
 };
 
 const SEVERITY_RANK: Record<string, number> = { critical: 0, warning: 1, info: 2 };
@@ -59,32 +65,26 @@ function SeverityBadge({ issue }: { issue: Issue }) {
 export default function Issues({ archive }: { archive?: boolean }) {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
-  const [actionError, setActionError] = useState("");
+  const actionErr = useErrorLine();
 
   // "open" and "done" are the two halves of the whole set: the tab you are
   // on decides which, and there is no third state to filter to.
   const status = archive ? "done" : "open";
-  const q = useQuery({
-    queryKey: ["issues", status],
-    queryFn: () => get<IssuesResponse>(`/api/issues?status=${status}`),
-    refetchInterval: 15000,
-  });
+  const q = useQuery({ ...issuesQuery(status), refetchInterval: 15000 });
 
   const refresh = () =>
     Promise.all([
-      qc.invalidateQueries({ queryKey: ["issues"] }),
-      qc.invalidateQueries({ queryKey: ["notices"] }),
+      qc.invalidateQueries({ queryKey: issuesKey }),
+      qc.invalidateQueries({ queryKey: noticesKey }),
       qc.invalidateQueries({ queryKey: inboxSummaryKey }),
     ]);
 
   const act = useMutation({
     mutationFn: ({ id, action }: { id: number; action: "ack" | "unack" }) =>
       post(`/api/issues/${id}/${action}`),
-    onSuccess: () => {
-      setActionError("");
-      return refresh();
-    },
-    onError: (e) => setActionError(errorText(e, "Action failed")),
+    onMutate: actionErr.clear,
+    onSuccess: () => refresh(),
+    onError: actionErr.fail("Action failed"),
   });
   // Fixes fog can apply itself: mount what an app cannot see of the apps it
   // uses, or restart one holding a dead handle on a folder.
@@ -93,11 +93,9 @@ export default function Issues({ archive }: { archive?: boolean }) {
       kind === "app-unwired"
         ? post(`/api/apps/${encodeURIComponent(app)}/wire`)
         : post(`/api/apps/${encodeURIComponent(app)}/actions`, { action: "restart" }),
-    onSuccess: () => {
-      setActionError("");
-      return refresh();
-    },
-    onError: (e) => setActionError(errorText(e, "Fix failed")),
+    onMutate: actionErr.clear,
+    onSuccess: () => refresh(),
+    onError: actionErr.fail("Fix failed"),
   });
 
   // "Scanning…" holds until the sweep's own timestamp advances past where it
@@ -117,12 +115,12 @@ export default function Issues({ archive }: { archive?: boolean }) {
       await post("/api/issues/scan");
       return baseline;
     },
+    onMutate: actionErr.clear,
     onSuccess: (baseline) => {
-      setActionError("");
       setScanning(true);
       void watchScan(baseline);
     },
-    onError: (e) => setActionError(errorText(e, "Scan failed")),
+    onError: actionErr.fail("Scan failed"),
   });
 
   async function watchScan(baseline: string) {
@@ -138,7 +136,7 @@ export default function Issues({ archive }: { archive?: boolean }) {
         // A dropped poll isn't an answer; keep asking until the deadline.
       }
       if (Date.now() > deadline) {
-        setActionError("The scan hasn't reported finishing after a minute — it may still be running. The list shows the last recorded sweep.");
+        actionErr.set("The scan hasn't reported finishing after a minute — it may still be running. The list shows the last recorded sweep.");
         break;
       }
     }
@@ -163,6 +161,8 @@ export default function Issues({ archive }: { archive?: boolean }) {
   // empties rather than showing a ghost.
   const current = issues.find((i) => i.id === selectedId) ?? null;
   const currentNotice = notices.find((n) => noticeSel(n.id) === sel) ?? null;
+  useMarkViewed("issues", current?.id ?? null);
+  useMarkViewed("notices", currentNotice?.id ?? null);
   const select = (id: string | number | null) => {
     const next = new URLSearchParams(params);
     if (id === null) next.delete("sel");
@@ -171,7 +171,7 @@ export default function Issues({ archive }: { archive?: boolean }) {
   };
   const dismiss = useDismissNotice(
     () => select(null),
-    (e) => setActionError(errorText(e, "Couldn't dismiss the notice")),
+    actionErr.fail("Couldn't dismiss the notice"),
   );
 
   return (
@@ -189,7 +189,7 @@ export default function Issues({ archive }: { archive?: boolean }) {
               </Button>
             </div>
           )}
-          {actionError && <p className="px-4 py-2 text-sm text-warn">{actionError}</p>}
+          <ErrorLine error={actionErr.error} className="px-4 py-2 text-sm text-warn" />
           {!archive && noticesQ.isError && (
             <p className="px-4 py-2 text-sm text-warn">{errorText(noticesQ.error, "Couldn't load notices")} — issues below are still current.</p>
           )}
@@ -222,7 +222,7 @@ export default function Issues({ archive }: { archive?: boolean }) {
                 title={displayName(n.title)}
                 when={timeAgo(n.createdAt)}
                 tag={n.app ? <Tag>{n.app}</Tag> : undefined}
-                subtitle={n.body ? displayName(n.body.split("\n")[0]) : undefined}
+                subtitle={n.body ? displayName(plainLine(n.body)) : undefined}
               />
             ))}
             {issues.map((i) => (
@@ -262,6 +262,9 @@ export default function Issues({ archive }: { archive?: boolean }) {
                 </div>
                 <h2 className="mt-2 break-words text-lg font-semibold text-ink">{current.title}</h2>
               </div>
+              {current.status !== "resolved" && (
+                <InvestigateButton source={`issue:${current.id}`} app={current.appName || undefined} />
+              )}
               {current.status === "open" && (
                 <Button size="sm" onClick={() => act.mutate({ id: current.id, action: "ack" })} disabled={act.isPending}>
                   Acknowledge
@@ -274,12 +277,32 @@ export default function Issues({ archive }: { archive?: boolean }) {
               )}
             </div>
 
-            {current.detail && <p className="mt-4 text-sm text-ink-muted">{current.detail}</p>}
+            {current.kind === "app-reported" && (
+              <p className="mt-3 text-hint text-ink-muted">
+                {current.appName ?? "The app"} reported this itself; the words are its own.
+                {!current.fix && current.fixUrl?.startsWith("https://") && (
+                  <>
+                    {" "}
+                    <a href={current.fixUrl} target="_blank" rel="noreferrer" className="font-medium text-accent underline underline-offset-2">
+                      Open it in {current.appName ?? "the app"} →
+                    </a>
+                  </>
+                )}
+              </p>
+            )}
+
+            {current.detail && (
+              <div className="mt-4">
+                <Markdown breaks className="text-ink-muted">{current.detail}</Markdown>
+              </div>
+            )}
 
             {current.fix && (
               <div className="mt-4 rounded-md border border-accent/30 bg-accent/10 px-3 py-2">
                 <p className="subhead text-accent">Fix</p>
-                <p className="mt-1 whitespace-pre-line break-words text-sm text-accent">{current.fix}</p>
+                <div className="mt-1">
+                  <Markdown breaks className="text-accent">{current.fix}</Markdown>
+                </div>
                 {current.appName && (current.kind === "app-unwired" || current.kind === "app-mount-stale") && current.status !== "resolved" && (
                   <Button
                     size="sm"
@@ -290,14 +313,25 @@ export default function Issues({ archive }: { archive?: boolean }) {
                     {current.kind === "app-unwired" ? "Mount them" : `Restart ${current.appName}`}
                   </Button>
                 )}
-                {current.fixUrl && (
-                  <Link
-                    to={current.fixUrl}
-                    className="mt-1.5 inline-block text-sm font-medium text-accent underline underline-offset-2 hover:text-accent"
-                  >
-                    Go to the fix →
-                  </Link>
-                )}
+                {current.fixUrl &&
+                  (current.fixUrl.startsWith("https://") ? (
+                    // An app's own issue links to the app (docs/issues-contract.md).
+                    <a
+                      href={current.fixUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-1.5 inline-block text-sm font-medium text-accent underline underline-offset-2 hover:text-accent"
+                    >
+                      Open it in {current.appName ?? "the app"} →
+                    </a>
+                  ) : (
+                    <Link
+                      to={current.fixUrl}
+                      className="mt-1.5 inline-block text-sm font-medium text-accent underline underline-offset-2 hover:text-accent"
+                    >
+                      Go to the fix →
+                    </Link>
+                  ))}
               </div>
             )}
 

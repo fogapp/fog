@@ -9,6 +9,7 @@ import { Spinner } from "../../components/Async";
 import { formatBytes } from "../../lib/format";
 import { filesKey } from "../../lib/useFiles";
 import { cancel, clearFinished, onUploadLanded, pause, resolveConflict, resume, summary, useUploads, type UploadItem } from "../../lib/uploads";
+import { Hint } from "@/fog-ui/fog/hint";
 
 export default function UploadTray() {
   const items = useUploads();
@@ -32,11 +33,15 @@ export default function UploadTray() {
       <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
         {s.active > 0 && <Spinner />}
         <span className="min-w-0 flex-1 truncate font-medium text-ink">{label}</span>
-        <button onClick={() => setOpen((o) => !o)} className="text-ink-muted hover:text-ink" title={open ? "Collapse" : "Expand"}>
-          {open ? "▾" : "▸"}
-        </button>
+        <Hint text={open ? "Collapse" : "Expand"}>
+          <button onClick={() => setOpen((o) => !o)} className="text-ink-muted hover:text-ink" aria-label={open ? "Collapse" : "Expand"} aria-expanded={open}>
+            {open ? "▾" : "▸"}
+          </button>
+        </Hint>
         {s.active === 0 && (
-          <button onClick={clearFinished} className="text-ink-muted hover:text-ink" title="Clear">✕</button>
+          <Hint text="Clear">
+            <button onClick={clearFinished} className="text-ink-muted hover:text-ink" aria-label="Clear finished uploads">✕</button>
+          </Hint>
         )}
       </div>
       {s.active > 0 && (
@@ -94,10 +99,10 @@ function Row({ it }: { it: UploadItem }) {
         {it.status === "error" && <p className="truncate text-warn" title={it.error}>{it.error}</p>}
       </div>
       <div className="flex shrink-0 gap-1 text-ink-muted">
-        {it.status === "uploading" && <button onClick={() => pause(it.key)} className="hover:text-ink" title="Pause">⏸</button>}
-        {(it.status === "paused" || it.status === "error") && <button onClick={() => resume(it.key)} className="hover:text-ink" title="Resume">▶</button>}
+        {it.status === "uploading" && <Hint text="Pause"><button onClick={() => pause(it.key)} className="hover:text-ink" aria-label="Pause">⏸</button></Hint>}
+        {(it.status === "paused" || it.status === "error") && <Hint text="Resume"><button onClick={() => resume(it.key)} className="hover:text-ink" aria-label="Resume">▶</button></Hint>}
         {(it.status === "uploading" || it.status === "queued" || it.status === "paused" || it.status === "error" || it.status === "conflict") && (
-          <button onClick={() => cancel(it.key)} className="hover:text-ink" title="Cancel">✕</button>
+          <Hint text="Cancel"><button onClick={() => cancel(it.key)} className="hover:text-ink" aria-label="Cancel">✕</button></Hint>
         )}
       </div>
     </li>

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/appevents"
+	"gitea.lan/matthew/fog/internal/neterr"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -29,10 +30,31 @@ type Notifier struct {
 	// event (docs/events-contract.md), ntfy configured or not — so a
 	// consumer like HUD can take over routing fog's own alerts.
 	Events *appevents.Bus
+	// Unreachable, when set, reports that the ntfy server cannot be
+	// reached because the Internet is down
+	// (connectivity.Monitor.Unreachable). An alert is then held in the
+	// store and pushed by Flush when it is back, instead of being tried
+	// three times and dropped.
+	Unreachable func(target string) bool
+}
+
+func (n *Notifier) away(server string) bool {
+	return n.Unreachable != nil && n.Unreachable(server)
 }
 
 // NoticeEvent is the type of the event every Send publishes.
 const NoticeEvent = "fog.notice"
+
+// InboxEvent is the event type each notice posted to fog's Inbox goes out
+// as (docs/events-contract.md).
+const InboxEvent = "fog.inbox.notice"
+
+// InboxNotice is an InboxEvent's data. Key names what the notice is about:
+// the Inbox keeps one notice per kind and app, so a later one with the same
+// key replaces the earlier.
+func InboxNotice(kind, app, title, body string) map[string]any {
+	return map[string]any{"key": "inbox:" + kind + ":" + app, "kind": kind, "app": app, "title": title, "body": body}
+}
 
 // Send fires a notification; no-op unless ntfy is configured. Failures are
 // logged, never fatal — notifications must not break operations. Sends
@@ -46,7 +68,72 @@ func (n *Notifier) Send(title, message string, ok bool) {
 	if server == "" || topic == "" {
 		return
 	}
-	go n.send(context.Background(), server, topic, title, message, ok)
+	if n.away(server) {
+		n.hold(title, message, ok)
+		return
+	}
+	go func() {
+		// The outage may have begun seconds ago, before anything knew:
+		// an alert the network failed to carry is held like the rest.
+		if err := n.send(context.Background(), server, topic, title, message, ok); err != nil && neterr.Transport(err) {
+			n.hold(title, message, ok)
+		}
+	}()
+}
+
+// hold keeps an alert for Flush. Good news is let go: "backups complete",
+// hours late, is noise.
+func (n *Notifier) hold(title, message string, ok bool) {
+	if ok {
+		return
+	}
+	if err := n.Store.HoldAlert(title, message); err != nil {
+		n.Log.Warn("holding an alert for later", "title", title, "err", err)
+	}
+}
+
+// Flush pushes the alerts held during an outage, oldest first, after one
+// summary that says what they are. summary is given how many are held and
+// returns the summary's title and body. It stops at the first alert the
+// network fails to carry, leaving that one and the rest held, and reports
+// how many went.
+func (n *Notifier) Flush(ctx context.Context, summary func(held int) (title, body string)) (int, error) {
+	server, _ := n.Store.GetSetting(SettingNtfyServer)
+	topic, _ := n.Store.GetSetting(SettingNtfyTopic)
+	held, err := n.Store.HeldAlerts()
+	if err != nil {
+		return 0, err
+	}
+	if server == "" || topic == "" {
+		// Nowhere to push any more: the Inbox has them all.
+		for _, a := range held {
+			n.Store.DropHeldAlert(a.ID)
+		}
+		return 0, nil
+	}
+	if summary != nil {
+		if title, body := summary(len(held)); title != "" {
+			if err := n.sendOnce(ctx, server, topic, title, body, len(held) == 0); err != nil {
+				return 0, err
+			}
+		}
+	}
+	sent := 0
+	for _, a := range held {
+		body := a.Body
+		if at, perr := time.Parse(time.RFC3339, a.CreatedAt); perr == nil {
+			body = "Raised " + at.Local().Format("Mon 15:04") + ", while the Internet was down.\n" + body
+		}
+		if err := n.sendOnce(ctx, server, topic, a.Title, body, false); err != nil {
+			if neterr.Transport(err) || ctx.Err() != nil {
+				return sent, err
+			}
+			// Refused, not unreachable: it will be refused again. Let go.
+		}
+		n.Store.DropHeldAlert(a.ID)
+		sent++
+	}
+	return sent, nil
 }
 
 // publish puts the notification on the event stream. level is the one
@@ -65,11 +152,11 @@ func (n *Notifier) publish(title, message string, ok bool) {
 }
 
 // SendTo fires a notification at a specific topic on the configured server —
-// a person's own topic for chat, rather than the operator's. No-op without a
+// a person's own topic, rather than the operator's. No-op without a
 // server.
 func (n *Notifier) SendTo(topic, title, message string) {
 	server, _ := n.Store.GetSetting(SettingNtfyServer)
-	if server == "" || topic == "" {
+	if server == "" || topic == "" || n.away(server) {
 		return
 	}
 	go n.send(context.Background(), server, topic, title, message, true)
@@ -77,6 +164,10 @@ func (n *Notifier) SendTo(topic, title, message string) {
 
 // ErrNotConfigured is what SendNow answers when there is nowhere to send.
 var ErrNotConfigured = errors.New("ntfy is not configured — set a server and topic first")
+
+// ErrOffline is what SendNow answers while the Internet is down and the
+// ntfy server is on it.
+var ErrOffline = errors.New("the Internet is unreachable, so the notification can't be sent — fog will be able to once it is back")
 
 // SendNow delivers one notification and waits for the answer: the "Send
 // test" button needs to say whether the message arrived, which the
@@ -88,6 +179,9 @@ func (n *Notifier) SendNow(ctx context.Context, title, message string, ok bool) 
 	topic, _ := n.Store.GetSetting(SettingNtfyTopic)
 	if server == "" || topic == "" {
 		return ErrNotConfigured
+	}
+	if n.away(server) {
+		return ErrOffline
 	}
 	return n.send(ctx, server, topic, title, message, ok)
 }
@@ -156,6 +250,17 @@ var client = &http.Client{
 // forever, so it logs loudly and stops; 429 retries like a 5xx. Once ctx
 // ends it stops, mid-request or between attempts.
 func (n *Notifier) send(ctx context.Context, server, topic, title, message string, ok bool) error {
+	return n.sendTries(ctx, server, topic, title, message, ok, 3)
+}
+
+// sendOnce is send without the retries, for Flush: the Internet has just
+// been seen working, and a queue of alerts must not wait out three
+// attempts each if it has gone again.
+func (n *Notifier) sendOnce(ctx context.Context, server, topic, title, message string, ok bool) error {
+	return n.sendTries(ctx, server, topic, title, message, ok, 1)
+}
+
+func (n *Notifier) sendTries(ctx context.Context, server, topic, title, message string, ok bool, tries int) error {
 	target, err := topicURL(server, topic)
 	if err != nil {
 		// Never fixed by a retry; and a topic is a bearer secret on a public
@@ -164,7 +269,7 @@ func (n *Notifier) send(ctx context.Context, server, topic, title, message strin
 		return err
 	}
 	var lastErr error
-	for attempt, delay := 0, 5*time.Second; attempt < 3; attempt, delay = attempt+1, delay*5 {
+	for attempt, delay := 0, 5*time.Second; attempt < tries; attempt, delay = attempt+1, delay*5 {
 		if attempt > 0 {
 			t := time.NewTimer(delay)
 			select {
@@ -180,6 +285,9 @@ func (n *Notifier) send(ctx context.Context, server, topic, title, message strin
 			return err
 		}
 		req.Header.Set("Title", headerSafe(title))
+		// Bodies are markdown, as the Inbox renders them: a code block
+		// for a command or a Dockerfile step, backticks for a name.
+		req.Header.Set("Markdown", "yes")
 		if ok {
 			req.Header.Set("Tags", "white_check_mark")
 		} else {
@@ -211,6 +319,6 @@ func (n *Notifier) send(ctx context.Context, server, topic, title, message strin
 	if errors.As(lastErr, &ue) {
 		logged = ue.Err
 	}
-	n.Log.Warn("ntfy send failed after retries", "title", title, "err", logged)
+	n.Log.Warn("ntfy send failed", "title", title, "tries", tries, "err", logged)
 	return lastErr
 }

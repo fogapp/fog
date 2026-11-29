@@ -16,14 +16,14 @@ func TestNtfyTopicsMustBeOneSegment(t *testing.T) {
 	c := setup(t, h)
 	for _, topic := range []string{"me?email=victim@example.com", "a%2Fb", "..", "me#x", "dots.are.not.ntfy"} {
 		body := `{"ntfyTopic":"` + topic + `"}`
-		if w := do(t, h, "PUT", "/api/chat/me/prefs", body, withCookie(c)); w.Code != http.StatusBadRequest {
+		if w := do(t, h, "PUT", "/api/people/me/notifications", body, withCookie(c)); w.Code != http.StatusBadRequest {
 			t.Errorf("personal topic %q: got %d %s, want 400", topic, w.Code, w.Body)
 		}
 		if w := do(t, h, "PUT", "/api/settings", `{"ntfy_topic":"`+topic+`"}`, withCookie(c)); w.Code != http.StatusBadRequest {
 			t.Errorf("operator topic %q: got %d %s, want 400", topic, w.Code, w.Body)
 		}
 	}
-	if w := do(t, h, "PUT", "/api/chat/me/prefs", `{"ntfyTopic":"kim-phone_2"}`, withCookie(c)); w.Code != http.StatusOK {
+	if w := do(t, h, "PUT", "/api/people/me/notifications", `{"ntfyTopic":"kim-phone_2"}`, withCookie(c)); w.Code != http.StatusOK {
 		t.Errorf("plain personal topic: %d %s", w.Code, w.Body)
 	}
 	if w := do(t, h, "PUT", "/api/settings", `{"ntfy_topic":"fog-alerts"}`, withCookie(c)); w.Code != http.StatusOK {

@@ -1,0 +1,93 @@
+/*
+ * fog-ui base styles. Managed by fog-ui: change this file upstream in
+ * fog-ui, never in an app.
+ *
+ * The app's own stylesheet imports this after Tailwind, then its adapter
+ * (fog-ui.adapter.css), which maps the app's colours onto the theme
+ * colours these components use. See fog-ui/TOKENS.md.
+ */
+@import "tw-animate-css";
+
+/*
+ * shadcn's own setup sets every element's border and outline colour
+ * (`* { @apply border-border outline-ring/50 }`); without it Tailwind v4
+ * draws a bare `border` in currentColor. fog apps keep their own defaults,
+ * so the rule is scoped to shadcn's elements, which all carry data-slot.
+ * :where() keeps it at zero specificity, so any utility still wins.
+ */
+@layer base {
+  :where([data-slot]) {
+    border-color: var(--color-border);
+    outline-color: color-mix(in oklab, var(--color-ring) 50%, transparent);
+  }
+}
+
+/*
+ * sonner's Toaster (ui/sonner.tsx, upstream) colours toasts from shadcn's
+ * raw variables (--popover, --popover-foreground, --border, --radius),
+ * which fog apps don't define; they only have the --color-* names their
+ * adapter maps. Point the raw names at those on the toaster itself, so a
+ * toast is a popover-coloured panel in every app and follows its themes.
+ * The radius is fixed: a toast's corners match a menu's in every app.
+ */
+@layer base {
+  [data-sonner-toaster] {
+    --popover: var(--color-popover);
+    --popover-foreground: var(--color-popover-foreground);
+    --border: var(--color-border);
+    --radius: 0.5rem;
+  }
+}
+
+/*
+ * fog-table's surfaces: the row under the pointer, a band (group headers,
+ * an open row's detail, skeletons), a ticked row, and the row that is open
+ * beside the table. They default to shadcn's meanings (accent is the hover
+ * surface, primary tints a selection). An app whose `accent` is its brand
+ * colour points them at its own hover colour in its adapter, without
+ * repainting what the cells themselves say in `accent`:
+ *
+ *   [data-slot="table"], [data-slot="data-table"] { --fog-table-hover: var(--color-hover); }
+ *
+ * :where() keeps this at zero specificity, so the adapter always wins.
+ */
+@layer base {
+  :where([data-slot="table"], [data-slot="data-table"]) {
+    --fog-table-hover: color-mix(in oklab, var(--color-accent) 50%, transparent);
+    --fog-table-band: color-mix(in oklab, var(--color-accent) 40%, transparent);
+    --fog-table-selected: color-mix(in oklab, var(--color-primary) 6%, transparent);
+    --fog-table-active: color-mix(in oklab, var(--color-primary) 12%, transparent);
+  }
+}
+
+/*
+ * fog-table's sticky first column: a stuck cell needs a background of its
+ * own to hide what scrolls under it, so the row's hover, selected and
+ * active tints are laid over it as an image instead of showing through.
+ * --fog-table-sticky is that background (the table's surface: a card's
+ * colour inside a card), else the sticky header's (--fog-table-head).
+ */
+@layer base {
+  [data-sticky] {
+    background-color: var(--fog-table-sticky, var(--fog-table-head, var(--color-background)));
+  }
+  [data-slot="table-row"]:hover > td[data-sticky] {
+    background-image: linear-gradient(var(--fog-table-hover), var(--fog-table-hover));
+  }
+  [data-slot="table-row"][data-state="selected"] > td[data-sticky] {
+    background-image: linear-gradient(var(--fog-table-selected), var(--fog-table-selected));
+  }
+  [data-slot="table-row"][data-active] > td[data-sticky] {
+    background-image: linear-gradient(var(--fog-table-active), var(--fog-table-active));
+  }
+}
+
+/* fog-data-table's "refreshing" bar: a short stripe crossing the table's top. */
+@keyframes fog-table-refresh {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}

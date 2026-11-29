@@ -9,7 +9,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, post, put, type FilesJob, type Placement, type Settings } from "../../api";
-import { LoadError, Loading, Spinner, errorText } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, Spinner, errorText } from "../../components/Async";
 import Button, { ButtonLink } from "../../components/Button";
 import Field from "../../components/Field";
 import PathBrowser from "../../components/PathBrowser";
@@ -22,6 +22,7 @@ import { paths } from "../../lib/paths";
 import { useFlash } from "../../lib/useFlash";
 import { useJob } from "../../lib/useJob";
 import { filesKey, useFilesStatus } from "../../lib/useFiles";
+import { useErrorLine } from "../../lib/useErrorLine";
 import DriveAccess from "./DriveAccess";
 import { SettingsPage } from "./Frame";
 import { disksQuery, settingsQuery } from "../../queries";
@@ -38,7 +39,7 @@ export default function Drive() {
   // goes through the root-change check at all.
   const [edits, setEdits] = useState<Partial<Pick<Settings, DriveKey>>>({});
   const [browsing, setBrowsing] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [needsMove, setNeedsMove] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
   const [saved, flashSaved] = useFlash(2000);
@@ -59,6 +60,7 @@ export default function Drive() {
 
   const save = useMutation({
     mutationFn: (body: Partial<Pick<Settings, DriveKey>>) => put("/api/settings", body),
+    onMutate: err.clear,
     onSuccess: async (_, body) => {
       await refresh();
       // Drop what was saved, keeping anything typed while the save was out.
@@ -67,7 +69,6 @@ export default function Drive() {
         for (const k of Object.keys(body) as DriveKey[]) if (next[k]?.trim() === body[k]) delete next[k];
         return next;
       });
-      setError("");
       setNeedsMove(null);
       flashSaved("Saved ✓");
     },
@@ -75,27 +76,28 @@ export default function Drive() {
       // 409: the current root has files in it — offer the job instead.
       if (e instanceof ApiError && e.status === 409) {
         setNeedsMove(root.trim());
-        setError("");
+        err.clear();
       } else {
-        setError(errorText(e, "Save failed"));
+        err.set(errorText(e, "Save failed"));
       }
     },
   });
 
   const move = useMutation({
     mutationFn: (mode: "move" | "adopt") => post<FilesJob>("/api/files/root/move", { to: needsMove, mode }),
+    onMutate: err.clear,
     onSuccess: (job) => {
       setJobId(job.id);
       setNeedsMove(null);
-      setError("");
     },
-    onError: (e) => setError(errorText(e, "Could not start the move")),
+    onError: err.fail("Could not start the move"),
   });
 
   const reindex = useMutation({
     mutationFn: () => post("/api/files/reindex"),
+    onMutate: err.clear,
     onSuccess: () => refresh(),
-    onError: (e) => setError(errorText(e, "Could not start indexing")),
+    onError: err.fail("Could not start indexing"),
   });
 
   // A settled move has carried out (or failed) the root change the Save
@@ -204,7 +206,7 @@ export default function Drive() {
             <JobLine job={job.data} onDismiss={() => setJobId(null)} />
           )}
 
-          {error && <p className="text-sm text-warn">{error}</p>}
+          <ErrorLine error={err.error} />
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="primary" onClick={submit} disabled={save.isPending || loading || !settings.data}>
               {saved || (save.isPending ? "Saving…" : "Save")}
@@ -265,19 +267,19 @@ function PlacementSection() {
   const [editing, setEditing] = useState<Placement["folder"] | null>(null);
   const [to, setTo] = useState("");
   const [browsing, setBrowsing] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [jobId, setJobId] = useState<string | null>(null);
 
   const start = useMutation({
     mutationFn: (body: { folder: Placement["folder"]; to: string; mode: "move" | "adopt" }) =>
       post<FilesJob>("/api/files/placement", body),
+    onMutate: err.clear,
     onSuccess: (job) => {
       setJobId(job.id);
       setEditing(null);
       setTo("");
-      setError("");
     },
-    onError: (e) => setError(errorText(e, "Could not start the move")),
+    onError: err.fail("Could not start the move"),
   });
   const job = useJob<FilesJob>("files", jobId, {
     onDone: () => Promise.all([
@@ -292,7 +294,7 @@ function PlacementSection() {
   const open = (p: Placement) => {
     setEditing(p.folder);
     setTo(p.default ? "" : p.location ?? "");
-    setError("");
+    err.clear();
   };
   const backups = editing === "Backups";
   const go = (mode: "move" | "adopt", dest = to.trim()) => {
@@ -356,13 +358,13 @@ function PlacementSection() {
               ) : current.location && (
                 <Button size="sm" onClick={() => go("move", "")} disabled={running}>Move back into Drive</Button>
               )}
-              <Button variant="ghost" size="sm" onClick={() => { setEditing(null); setError(""); }}>Cancel</Button>
+              <Button variant="ghost" size="sm" onClick={() => { setEditing(null); err.clear(); }}>Cancel</Button>
             </div>
           </div>
         )}
 
         {job.data && <JobLine job={job.data} onDismiss={() => setJobId(null)} />}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </div>
     </Section>
   );

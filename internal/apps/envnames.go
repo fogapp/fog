@@ -20,8 +20,7 @@ import (
 
 // fogSetEnv are the variables fog sets in every app at deploy.
 var fogSetEnv = map[string]bool{
-	"FOG_API_TOKEN": true, "FOG_API_URL": true, "FOG_INFERENCE_URL": true,
-	"FOG_INFERENCE_KEY": true, "FLARE_DSN": true,
+	"FOG_API_TOKEN": true, "FOG_API_URL": true, "FLARE_DSN": true,
 }
 
 // injectableEnv are names a provider may never set in a consumer (compared

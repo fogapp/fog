@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -28,37 +27,34 @@ import (
 	"gitea.lan/matthew/fog/internal/store"
 )
 
-// The files backup: hardlink snapshots, Time-Machine style. Every run
-// produces a complete tree under <backupDir>/files/<stamp>/ in which a
-// file unchanged since the previous snapshot is a hardlink to that
-// snapshot's inode and a changed or new one is a fresh copy — so each
-// night is a full, cp -a-restorable copy that costs only what changed. A
-// manifest beside the tree lists every file with its digest, which is what
-// verification checks and what lets an unchanged file's digest be carried
-// forward instead of recomputed.
+// The files backup: when a snapshot runs, what it reports, and reading one
+// back. Snapshots are written into the incremental store (storesnap.go).
 //
-// Targets without hardlinks (CIFS, typically) get a single rolling mirror
-// instead, with deletions parked under .deleted/<stamp>/ for a month: a
-// full copy with no history, and a notice that says so.
+// Before the store, every run produced a complete tree under
+// <backupDir>/files/<stamp>/ in which a file unchanged since the previous
+// snapshot was a hardlink to that snapshot's inode, with a manifest beside
+// the tree listing every file and its digest; a target without hardlinks
+// (CIFS, typically) got a single rolling mirror instead, with deletions
+// parked under .deleted/<stamp>/ for a month. Nothing writes those any
+// more, but a box holds the ones it has until the nightly import has
+// brought them into the store, so browsing, restoring, verifying and
+// deleting them stays here.
 
 const (
 	// SettingFilesBackup is "on" (or empty — the default) or "off".
 	SettingFilesBackup = "files_backup"
 
 	NoticeFilesBackupStale   = "files-backup-stale"
+	NoticeFilesBackupFailed  = "files-backup-failed" // cleared by the next snapshot that succeeds
 	NoticeFilesBackupNoLinks = "files-backup-nolinks"
 	NoticeFilesBackupCorrupt = "files-backup-corrupt"
 	NoticeFilesBackupNoSpace = "files-backup-nospace"
 	// NoticeFilesTooDeep: the last snapshot left out folders nested past
 	// MaxDepth.
 	NoticeFilesTooDeep = "files-backup-toodeep"
-	// NoticeFilesCollided: the last snapshot left out entries whose names
-	// the backup disk folds together.
-	NoticeFilesCollided = "files-backup-collided"
 
 	snapshotManifest = ".fog-snapshot.json"
 	snapshotFormat   = "fog-files-snapshot/1"
-	mirrorDir        = "mirror"
 	mirrorDeleted    = ".deleted"
 
 	// staleAfter mirrors the app backups' dead-man's switch.
@@ -69,14 +65,10 @@ const (
 	verifySampleMax = 200
 	// mirrorDeletedKeep is how long a mirror keeps what the root deleted.
 	mirrorDeletedKeep = 30 * 24 * time.Hour
-	// minFreeBytes and minFreeFrac: a snapshot stops before it leaves the
-	// backup disk with less than the larger of these, so a Drive that has
-	// outgrown its target fails one run instead of filling the disk the
-	// apps, their backups and the offsite spool all share.
-	minFreeBytes = 2 << 30
-	minFreeFrac  = 0.05
-	// defaultRetention matches backup_retention's default.
-	defaultRetention = 7
+	// minFreeBytes: a snapshot stops before it leaves the backup disk with
+	// less than backup.FreeFloor free — the floor app backups keep too, so
+	// the two never disagree about how full the disk they share may get.
+	minFreeBytes = backup.MinFreeBytes
 )
 
 var ErrSnapshotRunning = errors.New("a files snapshot is already running")
@@ -88,15 +80,6 @@ var ErrBackupDiskFull = errors.New("the backup disk is nearly full")
 func (m *Manager) BackupEnabled() bool {
 	v, _ := m.Store.GetSetting(SettingFilesBackup)
 	return v != "off"
-}
-
-func (m *Manager) retention() int {
-	if v, _ := m.Store.GetSetting(backup.SettingBackupRetention); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return defaultRetention
 }
 
 // snapshotsDir is where snapshots live: <backupDir>/files.
@@ -150,20 +133,6 @@ func readManifest(dir string) (*snapManifest, error) {
 		return nil, fmt.Errorf("unexpected manifest format %q", mf.Format)
 	}
 	return &mf, nil
-}
-
-// writeManifest encodes straight to the staged file, compact: indenting a
-// million-entry manifest cost a third of its size and a second in-memory
-// copy. The format stays fog-files-snapshot/1 — offsite reads it too, and
-// an older fogd after a rollback must still find its previous snapshot.
-func writeManifest(dir string, mf *snapManifest) error {
-	return fsx.WriteAtomic(filepath.Join(dir, snapshotManifest), 0o600, func(w io.Writer) error {
-		bw := bufio.NewWriterSize(w, 1<<16)
-		if err := json.NewEncoder(bw).Encode(mf); err != nil {
-			return err
-		}
-		return bw.Flush()
-	})
 }
 
 // sampleManifest picks up to n random entries of a manifest's files by
@@ -234,312 +203,11 @@ func sampleManifest(dir string, rng *rand.Rand, n func(total int) int, cap int) 
 	return res, total, nil
 }
 
-// probeLinks reports whether dir's filesystem supports hardlinks.
-func probeLinks(dir string) bool {
-	f, err := os.CreateTemp(dir, ".fog-linkprobe-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	f.Close()
-	defer os.Remove(name)
-	link := name + ".link"
-	defer os.Remove(link)
-	return os.Link(name, link) == nil
-}
-
-// previous finds the newest snapshot whose directory and manifest still
-// exist, to link against.
-func (m *Manager) previous(mode string) (dir string, mf *snapManifest) {
-	rows, err := m.Store.ListFileSnapshots()
-	if err != nil {
-		return "", nil
-	}
-	for _, r := range rows {
-		if r.Mode != mode {
-			continue
-		}
-		if p, err := readManifest(r.Path); err == nil {
-			return r.Path, p
-		}
-	}
-	return "", nil
-}
-
 // RunSnapshot writes one snapshot now. It is the body of the "snapshot"
 // job; callers go through StartSnapshot, whose exclusive job is what keeps
 // two runs from overlapping.
 func (m *Manager) RunSnapshot(ctx context.Context, p *jobs.Progress) (store.FileSnapshot, error) {
-	if m.ChunkStore != nil {
-		return m.runStoreSnapshot(ctx, p)
-	}
-	base, err := m.snapshotsDir()
-	if err != nil {
-		return store.FileSnapshot{}, err
-	}
-	root, err := m.openRoot()
-	if err != nil {
-		return store.FileSnapshot{}, err
-	}
-	// A placed folder that is not bound reads as empty: a snapshot of it
-	// would record everything in it as gone (and a mirror would set it all
-	// aside as deleted). Better no snapshot tonight than that one.
-	for _, folder := range placeable {
-		if reason := m.placementOffline(folder); reason != "" {
-			return store.FileSnapshot{}, fmt.Errorf("%s lives at %s, which is not available (%s); skipping the snapshot", folder, m.Location(folder), reason)
-		}
-	}
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return store.FileSnapshot{}, err
-	}
-	// Only one snapshot job runs at a time, so any .partial here is a run
-	// that died without cleaning up (fogd stopped mid-copy) and nothing will
-	// ever finish it.
-	m.sweepPartials(base)
-	links := probeLinks(base)
-	mode := "links"
-	if !links {
-		mode = "mirror"
-		m.Store.CreateNotice(NoticeFilesBackupNoLinks, "",
-			"Drive backups have no history on this target",
-			"The backup directory does not support hardlinks (SMB/CIFS shares usually do not), so fog keeps one rolling mirror of "+
-				"Drive there instead of nightly snapshots. It is a full, restorable copy, but a file changed or deleted today is not "+
-				"recoverable from yesterday. An NFS share or a local disk gives fog hardlinks and full history.")
-	} else {
-		m.Store.DismissNoticeByKind(NoticeFilesBackupNoLinks, "")
-	}
-	prevDir, prev := m.previous(mode)
-	prevFiles := map[string]snapFile{}
-	if prev != nil {
-		for _, f := range prev.Files {
-			prevFiles[f.Path] = f
-		}
-	}
-	es := m.excludes()
-
-	// Progress against the index's idea of the total; exact enough.
-	if ix, err := m.Index(); err == nil {
-		if st, err := ix.Stats(); err == nil {
-			p.Set("starting", 0, st.Bytes)
-		}
-	}
-
-	// Plan before copying: a snapshot that cannot fit fails here, having
-	// written nothing — not after filling the disk to its floor and taking it
-	// back, which leaves every other writer there (the apps' own backups) a
-	// disk with no room for the minutes it takes.
-	if err := m.preflight(ctx, root, base, links, prevFiles, es); err != nil {
-		return store.FileSnapshot{}, err
-	}
-
-	// Two runs inside one second (a double-click on Snapshot now) must not
-	// collide on the directory name.
-	stamp := fsx.FreeStamp(time.Now(), func(s string) bool {
-		_, err := os.Stat(filepath.Join(base, s))
-		return err == nil
-	})
-	var dest string
-	if links {
-		dest = filepath.Join(base, stamp+".partial")
-		os.RemoveAll(dest)
-		if err := os.Mkdir(dest, 0o755); err != nil {
-			return store.FileSnapshot{}, err
-		}
-	} else {
-		dest = filepath.Join(base, mirrorDir)
-		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return store.FileSnapshot{}, err
-		}
-	}
-
-	mf := &snapManifest{Format: snapshotFormat, CreatedAt: time.Now().UTC().Format(time.RFC3339), Mode: mode, Root: m.Root(), Excluded: es.sorted}
-	seen := map[string]bool{}
-	gauge := &spaceGauge{dir: dest}
-	var tooDeep []string
-	// On a case-insensitive backup disk, "X" and "x" are one name. Each
-	// entry's folded name is claimed by the first to reach it; a later one
-	// is left out and reported (Collided), never written over the first or
-	// allowed to fail the run.
-	folding := caseInsensitive(dest)
-	claimed := map[string]string{}
-	held := map[[2]uint64]string{}
-	hold := func(rel, out string) {
-		if st, err := os.Lstat(out); err == nil {
-			held[devIno(st)] = rel
-		}
-	}
-	collide := func(rel string, isDir bool) error {
-		mf.Collided = append(mf.Collided, rel)
-		m.Log.Warn("files snapshot: left out an entry the backup disk cannot hold beside another", "path", DisplayName(rel))
-		if isDir {
-			return fs.SkipDir
-		}
-		return nil
-	}
-	walkErr := m.snapWalk(ctx, root, "", func(p string) { tooDeep = append(tooDeep, p) }, func(rel string, info fs.FileInfo) error {
-		if es.prunes(rel) || (m.BackupSkip != nil && rel != "" && m.BackupSkip(rel)) {
-			if info.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if folding && rel != "" {
-			key := strings.ToLower(rel)
-			if other, ok := claimed[key]; ok && other != rel {
-				return collide(rel, info.IsDir())
-			}
-			claimed[key] = rel
-		}
-		out := filepath.Join(dest, filepath.FromSlash(rel))
-		if rel != "" {
-			// The backstop, exact for whatever the backup disk folds
-			// together (case, Unicode normalisation, a share's own rules):
-			// the disk itself says whether this name lands on an entry
-			// another Drive entry already placed this run. A key-based fold
-			// can only approximate the target's rules; the inode cannot be
-			// wrong.
-			if st, err := os.Lstat(out); err == nil {
-				if other, ok := held[devIno(st)]; ok && other != rel {
-					return collide(rel, info.IsDir())
-				} else if !ok && links {
-					return collide(rel, info.IsDir()) // a fresh snapshot holds nothing it did not place
-				}
-			}
-		}
-		if info.IsDir() {
-			if rel == "" {
-				return nil
-			}
-			if err := os.MkdirAll(out, 0o755); err != nil {
-				if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrExist) {
-					return collide(rel, true)
-				}
-				return err
-			}
-			hold(rel, out)
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return nil // symlinks and specials are not backed up
-		}
-		seen[rel] = true
-		p.Current(rel)
-		sf := snapFile{Path: rel, Size: info.Size(), Mtime: info.ModTime().UnixNano(), Inode: inodeOf(info)}
-		if old, ok := prevFiles[rel]; ok && old.Size == sf.Size && old.Mtime == sf.Mtime && old.Inode == sf.Inode && old.SHA256 != "" {
-			sf.SHA256 = old.SHA256
-			if links {
-				if err := os.Link(filepath.Join(prevDir, filepath.FromSlash(rel)), out); err == nil {
-					hold(rel, out)
-					sf.Linked = true
-					mf.Files = append(mf.Files, sf)
-					mf.Bytes += sf.Size
-					p.Add(sf.Size, 1)
-					return nil
-				}
-				// The previous copy is gone or unlinkable: copy afresh.
-			} else {
-				// Mirror: unchanged file already there.
-				if st, err := os.Lstat(out); err == nil && st.Size() == sf.Size {
-					hold(rel, out)
-					sf.Linked = true
-					mf.Files = append(mf.Files, sf)
-					mf.Bytes += sf.Size
-					p.Add(sf.Size, 1)
-					return nil
-				}
-			}
-		}
-		if err := gauge.reserve(sf.Size); err != nil {
-			m.diskFull(sf.Size)
-			m.Store.CreateNotice(NoticeFilesBackupNoSpace, "", "Drive backup stopped: the backup disk is nearly full",
-				err.Error()+". Exclude large folders from Drive backups, free space there, or move the backup directory to a bigger disk.")
-			return err
-		}
-		sum, torn, err := copyOut(ctx, root, rel, out, info, p)
-		if errors.Is(err, ErrNotFound) {
-			// Deleted between the listing and the copy (an app's cache
-			// churning): it is simply not in this snapshot.
-			delete(seen, rel)
-			return nil
-		}
-		if err != nil {
-			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EISDIR) {
-				delete(seen, rel)
-				return collide(rel, false)
-			}
-			return fmt.Errorf("copy %s: %w", rel, err)
-		}
-		hold(rel, out)
-		sf.SHA256 = sum
-		if torn {
-			mf.Torn = append(mf.Torn, rel)
-		}
-		mf.Files = append(mf.Files, sf)
-		mf.Bytes += sf.Size
-		mf.NewBytes += sf.Size
-		p.Add(0, 1)
-		return nil
-	})
-	if walkErr != nil {
-		if links {
-			os.RemoveAll(dest)
-		}
-		return store.FileSnapshot{}, walkErr
-	}
-
-	if !links {
-		// Mirror: park what the root no longer has.
-		for rel := range prevFiles {
-			if seen[rel] || es.prunes(rel) {
-				continue
-			}
-			src := filepath.Join(dest, filepath.FromSlash(rel))
-			// On a disk that folds names, rel may now name the copy another
-			// entry placed this run: never park that.
-			if st, err := os.Lstat(src); err == nil {
-				if _, ok := held[devIno(st)]; ok {
-					continue
-				}
-			}
-			park := filepath.Join(dest, mirrorDeleted, stamp, filepath.FromSlash(rel))
-			os.MkdirAll(filepath.Dir(park), 0o755)
-			os.Rename(src, park)
-		}
-		m.pruneMirrorDeleted(dest)
-	}
-
-	if err := writeManifest(dest, mf); err != nil {
-		if links {
-			os.RemoveAll(dest)
-		}
-		return store.FileSnapshot{}, err
-	}
-	final := dest
-	if links {
-		final = filepath.Join(base, stamp)
-		if err := os.Rename(dest, final); err != nil {
-			os.RemoveAll(dest)
-			return store.FileSnapshot{}, err
-		}
-		latest := filepath.Join(base, "latest")
-		os.Remove(latest)
-		os.Symlink(stamp, latest)
-	}
-	id, err := m.Store.CreateFileSnapshot(final, mode, int64(len(mf.Files)), mf.Bytes, mf.NewBytes, len(mf.Torn))
-	if err != nil {
-		return store.FileSnapshot{}, err
-	}
-	m.Store.DismissNoticeByKind(NoticeFilesBackupStale, "")
-	m.Store.DismissNoticeByKind(NoticeFilesBackupNoSpace, "")
-	m.noteTooDeep(tooDeep)
-	m.noteCollided(mf.Collided)
-	m.pruneSnapshots(base)
-	row, err := m.Store.FileSnapshotByID(id)
-	if err != nil {
-		return store.FileSnapshot{}, err
-	}
-	m.Log.Info("files snapshot written", "path", final, "files", len(mf.Files), "bytes", mf.Bytes, "new", mf.NewBytes, "torn", len(mf.Torn), "mode", mode)
-	return *row, nil
+	return m.runStoreSnapshot(ctx, p)
 }
 
 // snapWalk visits the root pre-order with lstat info, skipping .fog.
@@ -560,132 +228,6 @@ func (m *Manager) snapWalk(ctx context.Context, root *os.Root, rel string, deep 
 		}
 		m.Log.Warn("files snapshot: folder too deep to back up, left out", "path", DisplayName(p), "max_depth", MaxDepth)
 	}}, fn)
-}
-
-// copyOut copies one file from the root to an absolute destination,
-// hashing as it goes, and re-checks the source afterwards: a file that
-// changed while it was being read is copied again (three tries), and
-// reported as torn if it never holds still. Every copy, torn ones included,
-// goes through a temporary name and a rename so a crash leaves nothing
-// under the final one.
-func copyOut(ctx context.Context, root *os.Root, rel, out string, info fs.FileInfo, p *jobs.Progress) (sum string, torn bool, err error) {
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", false, err
-		}
-		in, _, err := openFileNF(root, rel)
-		if err != nil {
-			return "", false, err
-		}
-		var moved fs.FileInfo
-		sum, err := atomicWrite(osFS{}, out, in, writeOpts{
-			perm: 0o644, mtime: info.ModTime(), hash: true, p: p,
-			beforeRename: func(string) error {
-				after, err := lstatNF(root, rel)
-				if err != nil {
-					return err
-				}
-				if after.Size() != info.Size() || after.ModTime() != info.ModTime() {
-					moved = after
-					return errMovedUnderneath
-				}
-				return nil
-			},
-		})
-		in.Close()
-		if errors.Is(err, errMovedUnderneath) {
-			// Moved underneath us; try again against what is there now.
-			info = moved
-			if p != nil {
-				p.Add(-info.Size(), 0)
-			}
-			continue
-		}
-		return sum, false, err
-	}
-	// Never held still: keep the last copy, say so.
-	in, _, err := openFileNF(root, rel)
-	if err != nil {
-		return "", true, err
-	}
-	defer in.Close()
-	sum, err = atomicWrite(osFS{}, out, in, writeOpts{perm: 0o644, hash: true})
-	return sum, true, err
-}
-
-var errMovedUnderneath = errors.New("file changed while being copied")
-
-// sweepPartials removes abandoned in-progress snapshot directories.
-func (m *Manager) sweepPartials(base string) {
-	ents, err := os.ReadDir(base)
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		if !e.IsDir() || !strings.HasSuffix(e.Name(), ".partial") {
-			continue
-		}
-		p := filepath.Join(base, e.Name())
-		if err := os.RemoveAll(p); err != nil {
-			m.Log.Warn("files snapshot: removing abandoned partial", "path", p, "err", err)
-			continue
-		}
-		m.Log.Info("files snapshot: removed abandoned partial", "path", p)
-	}
-}
-
-// preflight walks the root as the run will, totals what it would copy
-// (everything not carried over from the previous snapshot), and refuses the
-// run if that would leave the backup disk below its floor. The refusal
-// names the largest top-level folders, which is what the operator excludes.
-func (m *Manager) preflight(ctx context.Context, root *os.Root, base string, links bool, prevFiles map[string]snapFile, es excludeSet) error {
-	var need int64
-	byTop := map[string]int64{}
-	err := m.snapWalk(ctx, root, "", nil, func(rel string, info fs.FileInfo) error {
-		if es.prunes(rel) || (m.BackupSkip != nil && rel != "" && m.BackupSkip(rel)) {
-			if info.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if info.IsDir() || !info.Mode().IsRegular() {
-			return nil
-		}
-		if old, ok := prevFiles[rel]; ok && old.Size == info.Size() && old.Mtime == info.ModTime().UnixNano() && old.Inode == inodeOf(info) && old.SHA256 != "" {
-			if links {
-				return nil // a hardlink costs nothing
-			}
-			if st, err := os.Lstat(filepath.Join(base, mirrorDir, filepath.FromSlash(rel))); err == nil && st.Size() == info.Size() {
-				return nil
-			}
-		}
-		need += info.Size()
-		top, _, _ := strings.Cut(rel, "/")
-		byTop[top] += info.Size()
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if err := checkSpace(base, need); err != nil {
-		m.diskFull(need)
-		tops := make([]string, 0, len(byTop))
-		for t := range byTop {
-			tops = append(tops, t)
-		}
-		slices.SortFunc(tops, func(a, b string) int { return cmp.Compare(byTop[b], byTop[a]) })
-		var biggest []string
-		for _, t := range tops[:min(3, len(tops))] {
-			biggest = append(biggest, fmt.Sprintf("%s (%s)", t, fsx.HumanBytes(byTop[t])))
-		}
-		m.Store.CreateNotice(NoticeFilesBackupNoSpace, "", "Drive backup can't fit on the backup disk",
-			fmt.Sprintf("Tonight's snapshot would copy %s, and the backup disk doesn't have it: %s. The most to copy is in %s. "+
-				"Exclude large folders from Drive backups, or move the backup directory to a bigger disk. "+
-				"fog tries again tomorrow night, or sooner once there is room.",
-				fsx.HumanBytes(need), err.Error(), strings.Join(biggest, ", ")))
-		return err
-	}
-	return nil
 }
 
 // diskFull remembers that a run could not fit and how much it needed, so
@@ -735,7 +277,7 @@ func checkSpace(dir string, size int64) error {
 }
 
 func freeFloor(total int64) int64 {
-	return max(int64(minFreeBytes), int64(float64(total)*minFreeFrac))
+	return backup.FreeFloor(total)
 }
 
 func diskFullError(dir string, avail, size, floor int64) error {
@@ -796,68 +338,6 @@ var diskSpace = func(dir string) (avail, total int64, ok bool) {
 	return int64(st.Bavail) * bsize, int64(st.Blocks) * bsize, true
 }
 
-// pruneSnapshots keeps the newest retention() link snapshots (mirror rows
-// beyond retention are just records) and never removes the last one. A
-// link row under base whose directory is gone is dropped: it can't be
-// browsed or restored, and listing it would promise a backup that isn't
-// there.
-func (m *Manager) pruneSnapshots(base string) {
-	rows, err := m.Store.ListFileSnapshots()
-	if err != nil {
-		return
-	}
-	keep := m.retention()
-	var links []store.FileSnapshot
-	for _, r := range rows {
-		if r.Mode != "links" {
-			continue
-		}
-		if filepath.Dir(r.Path) == base {
-			if _, err := os.Stat(r.Path); errors.Is(err, os.ErrNotExist) {
-				m.Log.Warn("files snapshot: dropping a record whose directory is gone", "path", r.Path)
-				m.Store.DeleteFileSnapshot(r.ID)
-				continue
-			}
-		}
-		links = append(links, r)
-	}
-	for i, r := range links {
-		if i < keep || i == 0 {
-			continue
-		}
-		if err := os.RemoveAll(r.Path); err != nil {
-			m.Log.Warn("files snapshot prune", "path", r.Path, "err", err)
-			continue
-		}
-		m.Store.DeleteFileSnapshot(r.ID)
-	}
-	// Mirror rows: keep the newest few as history of runs.
-	n := 0
-	for _, r := range rows {
-		if r.Mode != "mirror" {
-			continue
-		}
-		n++
-		if n > keep {
-			m.Store.DeleteFileSnapshot(r.ID)
-		}
-	}
-}
-
-func (m *Manager) pruneMirrorDeleted(mirror string) {
-	ents, err := os.ReadDir(filepath.Join(mirror, mirrorDeleted))
-	if err != nil {
-		return
-	}
-	cutoff := time.Now().Add(-mirrorDeletedKeep)
-	for _, e := range ents {
-		t, ok := fsx.ParseStamp(e.Name())
-		if ok && t.Before(cutoff) {
-			os.RemoveAll(filepath.Join(mirror, mirrorDeleted, e.Name()))
-		}
-	}
-}
-
 // StartSnapshot runs a snapshot as a job.
 func (m *Manager) StartSnapshot(label string) (jobs.Job, error) {
 	if _, err := m.snapshotsDir(); err != nil {
@@ -877,8 +357,11 @@ func (m *Manager) StartSnapshot(label string) (jobs.Job, error) {
 				// app named its files: shown as DisplayName, never raw.
 				m.Notify("Drive backup failed", DisplayName(err.Error()), false)
 			}
+			m.Store.CreateNotice(NoticeFilesBackupFailed, "", "Drive backup failed",
+				"Fog will try again at the next scheduled time. The error was: "+DisplayName(err.Error()))
 			return err
 		}
+		m.Store.DismissNoticeByKind(NoticeFilesBackupFailed, "")
 		p.Result(row)
 		return nil
 	}, backupMoveJob)
@@ -1264,8 +747,9 @@ func sortNodes(nodes []Node, s Sort, desc bool) {
 	})
 }
 
-// SnapshotOpenFile opens one file of a snapshot for reading.
-func (m *Manager) SnapshotOpenFile(id int64, rel string) (*os.File, Node, error) {
+// SnapshotOpenFile opens one file of a snapshot for reading, from any
+// offset. The node's Modified is when the file was last changed.
+func (m *Manager) SnapshotOpenFile(id int64, rel string) (io.ReadSeekCloser, Node, error) {
 	if row, err := m.Store.FileSnapshotByID(id); err == nil && row.Mode == ModeStore {
 		return m.storeOpenFile(row, rel)
 	}
@@ -1558,44 +1042,4 @@ func (m *Manager) noteTooDeep(paths []string) {
 		fmt.Sprintf("The last Drive snapshot backed up everything else, but these folders are nested more than %d levels deep "+
 			"and Drive goes no further, so nothing in them is backed up: %s%s. Usually an app made them; move what matters "+
 			"higher up, or delete them.", MaxDepth, strings.Join(shown, ", "), more))
-}
-
-// caseInsensitive probes whether dir's filesystem folds case.
-func caseInsensitive(dir string) bool {
-	probe := filepath.Join(dir, ".fog-case-probe-X")
-	if err := os.WriteFile(probe, nil, 0o600); err != nil {
-		return false
-	}
-	defer os.Remove(probe)
-	_, err := os.Lstat(filepath.Join(dir, ".fog-case-probe-x"))
-	return err == nil
-}
-
-// noteCollided raises (or clears) the Inbox issue for entries a snapshot
-// left out because the backup disk folds their names into another's.
-func (m *Manager) noteCollided(paths []string) {
-	if len(paths) == 0 {
-		m.Store.DismissNoticeByKind(NoticeFilesCollided, "")
-		return
-	}
-	shown := make([]string, 0, 5)
-	for _, p := range paths[:min(len(paths), 5)] {
-		shown = append(shown, "Files/"+shortPath(p))
-	}
-	more := ""
-	if len(paths) > len(shown) {
-		more = fmt.Sprintf(" and %d more", len(paths)-len(shown))
-	}
-	m.Store.CreateNotice(NoticeFilesCollided, "", "Drive backup left out files whose names clash on the backup disk",
-		fmt.Sprintf("The backup disk treats names that differ only in case (or accents' encoding) as the same, and these Drive entries "+
-			"share a name that way with another, so the last snapshot backed up the other and left them out: %s%s. Rename one of each pair "+
-			"to have both backed up, or use a case-sensitive backup disk.", strings.Join(shown, ", "), more))
-}
-
-// devIno is an lstat's device and inode.
-func devIno(fi fs.FileInfo) [2]uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return [2]uint64{uint64(st.Dev), st.Ino}
-	}
-	return [2]uint64{}
 }

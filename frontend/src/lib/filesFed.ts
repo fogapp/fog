@@ -3,6 +3,7 @@
 // true one on save), and the query keys.
 
 import type { FileFedShare } from "../api";
+import { filesKey } from "./useFiles";
 
 const SHARE_MODES = ["read", "contribute"] as const;
 const SHARE_SCOPES = ["all", "picked", "filtered"] as const;
@@ -24,7 +25,7 @@ export const KIND_LABELS: Record<ShareKind, string> = {
 };
 
 // Every peer's shares sit under this prefix, so invalidating it refreshes all.
-export const peerSharesRootKey = ["files", "peer-shares"] as const;
+export const peerSharesRootKey = [...filesKey, "peer-shares"] as const;
 export const peerSharesKey = (peerId?: number) => [...peerSharesRootKey, peerId ?? 0] as const;
 
 export interface LensDraft {

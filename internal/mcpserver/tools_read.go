@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -33,6 +34,9 @@ func (s *server) addReadTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_app_logs",
 		Description: "The last N lines of an app's container logs (no streaming)."},
 		s.appLogs)
+	mcp.AddTool(srv, &mcp.Tool{Name: "fog_app_log_lines",
+		Description: "The structured (JSON) lines an app's container wrote after a point in time, e.g. Thruster's request log with each response's duration and size, stamped by Docker. For a collector such as Glass: pass the previous answer's `next` as `since` to carry on without gaps or repeats."},
+		s.appLogLines)
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_issues_list",
 		Description: "List configuration issues found by Fog's scanner. Default shows active (open + acknowledged) issues with severity, detail, and the suggested fix."},
 		s.issuesList)
@@ -265,6 +269,71 @@ func (s *server) appLogs(ctx context.Context, _ *mcp.CallToolRequest, in appLogs
 		b, out.Truncated = b[:maxLogBytes], true
 	}
 	out.Logs = string(b)
+	return nil, out, nil
+}
+
+// A log-lines call answers at most this many lines (a minute of a busy app
+// behind Thruster is a few hundred), and reads at most logLinesBytes.
+const (
+	defaultLogLines = 2000
+	maxLogLines     = 5000
+	logLinesBytes   = 4 * 1024 * 1024
+	// With no cursor, how far back the first read looks.
+	logLinesLookback = 2 * time.Minute
+)
+
+type appLogLinesIn struct {
+	Name    string `json:"name" jsonschema:"the app's name"`
+	Since   string `json:"since,omitempty" jsonschema:"RFC3339 time: only lines written after it (the previous answer's next); omitted, the last two minutes"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"most lines to return (default 2000, max 5000)"`
+	Process string `json:"process,omitempty" jsonschema:"a worker or sidecar process name; omit for the app's main container"`
+}
+
+type appLogLinesOut struct {
+	Container string     `json:"container"`
+	Lines     []jsonLine `json:"lines"`
+	// Next is where the following call starts: the newest line read, JSON
+	// or not, or since itself when nothing new was written.
+	Next      string `json:"next"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+func (s *server) appLogLines(ctx context.Context, _ *mcp.CallToolRequest, in appLogLinesIn) (*mcp.CallToolResult, appLogLinesOut, error) {
+	out := appLogLinesOut{Lines: []jsonLine{}}
+	if s.Docker == nil {
+		return nil, out, errNoDocker
+	}
+	since := time.Now().Add(-logLinesLookback)
+	if in.Since != "" {
+		t, err := time.Parse(time.RFC3339Nano, in.Since)
+		if err != nil {
+			return nil, out, fmt.Errorf("since %q is not an RFC3339 time", in.Since)
+		}
+		since = t
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = defaultLogLines
+	}
+	limit = min(limit, maxLogLines)
+	target, err := s.Docker.ProcessContainer(ctx, in.Name, in.Process)
+	if errors.Is(err, dockerx.ErrNoProcess) {
+		return nil, out, fmt.Errorf("no process %q for app %q", in.Process, in.Name)
+	}
+	if err != nil {
+		return nil, out, fmt.Errorf("no container for app %q", in.Name)
+	}
+	rc, err := s.Docker.LogsSince(ctx, target.ID, dockerSince(since))
+	if err != nil {
+		return nil, out, err
+	}
+	defer rc.Close()
+	lines, last, truncated := jsonLines(rc, since, limit, logLinesBytes)
+	if last.IsZero() {
+		last = since
+	}
+	out.Container, out.Lines, out.Truncated = target.ID, lines, truncated
+	out.Next = last.UTC().Format(time.RFC3339Nano)
 	return nil, out, nil
 }
 

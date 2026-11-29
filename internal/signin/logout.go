@@ -140,6 +140,27 @@ func (d *Deliverer) send(ctx context.Context, iss string, client *store.OIDCClie
 		}
 		sub = identity.Address(inst, p.UID)
 	}
+	// A logout by subject alone (no sid) also names each address the person
+	// had before a renewal of this fog's identity: an app that hasn't seen
+	// them sign in since still knows them by that one (fog_previous_sub).
+	// Each attempt names them under fresh jtis: a retry after a partial send
+	// repeats them, and a jti the app already saw would be refused as a
+	// replay, holding up the token that matters.
+	if p.UID != "" && p.SID == "" {
+		retired, err := d.Store.RetiredInstanceIDs()
+		if err != nil {
+			return err
+		}
+		for _, id := range retired {
+			tok, err := d.Keys.Sign(oidc.LogoutToken(iss, client.ClientID, identity.Address(id, p.UID), "", fmt.Sprintf("%s/%s/%d", r.IdemKey, id, r.Attempts), d.now()), "logout+jwt")
+			if err != nil {
+				return err
+			}
+			if err := d.post(ctx, client, tok); err != nil {
+				return err
+			}
+		}
+	}
 	tok, err := d.Keys.Sign(oidc.LogoutToken(iss, client.ClientID, sub, p.SID, r.IdemKey, d.now()), "logout+jwt")
 	if err != nil {
 		return err

@@ -15,6 +15,9 @@ func TestDiagnose(t *testing.T) {
 		{"no Dockerfile at Dockerfile in the repository", "No Dockerfile in the repository"},
 		{"#12 ERROR: failed to solve: process \"/bin/sh -c bundle install\" did not complete", "The image build failed"},
 		{"rails aborted!\nrelease command failed", "The release step (usually migrations) failed"},
+		// fit, 2026-11-28: the build succeeded, then the release couldn't connect.
+		{"#30 exporting to oci image format\n#30 DONE 20.5s\n==> running release command\nbin/rails aborted!\nActiveRecord::ConnectionNotEstablished: connection to server at \"172.30.0.196\", port 5432 failed: FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute\n\nERROR: release command failed", "The shared database ran out of connections"},
+		{"PG::ConnectionBad: connection to server failed: FATAL:  too many connections for role \"stream\"\nERROR: release command failed", "The app hit its database connection limit"},
 		{"new replica never became healthy — old version kept running", "The app started but never answered its health check"},
 		{"write /var/lib/docker: no space left on device", "The server is out of disk space"},
 		{"NAS share media (/mnt/nas/media) is needed by this app but wouldn't mount: mount failed: timed out", "A NAS share this app needs couldn't be mounted"},

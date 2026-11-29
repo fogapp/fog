@@ -8,12 +8,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, type Notice } from "../../api";
 import Button from "../../components/Button";
+import Markdown from "../../components/Markdown";
 import { timeAgo } from "../../lib/format";
 import { inboxSummaryKey } from "../../lib/useInbox";
+import { noticesKey } from "../../queries";
 import { DetailPane, Tag } from "./Split";
 import { displayName } from "../../lib/displayName";
-
-const noticesKey = ["notices"] as const;
 
 // A notice's selection in the Issues tab's ?sel=: prefixed so it can never
 // collide with an issue's id.
@@ -72,9 +72,9 @@ export function NoticeDetail({ notice, dismiss, onBack }: {
         </Button>
       </div>
       {notice.body && (
-        <pre className="mt-4 whitespace-pre-wrap break-all rounded-md border border-hair bg-code p-3 text-xs text-ink-muted">
-          {displayName(notice.body, { keepNewlines: true })}
-        </pre>
+        <div className="mt-4">
+          <Markdown breaks className="text-ink-muted">{displayName(notice.body, { keepNewlines: true })}</Markdown>
+        </div>
       )}
     </DetailPane>
   );

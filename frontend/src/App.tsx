@@ -12,6 +12,7 @@ import BasicApp, { BasicHome } from "./pages/BasicApp";
 import Layout, { Page } from "./components/Layout";
 import { Loading } from "./components/Async";
 import { DRIVE, paths } from "./lib/paths";
+import { resyncPush } from "./lib/push";
 import { meQuery, personMeQuery, settingsQuery, setupStatusQuery } from "./queries";
 
 // Rarely-first pages load when first visited instead of riding in the
@@ -23,18 +24,15 @@ const NewApp = lazy(() => import("./pages/NewApp"));
 // Files is a whole file manager — its own bundle, loaded when first opened.
 const Files = lazy(() => import("./pages/files/Files"));
 const Trash = lazy(() => import("./pages/files/Trash"));
-// Chat carries the MLS library and the local store — its own bundle. The
-// member shell opens the chat client itself, so it rides with it rather
-// than putting the MLS library in front of every operator's first paint.
-const Chat = lazy(() => import("./pages/Chat"));
-const ChatWith = lazy(() => import("./pages/chat/ChatWith"));
 const MemberLayout = lazy(() => import("./components/MemberLayout"));
+const MemberHome = lazy(() => import("./pages/MemberHome"));
 // First-run setup and the join page are each seen once per person. The
 // Inbox carries the error-group views it shares with an app's Errors tab,
 // so loading it on first visit keeps that tab's code a lazy chunk too.
 const Setup = lazy(() => import("./pages/Setup"));
 const Join = lazy(() => import("./pages/Join"));
 const Inbox = lazy(() => import("./pages/Inbox"));
+const Maintenance = lazy(() => import("./pages/Maintenance"));
 
 // While a lazy chunk downloads the shell stays up and the main column says
 // what it's doing — same Loading line the page itself would show first.
@@ -114,6 +112,13 @@ export default function App() {
     document.title = serverName ? `${serverName} | Fog` : "Fog";
   }, [serverName]);
 
+  // A browser subscribed to push says so again on each load: fog dropped
+  // the subscription if the session that made it ended.
+  const signedIn = me.isSuccess;
+  useEffect(() => {
+    if (signedIn) void resyncPush();
+  }, [signedIn]);
+
   if (setup.isLoading || (setup.data && !setup.data.needsSetup && me.isLoading)) {
     return <Starting />;
   }
@@ -162,7 +167,7 @@ export default function App() {
   if (window.location.pathname === "/device") {
     return <Device />;
   }
-  // Signed in, and not an administrator: the chat and nothing else.
+  // Signed in, and not an administrator: their apps and nothing else.
   if (!me.data.operator) {
     if (personMe.isLoading) {
       return <Starting />;
@@ -175,11 +180,8 @@ export default function App() {
             <MemberLayout household={personMe.data?.household ?? ""} handle={me.data.handle} />
           </Suspense>
         }>
-          <Route path="/chat" element={<LazyPage label="Opening chat…"><Chat /></LazyPage>} />
-          <Route path="/chat/:roomId" element={<LazyPage label="Opening chat…"><Chat /></LazyPage>} />
-        <Route path="/chat/with/:address" element={<LazyPage label="Finding them…"><ChatWith /></LazyPage>} />
-          <Route path="/chat/with/:address" element={<LazyPage label="Finding them…"><ChatWith /></LazyPage>} />
-          <Route path="*" element={<Navigate to={paths.chat()} replace />} />
+          <Route path="/home" element={<LazyPage label="Loading…"><MemberHome /></LazyPage>} />
+          <Route path="*" element={<Navigate to="/home" replace />} />
         </Route>
       </Routes>
     );
@@ -204,9 +206,6 @@ export default function App() {
       <Route element={<Layout handle={me.data!.handle} basic={basic} />}>
         <Route path="/" element={basic ? <Page><BasicHome /></Page> : <Dashboard />} />
         <Route path="/inbox" element={basic ? home : <LazyPage label="Loading the inbox…"><Inbox /></LazyPage>} />
-        {/* Chat owns the viewport like Files does: rail, timeline, pane. */}
-        <Route path="/chat" element={<LazyPage label="Opening chat…"><Chat /></LazyPage>} />
-        <Route path="/chat/:roomId" element={<LazyPage label="Opening chat…"><Chat /></LazyPage>} />
         <Route path={`${DRIVE}/*`} element={basic ? home : (
           <LazyPage label="Loading files…"><Files /></LazyPage>
         )} />
@@ -224,6 +223,7 @@ export default function App() {
             ordinary inset one. */}
         <Route path="/apps/:name" element={basic ? <Page><BasicApp /></Page> : <AppDetail />} />
         <Route path="/apps/:name/:section" element={basic ? <Page><BasicApp /></Page> : <AppDetail />} />
+        <Route path="/maintenance" element={basic ? home : <LazyPage label="Loading Maintenance…"><Maintenance /></LazyPage>} />
         <Route path="/settings" element={basic ? home : <Page><Settings /></Page>} />
         <Route path="/settings/:area" element={basic ? home : <Page><Settings /></Page>} />
         <Route path="/settings/:area/:page" element={basic ? home : <Page><Settings /></Page>} />

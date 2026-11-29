@@ -379,8 +379,6 @@ func recordType(r any) string {
 		return "span"
 	case *logRecord:
 		return "log"
-	case *llmRecord:
-		return "llm"
 	}
 	return "marker"
 }

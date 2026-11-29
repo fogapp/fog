@@ -57,41 +57,21 @@ func TestNoMCPTokenWithoutOne(t *testing.T) {
 	}
 }
 
-// Every lookup path reports the chat flag: the digest and ID paths once
-// scanned their own columns and always said CanPostChat=false.
-func TestMCPTokenCanPostChatRoundTrips(t *testing.T) {
-	t.Parallel()
-
-	s := testStore(t)
-	tok, err := s.CreateMCPToken("poster", "digest-p", true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byDigest, err := s.MCPTokenByDigest("digest-p")
-	if err != nil || !byDigest.CanPostChat {
-		t.Fatalf("by digest: %v %+v", err, byDigest)
-	}
-	byID, err := s.MCPTokenByID(tok.ID)
-	if err != nil || !byID.CanPostChat {
-		t.Fatalf("by id: %v %+v", err, byID)
-	}
-}
-
 // The Drive scope is narrow unless asked for, and every lookup path reads it.
 func TestMCPTokenCanReadAllFilesRoundTrips(t *testing.T) {
 	t.Parallel()
 
 	s := testStore(t)
-	narrow, err := s.CreateMCPToken("narrow", "digest-n", false, false)
+	narrow, err := s.CreateMCPToken("narrow", "digest-n", false)
 	if err != nil || narrow.CanReadAllFiles {
 		t.Fatalf("narrow: %v %+v", err, narrow)
 	}
-	tok, err := s.CreateMCPToken("broad", "digest-b", false, true)
+	tok, err := s.CreateMCPToken("broad", "digest-b", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	byDigest, err := s.MCPTokenByDigest("digest-b")
-	if err != nil || !byDigest.CanReadAllFiles || byDigest.CanPostChat {
+	if err != nil || !byDigest.CanReadAllFiles {
 		t.Fatalf("by digest: %v %+v", err, byDigest)
 	}
 	byID, err := s.MCPTokenByID(tok.ID)
@@ -108,14 +88,14 @@ func TestMCPTokenLifecycle(t *testing.T) {
 
 	s := testStore(t)
 
-	a, err := s.CreateMCPToken("claude-code", "digest-a", false, false)
+	a, err := s.CreateMCPToken("claude-code", "digest-a", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateMCPToken("openclaw", "digest-b", false, false); err != nil {
+	if _, err := s.CreateMCPToken("openclaw", "digest-b", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateMCPToken("claude-code", "digest-c", false, false); err != ErrNameTaken {
+	if _, err := s.CreateMCPToken("claude-code", "digest-c", false); err != ErrNameTaken {
 		t.Fatalf("duplicate name: got %v, want ErrNameTaken", err)
 	}
 
@@ -157,7 +137,7 @@ func TestMCPTokenLifecycle(t *testing.T) {
 		t.Fatalf("delete twice: got %v, want ErrNotFound", err)
 	}
 	// The name is free again once its token is gone.
-	if _, err := s.CreateMCPToken("claude-code", "digest-d", false, false); err != nil {
+	if _, err := s.CreateMCPToken("claude-code", "digest-d", false); err != nil {
 		t.Fatalf("reusing a revoked name: %v", err)
 	}
 }

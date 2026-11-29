@@ -20,6 +20,7 @@ import type {
   Job,
   MetricSample,
   NasShare,
+  ReachStatus,
   UpdateCheckResult,
 } from "./api.gen";
 
@@ -162,6 +163,8 @@ export interface ErrorGroupDetail {
   // catalog app, when it runs one — the "is their fix already shipped
   // here?" comparison.
   localRelease?: string;
+  /** Devop takes this error: Investigate sends it there, not to the mechanic. */
+  devop?: boolean;
 }
 
 // The stored Sentry-schema payload, as far as the stacktrace viewer reads it.
@@ -204,33 +207,6 @@ export interface ErrorEventDetail {
   environment: string;
   transaction: string;
   payload: ErrorEventPayload;
-}
-
-// The shared Postgres cluster: which major its data directory is, which
-// major this fog ships, and the last/live upgrade between the two.
-export interface PostgresStatus {
-  cluster: {
-    major: number;
-    targetMajor: number;
-    layout: "legacy" | "nested" | "";
-    fresh: boolean;
-    upgradeAvailable: boolean;
-    dataBytes: number;
-    error?: string;
-    retired: { path: string; sizeBytes: number }[];
-  };
-  upgrade: {
-    running: boolean;
-    done: boolean;
-    error?: string;
-    rolledBack: boolean;
-    stage?: string;
-    from?: number;
-    to?: number;
-    lines: string[];
-    startedAt?: string;
-    finishedAt?: string;
-  };
 }
 
 export interface UpdateCheckResponse {
@@ -323,49 +299,6 @@ export interface FilesMoveResult {
 }
 
 export type FilesJob = Job;
-
-// Where *.<domain> points and what stands between the house and the
-// internet. Mirrors dnssync.Status; times are RFC 3339, absent when unset.
-export interface ReachStatus {
-  target: "lan" | "wan";
-  domain?: string;
-  lanIp?: string;
-  publicIp?: string;
-  publicIpError?: string;
-  desiredIp?: string;
-  recordIp?: string;
-  checkedAt?: string;
-  confirmedAt?: string;
-  lastAction?: "created" | "updated" | "ok";
-  lastError?: string;
-  failing: boolean;
-  nat?: "none" | "nat" | "cgnat" | "unknown";
-  gateway?: string;
-  portMap: {
-    enabled: boolean;
-    method?: "natpmp" | "upnp";
-    gateway?: string;
-    externalIp?: string;
-    opened?: number[];
-    failed?: Record<string, string>;
-    permanent?: boolean;
-    expiresAt?: string;
-    checkedAt?: string;
-    error?: string;
-  };
-  beacon?: { at: string; ip: string; public: boolean; publicIp?: string };
-  // Proof on record was obtained under a different public address.
-  beaconStale?: boolean;
-  // From-inside self-test: a TLS handshake with fog.<domain> at the public
-  // address. "ok" proves the forward and the router's NAT loopback.
-  hairpin?: "ok" | "failed";
-  hairpinError?: string;
-  hairpinCheckedAt?: string;
-  // The handshake reached a certificate that isn't fog's: the names on
-  // it. Loopback works; another device (usually the router's own admin
-  // page) holds 443.
-  hairpinAnswerer?: string;
-}
 
 export interface ReachResponse {
   status: ReachStatus;

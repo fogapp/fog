@@ -91,7 +91,7 @@ func TestPruneRevisions(t *testing.T) {
 	if _, err := s.CreateDeploy(app.ID, ids[2], "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordAppVersion(app.ID, "image", "sha256:x", "img", 3, "test"); err != nil {
+	if err := s.RecordAppVersion(app.ID, "image", "sha256:x", "img", 3, "test", 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetAppCurrentRev(app.ID, 4); err != nil {

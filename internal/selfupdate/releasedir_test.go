@@ -30,8 +30,6 @@ func releaseDir(t *testing.T, s *signer, version, fogd string, withImage bool) s
 	dir := t.TempDir()
 	files := map[string]string{
 		"fogd-linux-amd64": fogd, "fogd-linux-arm64": fogd,
-		"fog-node-darwin-arm64": "node", "fog-node-darwin-amd64": "node",
-		"fog-node-linux-amd64": "node", "fog-node-linux-arm64": "node",
 	}
 	for _, f := range []string{"fogd.service", "fogd-rollback", "fogd.socket"} {
 		b, err := os.ReadFile("../../packaging/" + f)
@@ -114,8 +112,7 @@ func TestReleaseDirectoryInstallsOnItsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"linux-amd64", "linux-arm64", "fogd.service", "fogd-rollback", "fogd.socket", "install.sh", "flash.sh",
-		"fog-node-darwin-arm64", "fog-node-darwin-amd64", "fog-node-linux-amd64", "fog-node-linux-arm64"} {
+	for _, k := range []string{"linux-amd64", "linux-arm64", "fogd.service", "fogd-rollback", "fogd.socket", "install.sh", "flash.sh"} {
 		a, ok := m.Artifacts[k]
 		if !ok || !strings.HasPrefix(a.URL, src+"/") || len(a.SHA256) != 64 {
 			t.Errorf("manifest %s = %+v", k, a)

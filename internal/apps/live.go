@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
+
+	"gitea.lan/matthew/fog/internal/glass"
 )
 
 // liveDeploy tracks an in-flight deploy so the UI can stream progress
@@ -26,6 +29,16 @@ type liveDeploy struct {
 	// generically (a restore has its own cancel, which also disarms).
 	cancel      context.CancelFunc
 	cancelledBy string // who called the operation off; "" if nobody did
+
+	// recorded says a deploy row was started inside this operation, so its
+	// outcome — and this log — is already in the app's deploy history.
+	recorded bool
+
+	// traceCtx, while a deploy is traced (traceStages), is the deploy's
+	// glass transaction: each stage is a span of it, so where a deploy
+	// spent its time is a query, not a guess. span is the stage running.
+	traceCtx context.Context
+	span     *glass.Span
 }
 
 // maxLiveLog bounds the in-memory deploy log. A docker build of a large image
@@ -66,6 +79,49 @@ func (l *liveDeploy) setStage(s string) {
 	defer l.mu.Unlock()
 	l.stage = s
 	l.append([]byte("==> " + s + "\n"))
+	l.nextSpan(s)
+}
+
+// traceStages makes each stage from here on a span of the transaction ctx
+// is in, the first one "prepare" (what runs before any stage is named).
+// The returned func ends the last stage's span and stops tracing.
+func (l *liveDeploy) traceStages(ctx context.Context) func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.traceCtx = ctx
+	l.nextSpan("prepare")
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.span.End(nil)
+		l.span, l.traceCtx = nil, nil
+	}
+}
+
+// nextSpan ends the running stage's span and starts stage's. Caller holds
+// the lock.
+func (l *liveDeploy) nextSpan(stage string) {
+	if l.traceCtx == nil {
+		return
+	}
+	l.span.End(nil)
+	_, l.span = glass.StartSpan(l.traceCtx, "custom", stageSpanName(stage), "")
+}
+
+// stageSpanName is a stage's message without what varies from deploy to
+// deploy (a commit, another app's name), so the same stage groups as one
+// name in glass.
+func stageSpanName(stage string) string {
+	switch {
+	case strings.HasPrefix(stage, "waiting for ") && strings.HasSuffix(stage, " to finish switching over"):
+		return "waiting for another app's switchover"
+	case strings.HasPrefix(stage, "deploying "):
+		return "deploying"
+	}
+	if i := strings.IndexAny(stage, "(:"); i > 0 {
+		stage = strings.TrimSpace(stage[:i])
+	}
+	return stage
 }
 
 func (l *liveDeploy) start() {
@@ -112,6 +168,7 @@ func (l *liveDeploy) reset(ctx context.Context, cancellable bool) context.Contex
 	l.log = l.log[:0]
 	l.truncated = false
 	l.cancelledBy = ""
+	l.recorded = false
 	l.cancel = nil
 	if cancellable {
 		ctx, l.cancel = context.WithCancel(ctx)
@@ -316,6 +373,19 @@ func (e *Engine) JoinOp(name, stage string) func() {
 	return lv.finish
 }
 
+// JoinCancellableOp is JoinOp for work an operator may call off. Standing
+// alone, the operation runs under the returned context and CancelOp cancels
+// it: a scheduled snapshot waiting on an app that never answers must not
+// hold the app (and fog's own update) with no way out. Joined to an
+// enclosing operation, it is that operation's to cancel or not, and ctx
+// comes back unchanged.
+func (e *Engine) JoinCancellableOp(ctx context.Context, name, stage string) (context.Context, func()) {
+	lv := e.liveFor(name)
+	ctx = lv.startCtx(ctx)
+	lv.setStage(stage)
+	return ctx, lv.finish
+}
+
 // OpStage updates the live progress stage of an operation begun with BeginOp.
 func (e *Engine) OpStage(name, stage string) {
 	e.liveFor(name).setStage(stage)
@@ -324,4 +394,42 @@ func (e *Engine) OpStage(name, stage string) {
 // EndOp releases the claim taken by BeginOp.
 func (e *Engine) EndOp(name string) {
 	e.liveFor(name).finish()
+}
+
+func (l *liveDeploy) markRecorded() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recorded = true
+}
+
+// RecordOpFailure puts a failed operation into the app's deploy history
+// when it ended before starting a deploy — an update stopped by its
+// snapshot, its pull, or its patch replay — with the operation's log, so
+// it is listed beside the deploys that did start and its output is there
+// to read. One that reached a deploy is already recorded by it. Call it
+// before EndOp: the next operation resets the log.
+func (e *Engine) RecordOpFailure(name, actor string, err error) {
+	lv := e.liveFor(name)
+	lv.mu.Lock()
+	recorded := lv.recorded
+	lv.mu.Unlock()
+	if err == nil || recorded {
+		return
+	}
+	app, aerr := e.Store.AppByName(name)
+	if aerr != nil {
+		return
+	}
+	rev, rerr := e.Store.LatestRevision(app.ID)
+	if rerr != nil {
+		return
+	}
+	status, tail := "failed", "\nERROR: "+err.Error()
+	var cancelled *CancelledError
+	if errors.As(err, &cancelled) {
+		status, tail = "cancelled", "\nstopped: "+err.Error()
+	}
+	if _, werr := e.Store.RecordFailedDeploy(app.ID, rev.ID, actor, status, lv.String()+tail); werr != nil {
+		e.Log.Warn("could not record a failed operation", "app", name, "err", werr)
+	}
 }

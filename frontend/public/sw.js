@@ -1,8 +1,18 @@
-// Chat push. The payload names the room, the sender, and whether this was a
-// mention — never the text, which this server never had. Tapping the
-// notification opens the room in an existing tab if there is one.
+// fog's push. A notification is fog's to word — or, for an app's, the app's
+// (docs/notify-contract.md): a title, a line, and where tapping it goes.
+// The payload never carries more than the person would want on a lock
+// screen.
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+
+// Where a tap may go: a path on fog, or an https page (an app's). fog
+// vouched for whatever it sent; anything else falls back home.
+function target(url) {
+  if (typeof url !== "string") return "/";
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
+  if (url.startsWith("https://")) return url;
+  return "/";
+}
 
 self.addEventListener("push", (e) => {
   let p = {};
@@ -11,47 +21,31 @@ self.addEventListener("push", (e) => {
   } catch {
     p = {};
   }
-  // fog telling a person about their own account (a password, a passkey,
-  // a session changed): fog's own words, and a link into fog.
-  if (p.kind === "account") {
-    const url = typeof p.url === "string" && p.url.startsWith("/") && !p.url.startsWith("//") ? p.url : "/";
-    e.waitUntil(
-      self.registration.showNotification(p.title || "Your fog account changed", {
-        body: p.body || "",
-        tag: "fog-account",
-        renotify: true,
-        icon: "/fog-192.png",
-        badge: "/fog-192.png",
-        data: { url },
-      }),
-    );
-    return;
-  }
-  const who = p.senderName || "Someone";
-  const where = p.label ? ` in ${p.label}` : "";
-  const title = p.kind === "mention" ? `${who} mentioned you${where}` : `${who}${where}`;
-  const body = p.kind === "mention" ? "Open chat to read it." : "New message — open chat to read it.";
   e.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      tag: p.roomId ? `fog-chat-${p.roomId}` : "fog-chat",
+    self.registration.showNotification(p.title || "fog", {
+      body: p.body || "",
+      tag: p.tag || "fog",
       renotify: true,
       icon: "/fog-192.png",
       badge: "/fog-192.png",
-      data: { url: p.roomId ? `/chat/${encodeURIComponent(p.roomId)}` : "/chat" },
+      data: { url: target(p.url) },
     }),
   );
 });
 
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  const url = (e.notification.data && e.notification.data.url) || "/chat";
+  const url = (e.notification.data && e.notification.data.url) || "/";
   e.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
-      for (const c of list) {
-        if (new URL(c.url).origin === self.location.origin && "focus" in c) {
-          if ("navigate" in c) c.navigate(url);
-          return c.focus();
+      // A page on fog goes to a tab already open on fog; an app's page
+      // opens (or is found by the browser) on its own origin.
+      if (url.startsWith("/")) {
+        for (const c of list) {
+          if (new URL(c.url).origin === self.location.origin && "focus" in c) {
+            if ("navigate" in c) c.navigate(url);
+            return c.focus();
+          }
         }
       }
       return self.clients.openWindow(url);

@@ -42,7 +42,21 @@ const (
 	// describes an ongoing condition, so checkStaleness retracts it as soon
 	// as a backup lands.
 	NoticeStale = "backup-stale"
+
+	// The notices below stand beside a push that may never arrive — ntfy
+	// unset, or no Internet to carry it. Each is retracted by the success
+	// that ends its condition, except the two that record a one-off event.
+	NoticeBackupFailed  = "backup-failed"         // keyed by app; cleared by its next scheduled backup
+	NoticeKitFailed     = "recovery-kit-failed"   // cleared by the next kit written
+	NoticeDiskFull      = "backup-disk-full"      // cleared when the disk has room again
+	NoticeThinned       = "backup-thinned"        // one-off: old backups were removed for room
+	NoticeConvertFailed = "backup-convert-failed" // cleared by the next upkeep that applies the setting
+	NoticeDamage        = "backup-damage"         // one-off: damage with no copy to repair from
 )
+
+// ErrHealDeferred is what HealChunks answers when damaged pieces have
+// another copy that could not be reached: the repair is owed, not failed.
+var ErrHealDeferred = errors.New("the other copy of the damaged pieces could not be reached")
 
 // VerifyLoop periodically proves the newest artifact of every delegated app
 // restorable, and raises the staleness alarm for backup-enabled apps whose
@@ -109,6 +123,9 @@ func (m *Manager) verifyDue(ctx context.Context) {
 			continue
 		}
 		m.Store.SetBackupVerified(b.ID)
+		// The failure notice states the newest backup is unusable; a newest
+		// backup that verifies ends that, as the offsite verifier's does.
+		m.Store.DismissNoticeByKind("backup-verify-failed", a.Name)
 		m.Log.Info("backup verified", "app", a.Name, "backup", b.ID)
 	}
 }
@@ -376,64 +393,33 @@ func verifyComponents(artifact io.Reader, manifest, wantSHA string) error {
 // than the tar it is in, so an entry claiming more (a sparse one, whose
 // holes expand) is refused rather than written out.
 func extractEntry(artifact io.Reader, name, dir string, limit int64) (string, error) {
-	tr := tar.NewReader(artifact)
 	out := ""
-	guard := newEntryGuard()
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			if out != "" {
-				os.Remove(out)
-			}
-			return "", err
-		}
-		if err := guard.count(); err != nil {
-			if out != "" {
-				os.Remove(out)
-			}
-			return "", err
-		}
-		if hdr.Typeflag == tar.TypeDir {
-			continue
-		}
-		entry := strings.TrimPrefix(filepath.Clean(hdr.Name), "./")
-		// A duplicate or ambiguous entry makes which copy "the" dump
-		// undecidable — refuse rather than restore an arbitrary one.
-		if err := guard.name(entry); err != nil {
-			if out != "" {
-				os.Remove(out)
-			}
-			return "", err
-		}
+	// The whole tar is walked, past the entry itself: a second entry of
+	// the same name further on makes which copy is "the" dump undecidable,
+	// and is refused rather than an arbitrary one restored.
+	err := walkArtifact(artifact, func(entry string, hdr *tar.Header, body io.Reader) error {
 		if entry != name {
-			continue
+			return nil
 		}
-		if SparseEntry(hdr) || hdr.Size > limit {
-			if out != "" {
-				os.Remove(out)
-			}
-			if SparseEntry(hdr) {
-				return "", errSparse(hdr.Name)
-			}
-			return "", fmt.Errorf("artifact entry %q claims %d bytes, more than the whole %d-byte artifact", hdr.Name, hdr.Size, limit)
+		if hdr.Size > limit {
+			return fmt.Errorf("artifact entry %q claims %d bytes, more than the whole %d-byte artifact", hdr.Name, hdr.Size, limit)
 		}
 		f, err := os.CreateTemp(dir, "fog-verify-*.dump")
 		if err != nil {
-			return "", err
-		}
-		if _, err := io.Copy(f, io.LimitReader(tr, limit)); err != nil {
-			f.Close()
-			os.Remove(f.Name())
-			return "", err
-		}
-		if err := f.Close(); err != nil {
-			os.Remove(f.Name())
-			return "", err
+			return err
 		}
 		out = f.Name()
+		if _, err := io.Copy(f, io.LimitReader(body, limit)); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	})
+	if err != nil {
+		if out != "" {
+			os.Remove(out)
+		}
+		return "", err
 	}
 	if out == "" {
 		return "", fmt.Errorf("no %s in artifact", name)

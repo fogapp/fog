@@ -22,7 +22,11 @@ for name in fog-apps fog-catalog; do
   rm -rf "${seed:?}/$name"
   mkdir -p "$seed/$name"
   git -C "$src" archive --format=tar HEAD | tar -x -C "$seed/$name"
+  # The binary carries each listing's lead screenshot only; the rest come
+  # with the catalog's first fetch and are served from the fog's own disk.
+  go run ./internal/tools/catalogseed "$seed/$name" "$name"
   echo "seeded $name at $(git -C "$src" rev-parse --short=12 HEAD)"
 done
-# The seed must load clean, or the store a fresh fog shows is short.
-FOG_CATALOGS="$PWD/$seed" go test -count=1 -run 'TestOwnCatalogsLoadClean' ./internal/catalog >/dev/null
+# Each catalog loaded clean before it was trimmed, and the trimmed copy
+# lists the same apps (catalogseed checks both), so the store a fresh fog
+# shows isn't short.

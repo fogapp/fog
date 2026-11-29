@@ -12,12 +12,13 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { post, put, type VpnStatus } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import Field from "../../components/Field";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
 import { settingsQuery, vpnQuery } from "../../queries";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 const ADMIN_MACHINES = "https://login.tailscale.com/admin/machines";
 const ADMIN_KEYS = "https://login.tailscale.com/admin/settings/keys";
@@ -25,7 +26,7 @@ const ADMIN_KEYS = "https://login.tailscale.com/admin/settings/keys";
 export default function Away() {
   const qc = useQueryClient();
   const [key, setKey] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const status = useQuery({ ...vpnQuery, refetchInterval: 5000 });
   const st = status.data;
@@ -42,16 +43,15 @@ export default function Away() {
       }
       return post("/api/vpn/start", { reauth });
     },
-    onSuccess: () => {
-      setError("");
-      return qc.invalidateQueries({ queryKey: vpnQuery.queryKey });
-    },
-    onError: (e) => setError(errorText(e, "Start failed")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: vpnQuery.queryKey }),
+    onError: err.fail("Start failed"),
   });
   const stop = useMutation({
     mutationFn: () => post("/api/vpn/stop"),
+    onMutate: err.clear,
     onSuccess: () => qc.invalidateQueries({ queryKey: vpnQuery.queryKey }),
-    onError: (e) => setError(errorText(e, "Stop failed")),
+    onError: err.fail("Stop failed"),
   });
 
   const snap = st?.snapshot;
@@ -163,7 +163,7 @@ export default function Away() {
         {snap?.health?.map((h) => (
           <p key={h} className="text-xs text-ink-muted">{h}</p>
         ))}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </div>
       {snap?.backendState === "NeedsLogin" && snap.authUrl && (
         <p className="mt-4 text-sm text-ink-muted">
@@ -255,20 +255,20 @@ function VpnGuide({ st }: { st?: VpnStatus }) {
 function RoutesOverride({ st }: { st?: VpnStatus }) {
   const qc = useQueryClient();
   const [value, setValue] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [saved, setSaved] = useState(false);
   const [open, setOpen] = useState(false);
 
   const save = useMutation({
     mutationFn: () => put("/api/vpn/routes", { routes: value.trim() }),
+    onMutate: err.clear,
     onSuccess: () => {
-      setError("");
       setSaved(true);
       return qc.invalidateQueries({ queryKey: vpnQuery.queryKey });
     },
     onError: (e) => {
       setSaved(false);
-      setError(errorText(e, "Save failed"));
+      err.set(errorText(e, "Save failed"));
     },
   });
 
@@ -297,9 +297,9 @@ function RoutesOverride({ st }: { st?: VpnStatus }) {
           setSaved(false);
         }}
         placeholder="192.168.1.200/32"
-        aria-invalid={!!error}
+        aria-invalid={!!err.error}
         hint={
-          error ||
+          err.error ||
           "Comma-separated CIDRs. Empty restores the default: a host route to fog's own LAN address, which is the one least likely to collide with the network you're sitting on. Advertising the whole LAN reaches everything at home, but collides with any café using the same range — and needs IP forwarding enabled."
         }
       />

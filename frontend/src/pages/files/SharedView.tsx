@@ -7,7 +7,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, type FileFedShare } from "../../api";
-import { LoadError, Loading, errorText } from "../../components/Async";
+import { LoadError, Loading } from "../../components/Async";
 import Button, { buttonClass } from "../../components/Button";
 import FileIcon from "../../components/FileIcon";
 import { DRIVE_GUTTER } from "./gutter";
@@ -19,6 +19,7 @@ import { federationQuery, peerSharesQuery } from "../../queries";
 import { peerSharesRootKey } from "../../lib/filesFed";
 import { baseOf, parentOf } from "../../lib/drivePath";
 import { displayName } from "../../lib/displayName";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 const link = "text-ink-muted hover:text-ink";
 
@@ -39,19 +40,19 @@ export default function SharedView() {
   });
   const [editing, setEditing] = useState<FileFedShare | null>(null);
   const [confirming, setConfirming] = useState<number | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const stop = useMutation({
     mutationFn: (id: number) => del(`/api/files/peer-shares/${id}`),
+    onMutate: err.clear,
     onSuccess: async () => {
       setConfirming(null);
-      setError("");
       await Promise.all([
         qc.invalidateQueries({ queryKey: peerSharesRootKey }),
         qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
         qc.invalidateQueries({ queryKey: filesKey }),
       ]);
     },
-    onError: (e) => setError(errorText(e, "Could not stop sharing")),
+    onError: err.fail("Could not stop sharing"),
   });
 
   if (shares.isPending) return <div className="flex-1 p-4"><Loading label="Reading what is shared…" /></div>;
@@ -133,7 +134,7 @@ export default function SharedView() {
             );
           })}
         </ul>
-        {error && <p className={`py-2 text-xs text-warn ${DRIVE_GUTTER}`}>{error}</p>}
+        {err.error && <p className={`py-2 text-xs text-warn ${DRIVE_GUTTER}`}>{err.error}</p>}
         {editing && <PeerShareComposer share={editing} onClose={() => setEditing(null)} />}
       </div>
       <div className={`flex shrink-0 items-center gap-3 border-t border-hair py-1.5 text-[11px] text-ink-muted ${DRIVE_GUTTER}`}>

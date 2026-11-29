@@ -89,7 +89,7 @@ type PortMapStatus struct {
 	Enabled bool `json:"enabled"`
 	// Method/Gateway/ExternalIP/Opened/Failed/Permanent mirror the last
 	// successful mapping; Error is the last failure (cleared on success).
-	Method     string         `json:"method,omitempty"`
+	Method     string         `json:"method,omitempty" ts:"\"natpmp\" | \"upnp\""`
 	Gateway    string         `json:"gateway,omitempty"`
 	ExternalIP string         `json:"externalIp,omitempty"`
 	Opened     []int          `json:"opened,omitempty"`
@@ -127,13 +127,13 @@ type Status struct {
 	RecordIP    string    `json:"recordIp,omitempty"`
 	CheckedAt   time.Time `json:"checkedAt,omitzero"`
 	ConfirmedAt time.Time `json:"confirmedAt,omitzero"`
-	LastAction  string    `json:"lastAction,omitempty"` // created / updated / ok
+	LastAction  string    `json:"lastAction,omitempty" ts:"\"created\" | \"updated\" | \"ok\""`
 	LastError   string    `json:"lastError,omitempty"`
 	Failing     bool      `json:"failing"` // the streak has crossed the notice threshold
 	// NAT is "none" (this box holds the public address), "nat" (one
 	// router between us and the internet), "cgnat" (the ISP NATs too —
 	// forwarding cannot work), or "unknown".
-	NAT     string        `json:"nat,omitempty"`
+	NAT     string        `json:"nat,omitempty" ts:"\"none\" | \"nat\" | \"cgnat\" | \"unknown\""`
 	Gateway string        `json:"gateway,omitempty"`
 	PortMap PortMapStatus `json:"portMap"`
 	Beacon  *BeaconSeen   `json:"beacon,omitempty"`
@@ -145,7 +145,7 @@ type Status struct {
 	// now reaches it. "ok" proves both the forward and the router's NAT
 	// loopback; "failed" with the beacon confirmed means loopback is
 	// missing; "" means not tested yet.
-	Hairpin          string    `json:"hairpin,omitempty"`
+	Hairpin          string    `json:"hairpin,omitempty" ts:"\"ok\" | \"failed\""`
 	HairpinError     string    `json:"hairpinError,omitempty"`
 	HairpinCheckedAt time.Time `json:"hairpinCheckedAt,omitzero"`
 	// HairpinAnswerer is set when the self-test's handshake reached
@@ -161,6 +161,9 @@ type Keeper struct {
 	Vault  *vault.Vault
 	Log    *slog.Logger
 	Notify func(title, msg string, ok bool) // nil-checked
+	// Offline, when set, reports that the Internet is down
+	// (connectivity.Monitor.Offline): the loop then skips its pass.
+	Offline func() bool
 
 	// PublicIP and Mapper are the outside-world hooks; nil gets the real
 	// ones from package wan.
@@ -388,6 +391,12 @@ func (k *Keeper) Loop(ctx context.Context) {
 	// most likely wrong. A kick (netwatch saw the network change, or a
 	// setting did) doesn't wait out the tick.
 	loop.Run(ctx, time.Minute, kick, func(ctx context.Context) time.Duration {
+		// Every pass ends at Cloudflare's API. With the Internet down it
+		// could change nothing and would only count a failure; the return
+		// of the Internet kicks a pass at once.
+		if k.Offline != nil && k.Offline() {
+			return localEvery
+		}
 		k.Reconcile(ctx, false)
 		return k.nextWait(localEvery)
 	})

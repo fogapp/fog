@@ -60,6 +60,18 @@ var diagRules = []diagRule{
 		Fix: "One of the app's volumes lives on a network share that didn't mount. Check the share in " +
 			"Settings → Storage → Disks & shares — is the NAS powered on and reachable from this server?",
 	}},
+	// Both must precede "release command failed": a migration that can't
+	// connect is a capacity problem, not a migration problem.
+	{regexp.MustCompile(`(?i)too many connections for role`), Diagnosis{
+		Title: "The app hit its database connection limit",
+		Fix: "This app's processes hold more Postgres connections than its limit allows (both versions run side by side during a deploy). " +
+			"Shrink its pools or worker processes, or raise needs.postgres.connectionLimit in its fog.yaml.",
+	}},
+	{regexp.MustCompile(`(?i)remaining connection slots are reserved`), Diagnosis{
+		Title: "The shared database ran out of connections",
+		Fix: "Every connection slot on fog's Postgres was in use, so this app couldn't get one. Other apps are holding them — " +
+			"retry once other deploys have finished, and check which apps hold the most.",
+	}},
 	{regexp.MustCompile(`(?i)release command failed`), Diagnosis{
 		Title: "The release step (usually migrations) failed",
 		Fix:   "The image built, but the release command errored — often a database migration. Details are at the bottom of the log.",

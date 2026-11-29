@@ -104,9 +104,19 @@ type Store struct {
 	grace    time.Duration
 	now      func() time.Time
 
-	enc *zstd.Encoder
-	dec *zstd.Decoder
-	ix  *index
+	// enc, dec and ix — the zstd pair and the index's SQLite connection —
+	// are what an idle store gives back (ReleaseIdle) and takes up again
+	// on its next use. Only an operation holding a pin reads them; res
+	// guards them, the pin count and when the last pin was let go.
+	enc      *zstd.Encoder
+	dec      *zstd.Decoder
+	ix       *index
+	ixPath   string
+	res      sync.Mutex
+	pins     int
+	lastUsed time.Time
+	released bool
+	closed   bool
 
 	// gate keeps collection and writers apart: a Writer holds it shared
 	// from Begin to Commit, collection holds it exclusively. Readers need
@@ -159,17 +169,13 @@ func Open(dir string, opt Options) (*Store, error) {
 			return nil, err
 		}
 	}
-	if s.enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault)); err != nil {
+	s.ixPath = opt.IndexPath
+	if err := s.acquire(); err != nil {
 		return nil, err
 	}
-	if s.dec, err = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(uint64(s.params.Max)*2)); err != nil {
-		return nil, err
-	}
-	if s.ix, err = openIndex(opt.IndexPath, s.cfg.ID); err != nil {
-		return nil, err
-	}
+	s.lastUsed = time.Now()
 	if err := s.reconcile(); err != nil {
-		s.ix.close()
+		s.release()
 		return nil, err
 	}
 	s.sweepTmp()
@@ -181,9 +187,95 @@ func Open(dir string, opt Options) (*Store, error) {
 func (s *Store) Close() error {
 	s.gate.Lock()
 	defer s.gate.Unlock()
+	s.res.Lock()
+	defer s.res.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.released {
+		return nil
+	}
+	return s.release()
+}
+
+var errClosed = errors.New("chunkstore: the store is closed")
+
+// acquire opens the store's resources. One encoder and one decoder, each
+// held to its low-memory mode: by default zstd keeps an encoder per CPU
+// (each with megabytes of window and tables) and several decoders, and
+// fog runs beside the apps it backs up, where a backup is bound by the
+// disk rather than by compressing one chunk at a time.
+func (s *Store) acquire() error {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
+	if err != nil {
+		return err
+	}
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(uint64(s.params.Max)*2),
+		zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	if err != nil {
+		enc.Close()
+		return err
+	}
+	ix, err := openIndex(s.ixPath, s.cfg.ID)
+	if err != nil {
+		enc.Close()
+		dec.Close()
+		return err
+	}
+	s.enc, s.dec, s.ix, s.released = enc, dec, ix, false
+	return nil
+}
+
+// release closes what acquire opened.
+func (s *Store) release() error {
 	s.enc.Close()
 	s.dec.Close()
-	return s.ix.close()
+	err := s.ix.close()
+	s.enc, s.dec, s.ix, s.released = nil, nil, nil, true
+	return err
+}
+
+// pin keeps the store's resources open for one operation, taking them up
+// again first if an idle spell gave them back. done lets go; calling it
+// more than once is harmless.
+func (s *Store) pin() (done func(), err error) {
+	s.res.Lock()
+	defer s.res.Unlock()
+	if s.closed {
+		return nil, errClosed
+	}
+	if s.released {
+		if err := s.acquire(); err != nil {
+			return nil, fmt.Errorf("reopening the backup store index: %w", err)
+		}
+	}
+	s.pins++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.res.Lock()
+			s.pins--
+			s.lastUsed = time.Now()
+			s.res.Unlock()
+		})
+	}, nil
+}
+
+// ReleaseIdle gives back the index connection (and its page cache) and
+// the zstd pair when nothing has used the store for idle: a store opened
+// for one nightly backup otherwise holds them all day. The store stays
+// open — every method takes them up again on its next use — so whoever
+// holds it need not know. It reports whether it released anything.
+func (s *Store) ReleaseIdle(idle time.Duration) bool {
+	s.res.Lock()
+	defer s.res.Unlock()
+	if s.closed || s.released || s.pins > 0 || time.Since(s.lastUsed) < idle {
+		return false
+	}
+	s.release()
+	return true
 }
 
 // ID is the store's identity, minted at creation.

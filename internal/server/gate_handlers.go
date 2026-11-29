@@ -86,12 +86,15 @@ func gateBindCookie(secure bool) string {
 // gateApps maps every gated hostname to its app. Read on every gated
 // request, so it is computed at most every few seconds.
 func (s *Server) gateApps() map[string]int64 {
-	return s.gateHosts.get(15*time.Second, func() map[string]int64 {
+	// A failed read is not cached (getErr): the hosts as last read keep
+	// being gated, where an empty map held for the TTL would answer every
+	// gated request "this host is not gated by fog".
+	return s.gateHosts.getErr(15*time.Second, func() (map[string]int64, error) {
 		out := map[string]int64{}
 		domain, _ := s.store.GetSetting(store.SettingBaseDomain)
 		list, err := apps.WithSpecs(s.store)
 		if err != nil {
-			return out
+			return out, err
 		}
 		for _, a := range list {
 			spec := a.Spec
@@ -107,7 +110,7 @@ func (s *Server) gateApps() map[string]int64 {
 				}
 			}
 		}
-		return out
+		return out, nil
 	})
 }
 

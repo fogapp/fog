@@ -62,6 +62,31 @@ type snapshot struct {
 	connected   map[int64]map[string]bool
 	connectedOK bool
 	now         time.Time
+	// driveExcludes are the folders left out of Drive's nightly snapshot
+	// (Drive-relative); driveExcludesOK is false when they could not be read.
+	driveExcludes   []string
+	driveExcludesOK bool
+	// descriptors holds each delegated app's contract descriptor as fetched
+	// this sweep, so the checks that read it ask the app once between them.
+	descriptors map[int64]descriptorResult
+}
+
+type descriptorResult struct {
+	d   *backup.Descriptor
+	err error
+}
+
+// descriptor is the app's contract descriptor, fetched at most once a sweep.
+func (sc *Scanner) descriptor(ctx context.Context, sn *snapshot, a *appInfo) (*backup.Descriptor, error) {
+	if r, ok := sn.descriptors[a.app.ID]; ok {
+		return r.d, r.err
+	}
+	d, err := sc.FetchDescriptor(ctx, &a.app, a.spec)
+	if sn.descriptors == nil {
+		sn.descriptors = map[int64]descriptorResult{}
+	}
+	sn.descriptors[a.app.ID] = descriptorResult{d, err}
+	return d, err
 }
 
 func (sc *Scanner) buildSnapshot(ctx context.Context) (*snapshot, error) {
@@ -170,6 +195,11 @@ func (sc *Scanner) buildSnapshot(ctx context.Context) (*snapshot, error) {
 		}
 	} else {
 		sc.Log.Warn("issues snapshot: integrations", "err", err)
+	}
+	if ex, err := sc.Store.ListFileExcludes(); err == nil {
+		sn.driveExcludes, sn.driveExcludesOK = ex, true
+	} else {
+		sc.Log.Warn("issues snapshot: drive backup excludes", "err", err)
 	}
 	sn.now = time.Now()
 	return sn, nil

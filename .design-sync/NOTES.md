@@ -43,7 +43,7 @@ Previews:
   everything react-query-bound needs a QueryClient and live fogd. No
   `cfg.provider` is set on purpose (it would tell the design agent to wrap
   every tree in a router), so those 15 ship as floor cards.
-- `Tabs` previews use query-routed mode (no `to`) so no Router is needed.
+- `Tabs`/`TabList`/`TabPanel` previews need no Router; page-link tabs (`TabNav`) do, so they are not exported.
 - Group precedence: a doc's `category` only applies to components whose
   source-dir group is `general`; `PeerShareComposer` lives in
   `components/files/` and therefore stays in the `files` group even though its
@@ -53,7 +53,7 @@ Known render warns: none (validate is clean; 15 floor cards are unauthored,
 not warnings).
 
 Fonts: fog self-hosts Plus Jakarta Sans (variable 200–800, body at 450) and
-IBM Plex Mono (400/500) from `frontend/public/fonts/` via
+IBM Plex Mono (400/500) from `frontend/src/fonts/` via
 `frontend/src/fonts.css`; `cfg.extraFonts: ["src/fonts.css"]` ships them to
 `fonts/`. The build log's "dead @font-face block(s) dropped" is the compiled
 sheet's copies being replaced by the shipped ones — expected. (Plex Sans was

@@ -5,6 +5,7 @@ import "net/http"
 func (s *Server) handleTunnelStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.tunnel.Status()
 	st.Service = s.tunnelService() // signin_handlers_tunnel.go
+	st.WaitingForInternet = s.conn.Offline() && (st.Running || st.Installing || st.InstallError != "")
 	writeJSON(w, http.StatusOK, st)
 }
 

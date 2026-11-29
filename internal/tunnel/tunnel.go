@@ -48,6 +48,10 @@ type Status struct {
 	// Service is what the tunnel's public hostnames must name as their
 	// service: Caddy's tunnel socket (internal/proxy, TunnelService).
 	Service string `json:"service,omitempty"`
+	// WaitingForInternet: cloudflared is running, or trying to, but the
+	// Internet is down, so the tunnel carries nothing. "Running" would be
+	// a healthy-looking word for a dead link.
+	WaitingForInternet bool `json:"waitingForInternet,omitempty"`
 }
 
 func (m *Manager) bin() string {

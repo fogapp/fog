@@ -1,11 +1,13 @@
 package files
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +16,14 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"gitea.lan/matthew/fog/internal/sqlitemaint"
 )
+
+// indexCompactPages is how much free space one open hands back: 64 MiB of
+// 4 KiB pages. Opening is the index's only compaction, and nothing else is
+// using the file yet, so it can take a bigger bite than retention does.
+const indexCompactPages = 16384
 
 // The index is its own SQLite file, not a set of tables in fog.db. The
 // store deliberately runs on one connection; a walk that upserts a million
@@ -134,16 +143,32 @@ func sqliteURIPath(path string) string {
 // OpenIndex opens (or creates, or recreates on a schema change) the index
 // database at path.
 func OpenIndex(path string) (*Index, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", sqliteURIPath(path))
+	// auto_vacuum leads so that a new file is incremental before its first
+	// table (internal/sqlitemaint).
+	dsn := fmt.Sprintf("file:%s?%s&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&%s",
+		sqliteURIPath(path), sqlitemaint.AutoVacuum, sqlitemaint.JournalSizeLimit)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
+	// Walks and listings share this pool, so every connection keeps the
+	// default page cache; what a burst of listings opened beyond one idle
+	// connection is closed again, and that one after five quiet minutes.
 	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 	ix := &Index{db: db}
 	if err := ix.ensureSchema(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// An index from before auto_vacuum was set is converted once. Each
+	// walk rewrites rows, and nothing else ever hands the space back, so
+	// every open — at least once per fogd start — compacts what the last
+	// run's walks freed.
+	sqlitemaint.SwitchToIncremental(db, path, slog.Default())
+	if _, err := sqlitemaint.Compact(context.Background(), db, indexCompactPages); err != nil {
+		slog.Warn("files index: compacting", "path", path, "err", err)
 	}
 	return ix, nil
 }

@@ -19,6 +19,7 @@ import (
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/bootmark"
 	"gitea.lan/matthew/fog/internal/fsx"
+	"gitea.lan/matthew/fog/internal/selfupdate"
 	"gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/updates"
 )
@@ -575,9 +576,46 @@ func (s *Server) handleSelfUpdateApply(w http.ResponseWriter, r *http.Request) {
 		bootmark.EndClean(s.cfg.DataDir)
 		os.Exit(code)
 	}
-	if err := s.updater.Apply(r.Context(), exit); err != nil {
+	err := s.updater.Apply(r.Context(), exit)
+	var busy *selfupdate.BusyError
+	if errors.As(err, &busy) {
+		// Apps mid-deploy: rather than refuse, queue — fog updates itself at
+		// the next moment nothing is deploying, and holds back the deploys
+		// it would start on its own until then.
+		q, qerr := s.updater.Queue(s.actor(r))
+		if qerr != nil {
+			badRequest(w, qerr.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "queued": q})
+		return
+	}
+	if err != nil {
 		badRequest(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarting": true})
+}
+
+// handleSelfUpdateQueue is the queued update alone — cheap enough to poll
+// while one waits, unlike the check, which asks the release source.
+func (s *Server) handleSelfUpdateQueue(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, selfUpdateQueueView{Queued: s.updater.Queued(), GaveUp: s.updater.QueueGaveUp()})
+}
+
+// selfUpdateQueueView answers GET /api/system/self-update/queue.
+type selfUpdateQueueView struct {
+	Queued *selfupdate.QueueStatus `json:"queued"`
+	// GaveUp is why the last queued update was given up after failing
+	// to install, when it was.
+	GaveUp string `json:"gaveUp,omitempty"`
+}
+
+// handleSelfUpdateUnqueue calls off a queued update.
+func (s *Server) handleSelfUpdateUnqueue(w http.ResponseWriter, r *http.Request) {
+	if err := s.updater.Unqueue(s.actor(r)); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeOK(w)
 }

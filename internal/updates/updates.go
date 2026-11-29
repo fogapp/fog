@@ -17,6 +17,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
+	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/execx"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/notify"
@@ -54,6 +55,19 @@ type Checker struct {
 	Backup *backup.Manager
 	Log    *slog.Logger
 	Notify func(title, msg string, ok bool)
+	// Unreachable, when set, reports that a source cannot be reached
+	// because the Internet is down (connectivity.Monitor.Unreachable). Its
+	// check is then skipped, not failed: no streak, no notice.
+	Unreachable func(target string) bool
+	// Hold, when it answers true, holds back auto-updates: fog's own update
+	// is queued behind the apps that are deploying, and starting another
+	// would only push it back. The update stays available, and the first
+	// pass after fog restarts applies it.
+	Hold func() bool
+	// Restack replays a patched app's local patches onto the new upstream
+	// version before an update builds it (maintenance.Restack, wired in
+	// cmd/fogd); an error stops the update.
+	Restack func(ctx context.Context, app *store.App, spec *apps.AppSpec, actor string) error
 
 	// failing counts consecutive per-app check failures and owns the
 	// "update-check-failing" notice lifecycle; built lazily so the zero-value
@@ -71,7 +85,7 @@ type Checker struct {
 // notify.FailStreak for the raise/re-raise/dismiss cadence).
 func (c *Checker) failNotice() *notify.FailStreak {
 	c.failingOnce.Do(func() {
-		c.failing = &notify.FailStreak{Store: c.Store, Kind: "update-check-failing", Threshold: failThreshold}
+		c.failing = &notify.FailStreak{Store: c.Store, Kind: "update-check-failing", Threshold: failThreshold, ClearLeftover: true}
 	})
 	return c.failing
 }
@@ -137,6 +151,10 @@ type CheckResult struct {
 	// its digest/commit is changing under the check, so any comparison would
 	// report the version it's moving away from. Not an update, not clean.
 	Deploying bool `json:"deploying,omitempty"`
+	// Offline means the check was skipped because the Internet is down and
+	// the source is on it. Not an update, not clean, and not a failure of
+	// the source: nothing was asked of it.
+	Offline bool `json:"offline,omitempty"`
 }
 
 // CheckApp refreshes update state for one app; returns true when an update
@@ -159,6 +177,10 @@ func (c *Checker) Check(ctx context.Context, app *store.App, spec *apps.AppSpec)
 		res.Deploying = true
 		return res
 	}
+	if c.Unreachable != nil && c.Unreachable(sourceTarget(spec)) {
+		res.Offline = true
+		return res
+	}
 	var local, remote string
 	var err error
 	switch spec.Source.Type {
@@ -178,6 +200,15 @@ func (c *Checker) Check(ctx context.Context, app *store.App, spec *apps.AppSpec)
 	res.UpdateAvailable = updateAvailable(spec.Source.Type, local, remote)
 	c.Store.SetAppUpdate(app.ID, local, remote, res.UpdateAvailable)
 	return res
+}
+
+// sourceTarget is where a check of spec's source goes: the repository, or
+// the image's registry.
+func sourceTarget(spec *apps.AppSpec) string {
+	if spec.Source.Type == "git" {
+		return spec.Source.Repo
+	}
+	return connectivity.ImageRegistry(spec.Source.Image)
 }
 
 // updateAvailable is the verdict rule on its own. Anything it can't compare
@@ -241,6 +272,19 @@ func (c *Checker) checkGit(ctx context.Context, app *store.App, spec *apps.AppSp
 	if err != nil {
 		return "", "", err
 	}
+	// An app with local patches runs a commit of its own on top of
+	// upstream: what it is behind on is measured from the upstream commit
+	// its stack sits on.
+	if d := c.Engine.Builder.Downstream.Get(app.Name); d != nil {
+		// A detached app is the operator's own now: upstream's new commits
+		// are there to pull from Maintenance, not an update to badge.
+		if d.Detached() {
+			return remote, remote, nil
+		}
+		if d.Patched(ctx) {
+			return d.Base(ctx), remote, nil
+		}
+	}
 	// An empty deployed commit means never successfully deployed — nothing
 	// meaningful to compare.
 	return app.DeployedCommit, remote, nil
@@ -272,7 +316,7 @@ type ApplyOptions struct {
 // operation: the app reads as deploying from the first moment, so the UI
 // can't offer "Update" again mid-update and checks stand aside until done.
 func (c *Checker) Apply(ctx context.Context, appName, actor string, opts ApplyOptions) error {
-	return c.runOp(ctx, appName, "starting update", func(opCtx context.Context) (*apps.AppSpec, error) {
+	return c.runOp(ctx, appName, actor, "starting update", func(opCtx context.Context) (*apps.AppSpec, error) {
 		return c.apply(opCtx, appName, actor, opts)
 	})
 }
@@ -281,7 +325,7 @@ func (c *Checker) Apply(ctx context.Context, appName, actor string, opts ApplyOp
 // the app once it has ended — after EndOp, or the check would skip the app
 // as still deploying. An update moves the local version forward; a rollback
 // moves it back, so the badge should name what was stepped away from.
-func (c *Checker) runOp(ctx context.Context, appName, stage string, body func(context.Context) (*apps.AppSpec, error)) error {
+func (c *Checker) runOp(ctx context.Context, appName, actor, stage string, body func(context.Context) (*apps.AppSpec, error)) error {
 	opCtx, ok := c.Engine.BeginCancellableOp(ctx, appName, stage)
 	if !ok {
 		return ErrUpdateInProgress
@@ -292,6 +336,9 @@ func (c *Checker) runOp(ctx context.Context, appName, stage string, body func(co
 		// is the operator.
 		err = &apps.CancelledError{By: by}
 	}
+	// A failure before the deploy started — the snapshot, the pull — goes
+	// into the deploy history too, with the log that explains it.
+	c.Engine.RecordOpFailure(appName, actor, err)
 	c.Engine.EndOp(appName)
 	if err != nil {
 		return err
@@ -323,6 +370,13 @@ func (c *Checker) preSnapshot(ctx context.Context, appName string, spec *apps.Ap
 	return nil
 }
 
+// Snapshot takes the snapshot an update would take first — the spec's
+// choice, else the fleet default — before some other change to the app:
+// Maintenance applying a plan. kind names it in the backup list.
+func (c *Checker) Snapshot(ctx context.Context, appName string, spec *apps.AppSpec, kind string) error {
+	return c.preSnapshot(ctx, appName, spec, "taking a snapshot first", kind, "the snapshot before the change failed, so the change was abandoned")
+}
+
 // apply is Apply's body, run while the live operation is held.
 func (c *Checker) apply(ctx context.Context, appName, actor string, opts ApplyOptions) (*apps.AppSpec, error) {
 	app, err := c.Store.AppByName(appName)
@@ -332,6 +386,15 @@ func (c *Checker) apply(ctx context.Context, appName, actor string, opts ApplyOp
 	spec, err := apps.LatestSpec(c.Store, app.ID)
 	if err != nil {
 		return nil, err
+	}
+	// An app with local patches takes the new version by replaying them
+	// onto it — before the snapshot, so a patch that no longer applies
+	// stops the update while nothing has happened yet.
+	if d := c.Engine.Builder.Downstream.Get(appName); d != nil && d.Patched(ctx) && c.Restack != nil {
+		c.Engine.OpStage(appName, "replaying local patches onto the new version")
+		if err := c.Restack(ctx, app, spec, actor); err != nil {
+			return nil, err
+		}
 	}
 	if opts.SkipSnapshot {
 		if c.snapshotsFirst(spec) {
@@ -343,11 +406,23 @@ func (c *Checker) apply(ctx context.Context, appName, actor string, opts ApplyOp
 	}
 	if spec.Source.Type == "image" {
 		c.Engine.OpStage(appName, "pulling the new image")
+		putBack := c.Engine.HoldTags(ctx, spec)
 		pctx, cancel := context.WithTimeout(ctx, pullTimeout)
-		_, err := execx.Run(c.Engine.Mat.ComposeCmd(pctx, appName, "pull"))
+		err := c.Engine.PullImages(pctx, spec)
+		// Read before cancel: after it, pctx.Err() is always set, and every
+		// failed pull would read as a timeout.
+		timedOut := errors.Is(pctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		if err != nil {
-			if pctx.Err() != nil {
+			// A pull that stopped partway has moved some of the app's tags
+			// and not others. They go back, so the app's next deploy is of
+			// what it runs now and not of half an update.
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			if moved := putBack(rctx); len(moved) > 0 {
+				c.Log.Info("update pull failed partway; image tags put back", "app", appName, "images", moved)
+			}
+			rcancel()
+			if timedOut {
 				return nil, fmt.Errorf("pulling the new image timed out after %s", pullTimeout)
 			}
 			return nil, fmt.Errorf("pull failed: %w", err)
@@ -370,7 +445,7 @@ func (c *Checker) apply(ctx context.Context, appName, actor string, opts ApplyOp
 // true about — not what it contained, not whether this app's data survived
 // it — and "roll back" would be a guess wearing a safe word.
 func (c *Checker) Rollback(ctx context.Context, appName, ref, actor string) error {
-	return c.runOp(ctx, appName, "starting rollback", func(opCtx context.Context) (*apps.AppSpec, error) {
+	return c.runOp(ctx, appName, actor, "starting rollback", func(opCtx context.Context) (*apps.AppSpec, error) {
 		return c.rollback(opCtx, appName, ref, actor)
 	})
 }
@@ -427,8 +502,9 @@ func (c *Checker) pauseAutoUpdates(ctx context.Context, appName string, spec *ap
 	paused.UpdatePolicy = "notify"
 	if err := c.Engine.UpdateSpec(ctx, appName, &paused, nil, "updates: auto → notify (rolled back)", actor); err != nil {
 		c.Log.Error("pausing auto-updates after rollback", "app", appName, "err", err)
-		c.Notify("Auto-updates still on: "+appName,
-			"the rollback worked, but turning auto-updates off failed, so the next check may update it again: "+err.Error(), false)
+		msg := "the rollback worked, but turning auto-updates off failed, so the next check may update it again: " + err.Error()
+		c.Store.CreateNotice("auto-update-pause-failed", appName, "Auto-updates are still on for "+appName, "The "+msg)
+		c.Notify("Auto-updates still on: "+appName, msg, false)
 	}
 }
 
@@ -454,6 +530,10 @@ func (c *Checker) CheckOne(ctx context.Context, name string) (CheckResult, error
 	if err != nil {
 		return CheckResult{}, err
 	}
+	// The same bound CheckAll gives each app: a click must not wait on a
+	// registry or git host that never answers.
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
 	return c.Check(ctx, app, spec), nil
 }
 
@@ -512,6 +592,10 @@ func (c *Checker) autoUpdate(ctx context.Context, a store.App, res CheckResult) 
 	failedBefore := last == res.To
 	if failedBefore && time.Since(at) < autoRetryCooldown {
 		c.Log.Debug("auto-update standing down after earlier failure", "app", a.Name, "ref", res.To)
+		return
+	}
+	if c.Hold != nil && c.Hold() {
+		c.Log.Info("auto-update held: a fog update is queued", "app", a.Name)
 		return
 	}
 	c.Log.Info("auto-updating", "app", a.Name)
@@ -612,7 +696,7 @@ func (c *Checker) CheckAll(ctx context.Context, enforce bool) []CheckResult {
 	for _, ch := range out {
 		a, spec, res := ch.app, ch.spec, ch.res
 		results = append(results, res)
-		if res.Deploying {
+		if res.Deploying || res.Offline {
 			continue // not a verdict either way
 		}
 		if res.Error != "" {

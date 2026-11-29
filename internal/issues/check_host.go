@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -24,7 +25,7 @@ func (sc *Scanner) checkHostEnv(_ context.Context, sn *snapshot) report {
 		return report{}
 	}
 	rep := report{evaluated: []int64{0}}
-	if !dirWritable(sn.dataDir) {
+	if fsx.CanWrite(sn.dataDir) != nil {
 		rep.findings = append(rep.findings, store.IssueFinding{
 			Kind: "host-env", Subject: "datadir", Severity: "critical",
 			Title:  "Fog's data directory is not writable",
@@ -32,7 +33,7 @@ func (sc *Scanner) checkHostEnv(_ context.Context, sn *snapshot) report {
 			Fix:    "Fix ownership or permissions on the data directory for the fogd service user.",
 		})
 	}
-	if dir := filepath.Dir(exe); !dirWritable(dir) {
+	if dir := filepath.Dir(exe); fsx.CanWrite(dir) != nil {
 		rep.findings = append(rep.findings, store.IssueFinding{
 			Kind: "host-env", Subject: "selfupdate", Severity: "warning",
 			Title:  "Self-update can't write next to the fogd binary",
@@ -41,17 +42,6 @@ func (sc *Scanner) checkHostEnv(_ context.Context, sn *snapshot) report {
 		})
 	}
 	return rep
-}
-
-func dirWritable(dir string) bool {
-	f, err := os.CreateTemp(dir, ".fog-writecheck-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	f.Close()
-	os.Remove(name)
-	return true
 }
 
 // checkDockerMissing: no daemon means no apps, full stop. It used to be a

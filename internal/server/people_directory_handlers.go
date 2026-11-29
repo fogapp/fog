@@ -11,7 +11,8 @@ import (
 	"strings"
 
 	"gitea.lan/matthew/fog/internal/apps"
-	"gitea.lan/matthew/fog/internal/chat"
+	"gitea.lan/matthew/fog/internal/build"
+	"gitea.lan/matthew/fog/internal/fed"
 	"gitea.lan/matthew/fog/internal/identity"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -30,8 +31,62 @@ type directoryEntry struct {
 	Home        directoryHome      `json:"home"`
 	Status      string             `json:"status"`
 	Email       string             `json:"email,omitempty"`
-	Chat        string             `json:"chat,omitempty"`
 	Pages       []store.PersonPage `json:"pages"`
+	// Actions are what the household's apps do with this person
+	// (fog-shell/1's person block): "Message", say, and where it leads.
+	Actions []personAction `json:"actions"`
+}
+
+// personAction is one app's action on one person.
+type personAction struct {
+	App   string `json:"app"`
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+// personActions answers, for a person address, what the apps that declared
+// an action on a person do with them. An app's own action is left out of
+// what that app is told.
+func (s *Server) personActions(asking string) (func(addr string) []personAction, error) {
+	declared, err := s.store.AllAppShell()
+	if err != nil {
+		return nil, err
+	}
+	type action struct {
+		app, label, base string
+		person           build.ShellPerson
+	}
+	var list []action
+	if len(declared) > 0 {
+		all, err := s.store.ListApps()
+		if err != nil {
+			return nil, err
+		}
+		domain, _ := s.store.GetSetting(store.SettingBaseDomain)
+		for _, app := range all {
+			m := build.ParseShell(declared[app.ID])
+			if m.Person == nil || app.Name == asking {
+				continue
+			}
+			spec, err := apps.LatestSpec(s.store, app.ID)
+			if err != nil {
+				continue
+			}
+			for _, rt := range spec.Routes {
+				if h := apps.RouteHost(app.Name, rt, domain); h != "" {
+					list = append(list, action{app.Name, m.Person.Label, "https://" + h, *m.Person})
+					break
+				}
+			}
+		}
+	}
+	return func(addr string) []personAction {
+		out := []personAction{}
+		for _, a := range list {
+			out = append(out, personAction{App: a.app, Label: a.label, URL: a.base + a.person.PersonPath(url.PathEscape(addr))})
+		}
+		return out
+	}, nil
 }
 
 // directoryApp authenticates an app for the directory: it must declare
@@ -58,12 +113,13 @@ func (s *Server) directoryEntries(client *store.OIDCClient, withPeers bool) ([]d
 	if err != nil {
 		return nil, err
 	}
-	iss := s.issuer()
-	chatLink := func(addr string) string {
-		if iss == "" {
-			return ""
-		}
-		return iss + "/chat/with/" + url.PathEscape(addr)
+	asking := ""
+	if app, err := s.store.AppByID(client.AppID); err == nil {
+		asking = app.Name
+	}
+	actionsFor, err := s.personActions(asking)
+	if err != nil {
+		return nil, err
 	}
 	email := slices.Contains(client.Scopes, "email")
 	ours := directoryHome{Instance: inst.InstanceID, Name: householdNameOf(s.store), Ours: true}
@@ -77,7 +133,7 @@ func (s *Server) directoryEntries(client *store.OIDCClient, withPeers bool) ([]d
 			continue // guests and bots are not part of an app's household
 		}
 		addr := identity.Address(inst.InstanceID, p.UID)
-		e := directoryEntry{Address: addr, Handle: p.Handle, DisplayName: displayOr(&p), Home: ours, Status: p.Status, Chat: chatLink(addr)}
+		e := directoryEntry{Address: addr, Handle: p.Handle, DisplayName: displayOr(&p), Home: ours, Status: p.Status, Actions: actionsFor(addr)}
 		if email {
 			e.Email = p.Email
 		}
@@ -90,7 +146,7 @@ func (s *Server) directoryEntries(client *store.OIDCClient, withPeers bool) ([]d
 		}
 		for _, peer := range peers {
 			home := directoryHome{Instance: peer.InstanceID, Name: peer.DisplayName()}
-			for _, dp := range chat.PeerPeople(&peer) {
+			for _, dp := range fed.PeerPeople(&peer) {
 				// Only the people a peer gave an address — the ones its fog
 				// says outlive a rename — and only under that peer's own
 				// instance: a peer speaks for its own people and nobody else.
@@ -102,7 +158,7 @@ func (s *Server) directoryEntries(client *store.OIDCClient, withPeers bool) ([]d
 					name = dp.Handle
 				}
 				out = append(out, directoryEntry{Address: dp.Address, Handle: dp.Handle, DisplayName: name, Home: home,
-					Status: store.PersonStatusActive, Chat: chatLink(dp.Address)})
+					Status: store.PersonStatusActive, Actions: actionsFor(dp.Address)})
 			}
 		}
 	}
@@ -170,8 +226,8 @@ func (s *Server) handleAppPerson(w http.ResponseWriter, r *http.Request) {
 
 // handleAppPersonPage registers (or, with an empty url, removes) where a
 // person lives in the calling app. The page must be on one of the app's own
-// hosts over https: fog chat links to it, and a link chat shows must never
-// lead anywhere the app does not serve.
+// hosts over https: other apps link to it, and
+// such a link must never lead anywhere the app does not serve.
 func (s *Server) handleAppPersonPage(w http.ResponseWriter, r *http.Request) {
 	app, client, withPeers, ok := s.directoryApp(w, r)
 	if !ok {
@@ -234,113 +290,4 @@ func (s *Server) appServesHost(app *store.App, host string) bool {
 		}
 	}
 	return false
-}
-
-// handlePersonLookup is chat's side of a person address: who it names, the
-// chat address to reach them at, and the pages apps registered for them —
-// what /chat/with/<address> and the profile pane's "Open in Hub" need. Any
-// signed-in person may ask: it reveals no more than the directory they can
-// already see in chat.
-func (s *Server) handlePersonLookup(w http.ResponseWriter, r *http.Request) {
-	addr := r.URL.Query().Get("address")
-	inst, err := s.fed.Identity()
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	// A chat address (fog:<instance>/<handle>) names the same person by
-	// handle: find their person address first.
-	if chatAddr := r.URL.Query().Get("chat"); chatAddr != "" {
-		addr = s.personAddressForChat(inst.InstanceID, chatAddr)
-		if addr == "" {
-			notFound(w, "no person address is known for "+chatAddr)
-			return
-		}
-	}
-	out := map[string]any{"address": addr}
-	rest, ok := strings.CutPrefix(addr, "person:")
-	home, who, _ := strings.Cut(rest, "/")
-	if !ok || home == "" || who == "" {
-		badRequest(w, "not a person address")
-		return
-	}
-	handle := ""
-	if home == inst.InstanceID {
-		p, err := s.store.PersonByUID(who)
-		if err != nil || p.Status != store.PersonStatusActive {
-			notFound(w, "no such person")
-			return
-		}
-		handle, out["displayName"], out["ours"] = p.Handle, displayOr(p), true
-	} else {
-		peer, err := s.store.FedPeerByInstanceID(home)
-		if err != nil {
-			notFound(w, "that household is not paired with this one")
-			return
-		}
-		for _, dp := range chat.PeerPeople(peer) {
-			if dp.Address == addr {
-				handle, out["displayName"], out["household"] = dp.Handle, dp.DisplayName, peer.DisplayName()
-			}
-		}
-		if handle == "" {
-			notFound(w, "that household does not share this person with you")
-			return
-		}
-	}
-	out["handle"] = handle
-	chatAddr := "fog:" + home + "/" + handle
-	out["chatAddress"] = chatAddr
-	// The rooms the asker shares with them: what "Message Dave" opens.
-	shared := []string{}
-	if pc, ok := s.resolvePerson(r); ok {
-		if mine, err := s.chat.Addr(pc.Person.Handle); err == nil {
-			if rooms, err := s.store.SharedChatRooms(mine, chatAddr); err == nil && rooms != nil {
-				shared = rooms
-			}
-		}
-	}
-	rooms := []map[string]any{}
-	for _, id := range shared {
-		if room, err := s.store.ChatRoom(id); err == nil {
-			rooms = append(rooms, map[string]any{"id": room.ID, "kind": room.Kind, "label": room.Label})
-		}
-	}
-	out["sharedRooms"] = rooms
-	pages, err := s.store.PersonPages(addr)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if pages == nil {
-		pages = []store.PersonPage{}
-	}
-	out["pages"] = pages
-	writeJSON(w, http.StatusOK, out)
-}
-
-// personAddressForChat maps a chat address to the person address of the
-// same person, through our people or a peer's advertised directory.
-func (s *Server) personAddressForChat(instance, chatAddr string) string {
-	home, handle, ok := chat.ParseAddr(chatAddr)
-	if !ok {
-		return ""
-	}
-	if home == instance {
-		p, err := s.store.PersonByHandle(handle)
-		if err != nil {
-			return ""
-		}
-		return identity.Address(instance, p.UID)
-	}
-	peer, err := s.store.FedPeerByInstanceID(home)
-	if err != nil {
-		return ""
-	}
-	for _, dp := range chat.PeerPeople(peer) {
-		if dp.Handle == handle && strings.HasPrefix(dp.Address, "person:"+home+"/") {
-			return dp.Address
-		}
-	}
-	return ""
 }

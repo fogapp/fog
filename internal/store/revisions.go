@@ -27,6 +27,27 @@ func (s *Store) LatestRevisionSpecs() (map[int64]string, error) {
 	return out, nil
 }
 
+// CurrentRevisionSpecs maps each deployed app's id to the spec JSON of the
+// revision it runs (apps.current_rev), in one query. An app never deployed
+// has no entry.
+func (s *Store) CurrentRevisionSpecs() (map[int64]string, error) {
+	out := map[int64]string{}
+	err := queryEach(s.rdb, func(sc scanner) error {
+		var appID int64
+		var spec string
+		if err := sc.Scan(&appID, &spec); err != nil {
+			return err
+		}
+		out[appID] = spec
+		return nil
+	}, `SELECT a.id, r.spec FROM apps AS a
+		JOIN app_revisions AS r ON r.app_id = a.id AND r.rev = a.current_rev`)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PruneRevisions trims each app's revision history to its newest keep
 // revisions. Nothing older is deleted while something still points at it: a
 // deploy row (revision_id is a foreign key, and deploy history is pruned on

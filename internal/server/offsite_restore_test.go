@@ -12,11 +12,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/crypto/scrypt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/scrypt"
 
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/objstore"

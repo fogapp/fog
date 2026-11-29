@@ -35,6 +35,19 @@ export function timeAgo(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
+// A timestamp shown as itself, in the locale's own form: date and time, or
+// the date alone. Like timeAgo, a value that doesn't parse comes back as it
+// was sent — never as "Invalid Date".
+export function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+export function formatDate(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
+}
+
 // timeUntil: timeAgo's mirror, for deadlines rather than history. timeAgo
 // clamps the future to zero — an invite with 23 hours left came out as
 // "just now" — so anything counting down needs this instead.

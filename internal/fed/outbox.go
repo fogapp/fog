@@ -1,5 +1,5 @@
-// The outbox drainer: everything this instance pushes to its peers — chat
-// fan-out, flare events, feedback reports — is queued per peer in SQLite
+// The outbox drainer: everything this instance pushes to its peers — flare
+// events, feedback reports — is queued per peer in SQLite
 // and delivered in signed batches with backoff. Each subsystem keeps its own
 // queue, wire payload and acknowledgement; the drain around them (which
 // peers, which rows, how many per batch, what a failure costs) is this one.
@@ -32,7 +32,7 @@ type OutboxRow[T any] struct {
 // OutboxSource is one subsystem's queue. The drainer never looks inside a
 // payload or an answer: the source encodes a batch into its wire body and
 // settles the batch on the peer's verified answer, which is where the
-// subsystems differ — chat hears which invites were refused, feedback which
+// subsystems differ — flare hears what the peer took, feedback which
 // reports were accepted.
 type OutboxSource[T any] interface {
 	// DuePeers lists the peers with rows due now.
@@ -196,6 +196,11 @@ func (o *Outbox[T]) drain(ctx context.Context, peerID int64) {
 	if peer.URL == "" && o.HoldUnaddressed {
 		return
 	}
+	// With the Internet down the rows stay as they are: trying would only
+	// run each one's backoff up, to be waited out after the outage ends.
+	if o.Fed.Away(peer.URL) {
+		return
+	}
 	for range outboxMaxRounds {
 		if ctx.Err() != nil {
 			return
@@ -268,7 +273,7 @@ func (o *Outbox[T]) deliver(ctx context.Context, peer *store.FedPeer, batch []Ou
 		err = errors.New("federation unavailable")
 	}
 	if err == nil {
-		answer, err = o.Fed.SignedPostVerified(ctx, peer, o.Path, o.ContentType, body)
+		answer, err = o.Fed.SignedPost(ctx, peer, o.Path, o.ContentType, body)
 	}
 	if err == nil {
 		err = o.Source.Settle(peer, batch, answer)
@@ -309,8 +314,8 @@ func (o *Outbox[T]) now() time.Time {
 }
 
 // OutboxQueue is the fed_outbox table as a source's storage: one kind's
-// rows, whose payload is the queued string itself. Chat and flare queue
-// here and add only their encoding and acknowledgement; feedback keeps its
+// rows, whose payload is the queued string itself. Flare queues
+// here and adds only its encoding and acknowledgement; feedback keeps its
 // own delivery table, since each send there is a row the report page shows.
 type OutboxQueue struct {
 	Store *store.Store

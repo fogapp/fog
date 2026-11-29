@@ -2,12 +2,12 @@
 // identity and the four verbs a non-operator needs: stop, restart, update,
 // open. Everything else comes back from the avatar menu → Switch to advanced mode.
 
-import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ApiError, post, type UpdateCheckResponse } from "../api";
-import { Loading, LoadError, Spinner, errorText } from "../components/Async";
+import { ErrorLine, Loading, LoadError, Spinner } from "../components/Async";
 import AppIcon from "../components/AppIcon";
+import StarButton from "../components/StarButton";
 import StateBadge from "../components/StateBadge";
 import { StateDot } from "../components/StateBadge";
 import { routeHost } from "../lib/hostname";
@@ -16,6 +16,8 @@ import { useAppDetail } from "../lib/useAppData";
 import { useFlash } from "../lib/useFlash";
 import { paths } from "../lib/paths";
 import { catalogQuery, settingsQuery } from "../queries";
+import { appOpenURL, useNamesDown } from "../lib/connectivity";
+import { useErrorLine } from "../lib/useErrorLine";
 
 // The basic-mode dashboard: every installed app as a tile, filling the page
 // width, plus the one growth action — install more. Same query key as the
@@ -77,7 +79,8 @@ export function BasicHome() {
 
 export default function BasicApp() {
   const { name = "" } = useParams();
-  const [error, setError] = useState("");
+  const namesDown = useNamesDown();
+  const err = useErrorLine();
   // "Up to date ✓" briefly replaces the Update label after a clean check.
   const [upToDateNote, flashUpToDate] = useFlash();
 
@@ -90,11 +93,9 @@ export default function BasicApp() {
 
   const action = useMutation({
     mutationFn: (a: string) => post(`/api/apps/${name}/actions`, { action: a }),
-    onSuccess: () => {
-      setError("");
-      return refresh();
-    },
-    onError: (e) => setError(errorText(e, "That didn't work")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("That didn't work"),
   });
 
   // One button does the whole job: check, and if something newer exists,
@@ -112,12 +113,12 @@ export default function BasicApp() {
       await post(`/api/apps/${name}/update`);
       return "updating";
     },
+    onMutate: err.clear,
     onSuccess: async (outcome) => {
-      setError("");
       await refresh();
       if (outcome === "current") flashUpToDate("Up to date ✓");
     },
-    onError: (e) => setError(errorText(e, "The update didn't start")),
+    onError: err.fail("The update didn't start"),
   });
 
   if (!detail.data) {
@@ -139,11 +140,7 @@ export default function BasicApp() {
   // port second.
   const routes = detail.data.spec.routes ?? [];
   const primaryHost = routes.length > 0 ? routeHost(name, routes[0].host, settings.data?.base_domain) : null;
-  const openURL = primaryHost
-    ? `https://${primaryHost}`
-    : status?.hostPort
-      ? `http://${window.location.hostname}:${status.hostPort}`
-      : null;
+  const openURL = appOpenURL(primaryHost, status?.hostPort, namesDown);
 
   const btn =
     "rounded-md border border-edge px-4 py-2 text-sm font-medium text-ink hover:bg-fog-800 disabled:opacity-50";
@@ -156,6 +153,7 @@ export default function BasicApp() {
           <h1 className="flex items-center justify-center gap-3 text-2xl font-semibold text-ink">
             {entry?.title ?? name}
             <StateBadge status={status} known={statusKnown} error={statuses.isError} />
+            <StarButton app={name} />
           </h1>
           {entry?.description && <p className="text-sm text-ink-muted">{entry.description}</p>}
         </div>
@@ -203,7 +201,7 @@ export default function BasicApp() {
           </div>
         )}
 
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </div>
     </div>
   );

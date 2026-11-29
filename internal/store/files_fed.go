@@ -138,12 +138,43 @@ func (s *Store) ListFileFedShares(peerID int64) ([]FileFedShare, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := range out {
-		if err := s.loadShareLists(&out[i]); err != nil {
-			return nil, err
-		}
+	if err := s.loadAllShareLists(out); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// loadAllShareLists is loadShareLists for a whole listing in two queries,
+// where one pair per share made the per-peer heartbeat cost a round-trip
+// for every share on the box.
+func (s *Store) loadAllShareLists(list []FileFedShare) error {
+	if len(list) == 0 {
+		return nil
+	}
+	at := make(map[int64]*FileFedShare, len(list))
+	for i := range list {
+		list[i].Picks, list[i].Filters = []string{}, []string{}
+		at[list[i].ID] = &list[i]
+	}
+	each := func(query string, add func(sh *FileFedShare, v string)) error {
+		return queryEach(s.db, func(sc scanner) error {
+			var id int64
+			var v string
+			if err := sc.Scan(&id, &v); err != nil {
+				return err
+			}
+			if sh := at[id]; sh != nil {
+				add(sh, v)
+			}
+			return nil
+		}, query)
+	}
+	if err := each(`SELECT share_id, rel FROM file_fed_share_picks ORDER BY share_id, rel`,
+		func(sh *FileFedShare, v string) { sh.Picks = append(sh.Picks, v) }); err != nil {
+		return err
+	}
+	return each(`SELECT share_id, filter FROM file_fed_share_filters ORDER BY share_id, filter`,
+		func(sh *FileFedShare, v string) { sh.Filters = append(sh.Filters, v) })
 }
 
 // FileFedCountsByPeer counts shares offered to and subscriptions taken
@@ -287,27 +318,48 @@ type FileFedSubscription struct {
 	BytesFetched  int64  `json:"bytesFetched"`
 	LastFetchedAt string `json:"lastFetchedAt,omitempty"`
 	// What of it this box actually holds (previews subscriptions fetch on
-	// demand); computed from the replica rows on read.
+	// demand). Stamped by the handlers from the replica rows
+	// (FileFedHydration), not read with the row: the sync loops and every
+	// write to Drive read subscriptions, and only the page shows this.
 	HydratedFiles int64 `json:"hydratedFiles"`
 	HydratedBytes int64 `json:"hydratedBytes"`
-	// Stamped by the handlers, not stored: the peer's display name and the
-	// apps mounting the folder.
+	// Also stamped by the handlers, not stored: the peer's display name and
+	// the apps mounting the folder.
 	Peer      string   `json:"peer,omitempty"`
 	MountedBy []string `json:"mountedBy,omitempty"`
 }
 
-const fileFedSubCols = `id, peer_id, remote_share_id, title, folder, mode, detail_offered, detail_wanted, apps_allowed, status, accepted_impact, current_impact, revision_seen, manifest_etag, last_synced_at, last_error, consecutive_failures, next_attempt_at, quota_bytes, backup, files, bytes, created_at, bytes_fetched, last_fetched_at,
-	(SELECT COUNT(*) FROM file_fed_replicas r WHERE r.subscription_id = file_fed_subscriptions.id AND r.kind = 'file' AND r.hydrated = 1),
-	(SELECT COALESCE(SUM(r.size), 0) FROM file_fed_replicas r WHERE r.subscription_id = file_fed_subscriptions.id AND r.kind = 'file' AND r.hydrated = 1)`
+const fileFedSubCols = `id, peer_id, remote_share_id, title, folder, mode, detail_offered, detail_wanted, apps_allowed, status, accepted_impact, current_impact, revision_seen, manifest_etag, last_synced_at, last_error, consecutive_failures, next_attempt_at, quota_bytes, backup, files, bytes, created_at, bytes_fetched, last_fetched_at`
 
 func scanFileFedSub(sc scanner) (FileFedSubscription, error) {
 	var sub FileFedSubscription
 	var apps, backup int
 	err := sc.Scan(&sub.ID, &sub.PeerID, &sub.RemoteShareID, &sub.Title, &sub.Folder, &sub.Mode, &sub.DetailOffered, &sub.DetailWanted, &apps, &sub.Status,
 		&sub.AcceptedImpact, &sub.CurrentImpact, &sub.RevisionSeen, &sub.ManifestETag, &sub.LastSyncedAt, &sub.LastError, &sub.ConsecutiveFailures,
-		&sub.NextAttemptAt, &sub.QuotaBytes, &backup, &sub.Files, &sub.Bytes, &sub.CreatedAt, &sub.BytesFetched, &sub.LastFetchedAt, &sub.HydratedFiles, &sub.HydratedBytes)
+		&sub.NextAttemptAt, &sub.QuotaBytes, &backup, &sub.Files, &sub.Bytes, &sub.CreatedAt, &sub.BytesFetched, &sub.LastFetchedAt)
 	sub.AppsAllowed, sub.Backup = apps != 0, backup != 0
 	return sub, err
+}
+
+// FileFedHydrated is how much of a subscription this box holds.
+type FileFedHydrated struct{ Files, Bytes int64 }
+
+// FileFedHydration is what this box holds of every subscription, by
+// subscription id, in one query. A subscription holding nothing has no
+// entry.
+func (s *Store) FileFedHydration() (map[int64]FileFedHydrated, error) {
+	out := map[int64]FileFedHydrated{}
+	err := queryEach(s.rdb, func(sc scanner) error {
+		var id int64
+		var h FileFedHydrated
+		if err := sc.Scan(&id, &h.Files, &h.Bytes); err != nil {
+			return err
+		}
+		out[id] = h
+		return nil
+	}, `SELECT subscription_id, COUNT(*), COALESCE(SUM(size), 0) FROM file_fed_replicas
+		WHERE kind = 'file' AND hydrated = 1 GROUP BY subscription_id`)
+	return out, err
 }
 
 func (s *Store) CreateFileFedSubscription(sub *FileFedSubscription) (*FileFedSubscription, error) {
@@ -539,6 +591,15 @@ func (s *Store) ContributedBytesForShare(shareID int64) (int64, error) {
 
 func (s *Store) FileFedOriginByPath(path string) (*FileFedOrigin, error) {
 	return ptr(queryOne(s.db, scanFileFedOrigin, `SELECT `+fileFedOriginCols+` FROM file_fed_origins WHERE path = ?`, path))
+}
+
+// HasFileFedOrigins reports whether any peer has contributed a file here at
+// all. Most fogs have none, and the question lets every write to Drive skip
+// reading the table.
+func (s *Store) HasFileFedOrigins() (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM file_fed_origins)`).Scan(&n)
+	return n != 0, err
 }
 
 func (s *Store) ListFileFedOrigins() ([]FileFedOrigin, error) {

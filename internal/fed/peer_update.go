@@ -23,7 +23,7 @@ type CapabilityChange struct {
 }
 
 // CapabilityRules is what the caller knows that fed cannot: which
-// capabilities exist (chat, files and feedback register theirs above
+// capabilities exist (files and feedback register theirs above
 // this package) and how to check one's config. Check may be nil.
 type CapabilityRules struct {
 	Known func(capability string) bool

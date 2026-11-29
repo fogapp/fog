@@ -16,8 +16,10 @@ import (
 	"fmt"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/config"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/hostcpu"
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 // Option is a small, operator-facing input surfaced at install time.
@@ -65,6 +67,26 @@ type Requires struct {
 	// (AVX2), or "x86-64-v4" (AVX-512). Only amd64 hosts are held to it —
 	// arm64 images are built separately and have no such level.
 	CPU string `json:"cpu,omitempty"`
+	// Fog is the oldest fog release the app works on ("v0.15.0"): one that
+	// leans on a contract an older fog doesn't have. A development build,
+	// which has no release version, is never held to it.
+	Fog string `json:"fog,omitempty"`
+}
+
+// FogVersion is this fog's release version, as Requires.Fog is held
+// against it. A variable so tests can say which fog they are.
+var FogVersion = func() string { return config.Version }
+
+// fogTooOld is why this fog can't run the entry for its age, or "".
+func (e Entry) fogTooOld() string {
+	if e.Requires == nil || e.Requires.Fog == "" {
+		return ""
+	}
+	have := FogVersion()
+	if c, err := release.CompareVersions(have, e.Requires.Fog); err != nil || c >= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s needs fog %s or newer, and this is %s. Update fog under Settings › Updates, then install it.", e.Title, e.Requires.Fog, have)
 }
 
 type Entry struct {
@@ -102,6 +124,11 @@ type Entry struct {
 	// say: fog fills them in as it loads it.
 	Catalog string `json:"catalog,omitempty"`
 	Trusted bool   `json:"trusted,omitempty"`
+	// Certified marks an app built to run on top of fog — one that builds
+	// from its own fog repository (FirstParty): Fin, Hub, Stream. The store
+	// draws a checkmark beside it. Fog works it out as it loads the entry;
+	// a catalog can't claim it.
+	Certified bool `json:"certified,omitempty"`
 
 	// The store front (listing.go): what the listing page shows beyond
 	// the one-line Description. Filled from listings by Entries(); its
@@ -132,6 +159,9 @@ func (e Entry) Preflight(host hostcpu.Info) string {
 	if e.Requires == nil {
 		return ""
 	}
+	if why := e.fogTooOld(); why != "" {
+		return why
+	}
 	need := cpuLevel(e.Requires.CPU)
 	if need == 0 || host.Arch != "amd64" || !host.Known || host.Level >= need {
 		return ""
@@ -156,13 +186,16 @@ func (e Entry) Preflight(host hostcpu.Info) string {
 // image, same binaries: a spec on a catalog entry's image inherits its
 // requirements.
 func PreflightSpec(entries []Entry, spec apps.AppSpec, host hostcpu.Info) string {
-	if spec.Source.Type != "image" || spec.Source.Image == "" {
+	e := EntryForSpec(entries, "", &spec)
+	if e == nil {
 		return ""
 	}
-	if e := EntryForSpec(entries, "", &spec); e != nil {
-		return e.Preflight(host)
+	// How old a fog may be goes with the software, however it is built;
+	// the processor goes with the image's prebuilt binaries.
+	if spec.Source.Type != "image" || spec.Source.Image == "" {
+		return e.fogTooOld()
 	}
-	return ""
+	return e.Preflight(host)
 }
 
 // sameImage compares repositories, ignoring the tag: a pinned BookOrbit is

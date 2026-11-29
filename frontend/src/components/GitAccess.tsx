@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { post, type GitInfo } from "../api";
+import { useConfirm } from "./ConfirmDialog";
 import CopyButton from "./CopyButton";
 import { isHTTPSRepo } from "../lib/gitUrl";
 import { appKey } from "../lib/useAppData";
@@ -27,6 +28,7 @@ export function DeployKey({ name, git, keyless = false }: { name: string; git: G
   const qc = useQueryClient();
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [showDetail, setShowDetail] = useState(false);
+  const [ask, dialog] = useConfirm();
 
   const test = useMutation({
     mutationFn: () => post<TestResult>(`/api/apps/${name}/test-connection`),
@@ -46,6 +48,7 @@ export function DeployKey({ name, git, keyless = false }: { name: string; git: G
 
   return (
     <div className="space-y-3">
+      {dialog}
       {!keyless && (
         <div className="flex items-start gap-2">
           <code className="block min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded border border-hair bg-code p-2 text-xs text-ink-muted">
@@ -60,7 +63,16 @@ export function DeployKey({ name, git, keyless = false }: { name: string; git: G
           {test.isPending ? "Testing…" : "Test connection"}
         </button>
         {!keyless && (
-          <button onClick={() => { if (confirm("Generate a new deploy key? The current one stops working and the new one must be added to the repository.")) regen.mutate(); }}
+          <button
+            onClick={async () => {
+              const ok = await ask({
+                title: "Generate a new deploy key?",
+                body: "The current key stops working, and the new one must be added to the repository.",
+                action: "Generate key",
+                danger: true,
+              });
+              if (ok) regen.mutate();
+            }}
             disabled={regen.isPending}
             className="rounded-md px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50"
             title="Mint a fresh keypair if the current one is rejected">

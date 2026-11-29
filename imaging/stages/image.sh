@@ -21,7 +21,9 @@ rm -rf "$WORK"; mkdir -p "$WORK"
 
 # ---- p1: ESP with systemd-boot and the live kernel ----
 ESP=$WORK/esp.img
-ESP_MB=512
+# It holds only the live kernel and initrd (~55MB), and every byte of the
+# image counts: a GitHub release asset must stay under 2 GiB.
+ESP_MB=256
 truncate -s ${ESP_MB}M "$ESP"
 mkfs.vfat -F 32 -n FOG-BOOT "$ESP" >/dev/null
 mmd -i "$ESP" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
@@ -33,11 +35,15 @@ default fog-installer.conf
 timeout 0
 editor no
 LEOF
+# live-media pins the stick's own payload: an installed disk's fog-recovery
+# partition carries a live/filesystem.squashfs too, and with the stick
+# plugged into a Fog server live-boot would otherwise boot whichever it
+# finds first — the installed disk's — and take that disk for the stick.
 cat > "$WORK/fog-installer.conf" <<'LEOF'
 title Fog Installer
 linux /vmlinuz
 initrd /initrd.img
-options boot=live quiet loglevel=3 systemd.show_status=false
+options boot=live live-media=/dev/disk/by-label/FOG-INSTALL quiet loglevel=3 systemd.show_status=false
 LEOF
 mcopy -i "$ESP" "$WORK/loader.conf" ::/loader/loader.conf
 mcopy -i "$ESP" "$WORK/fog-installer.conf" ::/loader/entries/fog-installer.conf
@@ -81,5 +87,9 @@ dd if="$ESP"     of="$IMG" bs=1M seek=$P1_START conv=notrunc status=none
 dd if="$PAYLOAD" of="$IMG" bs=1M seek=$P2_START conv=notrunc status=none
 dd if="$DATA"    of="$IMG" bs=1M seek=$P3_START conv=notrunc status=none
 
+# GitHub refuses release assets of 2 GiB or more, and the public release
+# is where flash.sh fetches the image: fail here, not at publish time.
+IMG_BYTES=$(stat -c %s "$IMG")
+[ "$IMG_BYTES" -lt 2147483648 ] || { echo "image: $IMG is $IMG_BYTES bytes; a GitHub release asset must be under 2 GiB" >&2; exit 1; }
 (cd "$OUT" && sha256sum "$(basename "$IMG")" > "$IMG.sha256")
 echo "image: $IMG ($(du -h "$IMG" | cut -f1))"

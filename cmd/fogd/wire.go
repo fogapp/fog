@@ -2,21 +2,23 @@ package main
 
 import (
 	"context"
-	"gitea.lan/matthew/fog/internal/appevents"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/appevents"
+	"gitea.lan/matthew/fog/internal/connectivity"
+	"gitea.lan/matthew/fog/internal/homedns"
+
 	"gitea.lan/matthew/fog/internal/appcall"
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/build"
-	"gitea.lan/matthew/fog/internal/chat"
-	"gitea.lan/matthew/fog/internal/compute"
 	"gitea.lan/matthew/fog/internal/config"
 	"gitea.lan/matthew/fog/internal/dnssync"
 	"gitea.lan/matthew/fog/internal/dockerx"
+	"gitea.lan/matthew/fog/internal/downstream"
 	"gitea.lan/matthew/fog/internal/fed"
 	"gitea.lan/matthew/fog/internal/feedback"
 	"gitea.lan/matthew/fog/internal/files"
@@ -25,6 +27,7 @@ import (
 	"gitea.lan/matthew/fog/internal/issues"
 	"gitea.lan/matthew/fog/internal/janitor"
 	"gitea.lan/matthew/fog/internal/jobs"
+	"gitea.lan/matthew/fog/internal/maintenance"
 	"gitea.lan/matthew/fog/internal/metrics"
 	"gitea.lan/matthew/fog/internal/nas"
 	"gitea.lan/matthew/fog/internal/notify"
@@ -55,6 +58,37 @@ func (d *daemon) wireApps() {
 	d.events = appevents.New(st)
 	d.keys = &signing.Keyring{Store: st, Vault: d.vlt}
 	d.notifier = &notify.Notifier{Store: st, Log: log, Events: d.events}
+	d.conn = &connectivity.Monitor{Store: st, Log: log, LocalDomain: func() string {
+		domain, _ := st.GetSetting(store.SettingBaseDomain)
+		return domain
+	}}
+	// Each change of state goes out on the event stream, so an app can
+	// hold its own Internet-bound work the way fog holds its.
+	d.notifier.Unreachable = d.conn.Unreachable
+	// The household is told once, in the Inbox, in place of a dozen
+	// symptoms; the notice comes down when the catch-up run has finished.
+	d.conn.Subscribe(connectivity.Notices(st, nil))
+	d.conn.CatchUp = d.catchUp
+	d.conn.Subscribe(func(c connectivity.Change) {
+		data := map[string]any{"key": "fog:connectivity", "state": c.To, "from": c.From}
+		if c.Outage.StartedAt != "" {
+			data["since"] = c.Outage.StartedAt
+		}
+		if c.Outage.EndedAt != "" {
+			data["until"] = c.Outage.EndedAt
+		}
+		if err := d.events.PublishFog(connectivity.Event, string(c.To), data); err != nil {
+			log.Warn("publish connectivity event", "err", err)
+		}
+	})
+	// What lands in the Inbox goes out on the event stream too, so an app
+	// that reads it (a desk display, a dashboard)
+	// needs no way into fog's own pages.
+	st.OnNotice(func(kind, app, title, body string) {
+		if err := d.events.PublishFog(notify.InboxEvent, title, notify.InboxNotice(kind, app, title, body)); err != nil {
+			log.Warn("publish inbox event", "kind", kind, "err", err)
+		}
+	})
 	// Containers — Caddy and the apps alike — reach fogd through the docker
 	// host gateway, on whatever port fogd actually listens.
 	var hostAddr string
@@ -67,7 +101,7 @@ func (d *daemon) wireApps() {
 		Vault:   vlt,
 		Docker:  d.docker,
 		Mat:     newMaterializer(cfg.DataDir, cfg.Dev),
-		Builder: &build.Builder{DataDir: cfg.DataDir},
+		Builder: &build.Builder{DataDir: cfg.DataDir, Downstream: &downstream.Repos{Dir: filepath.Join(cfg.DataDir, "downstream")}},
 		PG:      &pg.Manager{DataDir: cfg.DataDir, Store: st, Vault: vlt, Log: log, Network: apps.NetworkName, SealedNetwork: apps.SealedNetworkName, Docker: d.docker},
 		Log:     log,
 
@@ -79,8 +113,13 @@ func (d *daemon) wireApps() {
 	// A bind of another app's Drive folder renders when that app shares it
 	// with this one (apps.Engine.SharesFor).
 	d.engine.Mat.SharesFor = d.engine.SharesFor
+	d.engine.Unreachable = d.conn.Unreachable
 
 	d.bk = &backup.Manager{DataDir: cfg.DataDir, Store: st, PG: d.engine.PG, Mat: d.engine.Mat, Log: log, Notify: d.notifier.Send, Engine: d.engine, Vault: vlt}
+	d.engine.AnswersBackupContract = func(ctx context.Context, app *store.App, spec *apps.AppSpec) error {
+		_, err := d.bk.Descriptor(ctx, app, spec)
+		return err
+	}
 	// Seal a recovery-kit passphrase an older fog left in the settings table.
 	if err := backup.MigrateKitPassphrase(st, vlt); err != nil {
 		log.Warn("sealing the stored recovery-kit passphrase", "err", err)
@@ -88,27 +127,18 @@ func (d *daemon) wireApps() {
 	d.engine.RemoveBackups = d.bk.RemoveAppBackups
 	d.engine.RestoreStaged = d.bk.RestoreStaged
 	d.engine.StageArtifact = d.bk.StageArtifact
-	d.upd = &updates.Checker{Store: st, Engine: d.engine, Backup: d.bk, Log: log, Notify: d.notifier.Send}
-	d.updater = &selfupdate.Updater{Store: st, Vault: vlt, Busy: d.engine.DeployingApps}
-	d.jan = &janitor.Janitor{Store: st, DataDir: cfg.DataDir, BackupsRoot: d.bk.Root, Log: log}
+	d.upd = &updates.Checker{Store: st, Engine: d.engine, Backup: d.bk, Log: log, Notify: d.notifier.Send,
+		Unreachable: d.conn.Unreachable,
+		Restack: func(ctx context.Context, app *store.App, spec *apps.AppSpec, actor string) error {
+			_, err := maintenance.Restack(ctx, d.engine, app, spec, actor, true)
+			return err
+		}}
+	d.updater = &selfupdate.Updater{Store: st, Vault: vlt, Busy: d.engine.DeployingApps, Unreachable: d.conn.Unreachable}
+	d.upd.Hold = d.updater.Holding
+	d.bk.Hold = d.updater.Holding
+	d.jan = &janitor.Janitor{Store: st, DataDir: cfg.DataDir, BackupsRoot: d.bk.Root, Log: log, AppLock: d.engine.WithLock, StoreHas: d.bk.StoreHasSnapshot}
 	d.sampler = metrics.New(cfg.DataDir, 10*time.Second, time.Hour)
 	d.sampler.OnSample = d.reportHost
-	// Machines that lend fog their hardware: fog-node builds come from
-	// FOG_NODE_BIN_DIR on a development fogd, else from this release on
-	// fog's own update source, fetched the first time a machine asks.
-	d.comp = &compute.Service{
-		Registry: &compute.Registry{Store: st, Log: log},
-		Binaries: &compute.Binaries{Dir: os.Getenv("FOG_NODE_BIN_DIR"), Cache: filepath.Join(cfg.DataDir, "compute", "fog-node"),
-			Version: config.Version, Download: d.updater.DownloadArtifact, Manifest: d.updater.SignedManifest},
-		Version: config.Version,
-		Log:     log,
-	}
-	// The relay polls apps a few times a second, so it reuses each app's
-	// address for a while rather than asking Docker every call.
-	d.relay = compute.NewRelay(d.comp, st, appcall.New(appcall.Cached(d.engine.AppEndpoints, 10*time.Second)).Refusing(compute.Refusal), log)
-	// An app declaring fog-inference-router/1 orders the machines for each
-	// inference request, within compute.RouterBudget.
-	d.comp.Router = compute.NewRouter(st, appcall.New(appcall.Cached(d.engine.AppEndpoints, 10*time.Second)))
 }
 
 // wireNetworking builds what connects this box to the outside: the tunnel,
@@ -121,7 +151,7 @@ func (d *daemon) wireNetworking() {
 	// to the same place from the road as it does at home.
 	d.vpnMgr = &vpn.Manager{Store: st, Vault: vlt, Log: log, DataDir: cfg.DataDir, BinDir: os.Getenv("FOG_TAILSCALE_BIN_DIR"), LANIP: wan.LANIP}
 	d.fwd = &portfwd.Forwarder{Store: st, Docker: d.docker, Log: log}
-	d.nasMgr = &nas.Manager{Store: st, Vault: vlt, DataDir: cfg.DataDir, Log: log}
+	d.nasMgr = &nas.Manager{Store: st, Vault: vlt, DataDir: cfg.DataDir, Log: log, Offline: d.conn.Offline}
 	// Before an app starts: the NAS shares behind its volumes, then Apps or
 	// Content where they live on another disk — which may itself be on a
 	// share, so the share's mount comes first.
@@ -142,13 +172,17 @@ func (d *daemon) wireNetworking() {
 	// leaves *.<domain> pointing at the old place until someone re-runs the
 	// domain wizard. Built here so the handlers share the one keeper whose
 	// loop runs below.
-	d.dns = &dnssync.Keeper{Store: st, Vault: vlt, Log: log, Notify: d.notifier.Send}
+	d.home = &homedns.Server{Store: st, DataDir: cfg.DataDir, Log: log, LANIP: wan.LANIP,
+		Domain:  func() string { v, _ := st.GetSetting(store.SettingBaseDomain); return v },
+		Offline: d.conn.Offline, Unreachable: d.conn.Unreachable}
+	d.dns = &dnssync.Keeper{Store: st, Vault: vlt, Log: log, Notify: d.notifier.Send, Offline: d.conn.Offline}
 }
 
 // wireFederation builds the peer service and the forwarders that ride it.
 func (d *daemon) wireFederation() {
 	st, vlt, log := d.st, d.vlt, d.log
-	d.fedSvc = &fed.Service{Store: st, Vault: vlt, Log: log, Version: config.Version, DirectoryFor: d.engine.DirectoryFor}
+	d.fedSvc = &fed.Service{Store: st, Vault: vlt, Log: log, Version: config.Version, DirectoryFor: d.engine.DirectoryFor,
+		Unreachable: d.conn.Unreachable}
 	// Domainless instances advertise their live LAN address in heartbeats,
 	// derived fresh on every dial — so a peer paired by IP hears the new
 	// address after this box moves networks, instead of holding the old one
@@ -196,6 +230,10 @@ func (d *daemon) wireFiles() {
 	// deploy time, and the folder is made through Files so it is owned,
 	// indexed, and badged like everything else there.
 	d.engine.Mat.FilesRoot = fm.Root
+	d.engine.Mat.BaseDomain = func() string {
+		domain, _ := st.GetSetting(store.SettingBaseDomain)
+		return domain
+	}
 	d.engine.Mat.EnsureFilesDir = fm.EnsureDir
 	// A host path on a NAS share the operator set up is fog's own storage,
 	// and binds with no acknowledgement (internal/apps/hostaccess.go).
@@ -229,6 +267,7 @@ func (d *daemon) wireFiles() {
 	}
 	// Files across peers: shares, subscriptions, nudges.
 	d.ffed = filesfed.New(fm, d.fedSvc, st, log)
+	d.ffed.Offline = d.conn.Offline
 	d.ffed.Notify = d.notifier.Send
 	// It rules on mounting a peer's copy at deploy time.
 	d.engine.Mat.MountPolicy = d.ffed.MountPolicy
@@ -239,6 +278,7 @@ func (d *daemon) wireFiles() {
 func (d *daemon) wireOffsite() {
 	st, bk, engine, fm := d.st, d.bk, d.engine, d.fm
 	d.off = &offsite.Manager{DataDir: d.cfg.DataDir, Store: st, Vault: d.vlt, Log: d.log, Notify: d.notifier.Send,
+		Unreachable:   d.conn.Unreachable,
 		Passphrase:    func() string { return backup.KitPassphrase(st, d.vlt) },
 		ServerName:    func() string { v, _ := st.GetSetting(store.SettingServerName); return v },
 		BackupRoot:    bk.Root,
@@ -261,6 +301,8 @@ func (d *daemon) wireOffsite() {
 		FilesRestored:  func() { d.spawn("files walk after restore", func(ctx context.Context) { fm.Walk(ctx) }) }}
 	// Damage the nightly scrub finds is repaired from the locker's copy.
 	bk.HealChunks = d.off.HealChunks
+	// An app proven offsite keeps a shorter history on the local disk.
+	bk.OffsiteCover = d.off.AppCover
 }
 
 // wireIssues builds the configuration scanner: spec-vs-reality
@@ -278,11 +320,16 @@ func (d *daemon) wireIssues() {
 		FilesRoot:       d.fm.Root,
 		FilesOwner:      d.fm.Owner,
 		SecretValue:     vault.Secrets{Store: st, Vault: d.vlt}.Get,
-		ComputeStuck:    d.comp.Stuck,
 		FogdPort:        d.engine.FogdPort,
 		RulesRefused:    d.engine.RulesRefused,
 		SecretsMissing:  d.engine.SecretsMissing,
 		Waiting:         d.engine.Waiting,
+		Apps:            appcall.New(d.engine.AppEndpoints),
+	}
+	if b := d.engine.Builder; b != nil {
+		d.iss.RepoFile = func(app, name string) ([]byte, error) {
+			return build.ReadCheckoutFile(b.CheckoutDir(app), name)
+		}
 	}
 }
 
@@ -336,28 +383,34 @@ func (d *daemon) wirePGUpgrader() {
 		StartApps:    engine.StartPostgresApps,
 		AfterUpgrade: func() { d.iss.Sweep(d.ctx) },
 	}}
+	// The cluster an upgrade sets aside may be put back until it finishes:
+	// the janitor's clock on it starts only once nothing is running.
+	if d.jan != nil {
+		up := d.pgUpgrader
+		d.jan.PGUpgrading = func() bool { return up.Status().Running }
+	}
 }
 
 // wireHTTP builds the API and the HTTP server in front of it.
 func (d *daemon) wireHTTP() {
+	d.push = server.NewPushSender(d.st, d.vlt, d.notifier.SendTo, d.log)
+	d.push.Offline = d.conn.Offline
 	d.api = server.New(d.cfg, d.st, server.Deps{
 		Vault: d.vlt, Docker: d.docker, Engine: d.engine, Proxy: d.px,
 		Backup: d.bk, Updates: d.upd, Updater: d.updater, Tunnel: d.tun, VPN: d.vpnMgr,
 		Janitor: d.jan, Nas: d.nasMgr, Metrics: d.sampler, Flare: d.flareFwd, Fed: d.fedSvc,
 		Feedback: d.feedbackFwd, LogRing: d.logRing,
-		Issues: d.iss, PGUpgrader: d.pgUpgrader, Files: d.fm, FilesFed: d.ffed, Offsite: d.off,
-		Chat: d.chatSvc, DNS: d.dns, Events: d.events, Keys: d.keys, Compute: d.comp,
+		Issues: d.iss, PGUpgrader: d.pgUpgrader, Files: d.fm, FilesFed: d.ffed, Offsite: d.off, Connectivity: d.conn, HomeDNS: d.home,
+		DNS: d.dns, Events: d.events, Keys: d.keys,
+		Push: d.push,
 	}, d.log)
 	// The server's ends of the callbacks the components make into it.
 	hooks := d.api.Hooks()
-	// Peers learn our people the way they learn our apps, in the heartbeat,
-	// and what became of the reports they relayed here.
-	d.fedSvc.PeopleFor = d.chatSvc.Fed.PeopleFor
+	// Peers learn what became of the reports they relayed here.
 	d.fedSvc.FeedbackFor = hooks.FeedbackFor
 	d.fedSvc.OnFeedback = hooks.OnFeedback
 	d.ffed.AppNotify = hooks.FilesChanged
 	d.engine.OnSpecChanged = hooks.SpecChanged
-	d.chatSvc.Notify = &chat.Notifier{Svc: d.chatSvc, Vault: d.vlt, NameFor: hooks.DisplayName, Ntfy: d.notifier.SendTo}
 	d.srv = &http.Server{
 		Addr:              d.cfg.ListenAddr,
 		Handler:           d.api.Handler(),

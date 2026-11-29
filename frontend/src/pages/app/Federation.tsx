@@ -4,17 +4,17 @@
 // says so — the "if this machine goes down" answer is the copies that
 // actually exist elsewhere, never a safety net it does not have.
 
-import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, type AppDetail as AppDetailT, type AppStatus, type FileFedShare } from "../../api";
-import { LoadError, Loading, errorText } from "../../components/Async";
+import { ErrorLine, LoadError, Loading } from "../../components/Async";
 import Button, { buttonClass } from "../../components/Button";
 import CopyButton from "../../components/CopyButton";
 import { formatBytes, peerLabel, timeAgo } from "../../lib/format";
 import { filesKey } from "../../lib/useFiles";
 import { paths } from "../../lib/paths";
 import { useBackupsStatus, type AppVolume } from "../../lib/useAppData";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { useCopies } from "./Standing";
 import { Dot, Group, Head, Kv, Pill, Row, Table, Veil, whenShort } from "./cockpit";
 import { federationQuery, peerSharesQuery } from "../../queries";
@@ -187,21 +187,21 @@ function Reachability() {
 function FolderShares({ name, volumes, onShare }: { name: string; volumes: AppVolume[]; onShare: (path?: string) => void }) {
   const qc = useQueryClient();
   const shares = useQuery(peerSharesQuery);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const folders = volumes.flatMap((v) => (v.rel !== undefined ? [v.rel] : []));
   const under = (p: string) => folders.some((f) => p === f || p.startsWith(f + "/") || f.startsWith(p + "/"));
   const mine = (shares.data?.shares ?? []).filter((s) => under(s.path));
   const revoke = useMutation({
     mutationFn: (id: number) => del(`/api/files/peer-shares/${id}`),
+    onMutate: err.clear,
     onSuccess: async () => {
-      setError("");
       await Promise.all([
         qc.invalidateQueries({ queryKey: peerSharesQuery.queryKey }),
         qc.invalidateQueries({ queryKey: filesKey }),
         qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
       ]);
     },
-    onError: (e) => setError(errorText(e, "Couldn't revoke the share")),
+    onError: err.fail("Couldn't revoke the share"),
   });
   const cols = "1.3fr 1fr 110px 130px 80px";
   return (
@@ -214,7 +214,7 @@ function FolderShares({ name, volumes, onShare }: { name: string; volumes: AppVo
         </>
       }
     >
-      {error && <p className="mb-2 text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="mb-2 text-hint text-warn" />
       {!shares.data ? (
         shares.isError
           ? <LoadError label="Couldn't load this app's folder shares." error={shares.error} onRetry={() => shares.refetch()} />

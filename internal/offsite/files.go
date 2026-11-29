@@ -120,6 +120,18 @@ func (m *Manager) syncFilesSnapshot(ctx context.Context, t *store.OffsiteTarget,
 	var todo []pendingBlob
 	seen := map[string]bool{}
 	var total int64
+	// The manifest is written as it is decided, a file at a time, straight
+	// into the one string that is both the sealed upload's source and the
+	// copy row's Doc: a million-file Drive's ~200 MB of JSON is held once,
+	// with no FileEntry list, marshalled copy or sealed copy beside it.
+	hint := 0
+	for _, f := range mf.Files {
+		hint += len(f.Path) + filesEntryOverhead
+	}
+	doc, err := newFilesDoc(&snap, hint)
+	if err != nil {
+		return err
+	}
 	for _, f := range mf.Files {
 		if f.SHA256 == "" {
 			continue // torn at snapshot time; the local manifest says so
@@ -128,7 +140,9 @@ func (m *Manager) syncFilesSnapshot(ctx context.Context, t *store.OffsiteTarget,
 		if err != nil {
 			return err
 		}
-		snap.Files = append(snap.Files, FileEntry{Path: f.Path, Size: f.Size, Mtime: f.Mtime, SHA256: f.SHA256, Blob: blob})
+		if err := doc.add(FileEntry{Path: f.Path, Size: f.Size, Mtime: f.Mtime, SHA256: f.SHA256, Blob: blob}); err != nil {
+			return err
+		}
 		snap.Bytes += f.Size
 		snap.Count++
 		if blobs[blob].State == store.OffsiteStored || seen[blob] {
@@ -138,20 +152,18 @@ func (m *Manager) syncFilesSnapshot(ctx context.Context, t *store.OffsiteTarget,
 		todo = append(todo, pendingBlob{path: f.Path, blob: blob, sha: f.SHA256, size: f.Size})
 		total += f.Size
 	}
+	seen = nil
 	p.Total(total)
 	if err := m.uploadBlobs(ctx, t, r, up, p, blobs, stamp, row.Path, todo); err != nil {
 		return err
 	}
-	doc, err := json.Marshal(snap)
+	plain, err := doc.finish(&snap)
 	if err != nil {
 		return err
 	}
 	key := r.Layout.FilesSnapshot(stamp)
-	sealed, err := r.Keys.SealBytes(r.Layout.Name(key), doc)
+	sealedBytes, err := up.putDocument(ctx, key, r.Layout.Name(key), plain)
 	if err != nil {
-		return err
-	}
-	if _, err := r.Client.PutBytes(ctx, key, sealed, withContentType(up.Lock, "application/octet-stream")); err != nil {
 		return fmt.Errorf("writing the manifest: %w", err)
 	}
 	summary, err := json.Marshal(filesIndexLine(&snap))
@@ -159,11 +171,94 @@ func (m *Manager) syncFilesSnapshot(ctx context.Context, t *store.OffsiteTarget,
 		return err
 	}
 	if err := m.stored(ix, store.OffsiteCopy{TargetID: t.ID, Kind: store.OffsiteKindFilesSnapshot, Subject: subject, Key: key,
-		Bytes: int64(len(sealed)), Doc: string(doc), Summary: string(summary), UploadedAt: m.now().UTC().Format(time.RFC3339), RetainUntil: retainUntil(up.Lock)}); err != nil {
+		Bytes: sealedBytes, Doc: plain, Summary: string(summary), UploadedAt: m.now().UTC().Format(time.RFC3339), RetainUntil: retainUntil(up.Lock)}); err != nil {
 		return err
 	}
 	m.Log.Info("offsite: files snapshot copied", "target", t.Name, "stamp", stamp, "files", snap.Count, "uploaded", len(todo))
 	return nil
+}
+
+// filesDoc writes a FilesSnapshot's JSON a file at a time, byte for byte
+// what json.Marshal makes of the whole snapshot (the locker's readers, and
+// fog-locker, parse it as one document). Everything before "files" is
+// known up front; everything after it (the totals) is written by finish.
+type filesDoc struct {
+	b      strings.Builder
+	prefix string // through `"files":[`
+	n      int
+}
+
+// filesKey is where a snapshot's file list sits in its JSON. It cannot
+// occur inside a string value, whose quotes are escaped.
+const filesKey = `"files":[`
+
+// splitFilesDoc is snap's JSON with an empty file list, cut either side of
+// the list's contents.
+func splitFilesDoc(snap *FilesSnapshot) (prefix, suffix string, err error) {
+	h := *snap
+	h.Files = []FileEntry{}
+	whole, err := json.Marshal(&h)
+	if err != nil {
+		return "", "", err
+	}
+	i := strings.Index(string(whole), filesKey+"]")
+	if i < 0 {
+		return "", "", errors.New("files manifest: no file list in its JSON")
+	}
+	cut := i + len(filesKey)
+	return string(whole[:cut]), string(whole[cut:]), nil
+}
+
+// filesEntryOverhead is an entry's JSON less its path: the keys, the
+// punctuation, the digits, a 64-hex digest and a 64-hex blob id.
+const filesEntryOverhead = 210
+
+// newFilesDoc starts snap's document with room for about hint bytes of
+// entries: sized well, the string is never regrown (and copied) on the
+// way.
+func newFilesDoc(snap *FilesSnapshot, hint int) (*filesDoc, error) {
+	prefix, _, err := splitFilesDoc(snap)
+	if err != nil {
+		return nil, err
+	}
+	d := &filesDoc{prefix: prefix}
+	d.b.Grow(len(prefix) + hint + 1<<10)
+	d.b.WriteString(prefix)
+	return d, nil
+}
+
+func (d *filesDoc) add(f FileEntry) error {
+	line, err := json.Marshal(&f)
+	if err != nil {
+		return err
+	}
+	if d.n > 0 {
+		d.b.WriteByte(',')
+	}
+	d.b.Write(line)
+	d.n++
+	return nil
+}
+
+// finish closes the list and writes snap's remaining fields. snap's
+// fields before "files" must not have changed since newFilesDoc.
+func (d *filesDoc) finish(snap *FilesSnapshot) (string, error) {
+	if d.n == 0 {
+		// No files: json.Marshal says null for the nil list.
+		h := *snap
+		h.Files = nil
+		whole, err := json.Marshal(&h)
+		return string(whole), err
+	}
+	prefix, suffix, err := splitFilesDoc(snap)
+	if err != nil {
+		return "", err
+	}
+	if prefix != d.prefix {
+		return "", errors.New("files manifest: its header changed while it was written")
+	}
+	d.b.WriteString(suffix)
+	return d.b.String(), nil
 }
 
 // pendingBlob is one file whose content the target lacks.
@@ -299,14 +394,12 @@ func (m *Manager) sweepBlobs(ctx context.Context, t *store.OffsiteTarget, r *Rea
 	}
 	referenced := map[string]bool{}
 	for _, c := range snaps {
+		// Streamed a file at a time: no copy of the Doc, no FileEntry list.
 		var snap FilesSnapshot
-		if json.Unmarshal([]byte(c.Doc), &snap) != nil {
+		if decodeFilesSnapshot(strings.NewReader(c.Doc), &snap, func(f FileEntry) { referenced[f.Blob] = true }) != nil {
 			// A manifest fog cannot read must not cause a sweep of what it
 			// might name.
 			return stored, fmt.Errorf("files snapshot copy %s has an unreadable manifest; blobs not swept", c.Subject)
-		}
-		for _, f := range snap.Files {
-			referenced[f.Blob] = true
 		}
 	}
 	var errs []string

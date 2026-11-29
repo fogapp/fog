@@ -5,7 +5,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Loading } from "../../components/Async";
 import Field from "../../components/Field";
-import { formatBytes, timeAgo, versionLabel } from "../../lib/format";
+import { formatBytes, timeAgo, versionLabel, formatDateTime } from "../../lib/format";
 import { SettingsPage } from "./Frame";
 import { useSettingsForm } from "./useSettingsForm";
 import { systemQuery } from "../../queries";
@@ -49,7 +49,7 @@ export default function About() {
           <Fact label="fogd" value={versionLabel(d.version)} />
           <Fact label="Hostname" value={d.hostname} />
           <Fact label="Platform" value={`${d.os}/${d.arch}`} />
-          <Fact label="Up since" value={`${new Date(d.startedAt).toLocaleString()} (${timeAgo(d.startedAt)})`} />
+          <Fact label="Up since" value={`${formatDateTime(d.startedAt)} (${timeAgo(d.startedAt)})`} />
           <Fact label="State directory" value={d.dataDir} mono />
           <Fact
             label="Docker"

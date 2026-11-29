@@ -14,7 +14,7 @@ import type { FileFedSubscription, NasShare } from "../api";
 export const APPS_DIR = "Apps";
 export const CONTENT_DIR = "Content";
 
-export type Placement =
+export type VolumePlacement =
   | { kind: "managed" }
   | { kind: "files"; rel: string }
   | { kind: "peer"; rel: string; sub: FileFedSubscription }
@@ -44,7 +44,7 @@ function peerFor(rel: string, subs: FileFedSubscription[]): FileFedSubscription 
 // placementOf reads a volume. A host path that happens to sit inside the
 // Files root is read as a Files folder too — specs written before volumes
 // could name one directly — and is rewritten as one on the next edit.
-export function placementOf(v: { host?: string; files?: string }, ctx: PlacementContext): Placement {
+export function placementOf(v: { host?: string; files?: string }, ctx: PlacementContext): VolumePlacement {
   const files = v.files ?? "";
   const host = v.host ?? "";
   if (files) {
@@ -64,7 +64,7 @@ export function placementOf(v: { host?: string; files?: string }, ctx: Placement
 
 // applyPlacement writes a choice back. Only the fields a placement owns
 // change; a peer's copy is always read-only, whatever the box said.
-export function applyPlacement<T extends Located>(v: T, p: Placement): T {
+export function applyPlacement<T extends Located>(v: T, p: VolumePlacement): T {
   switch (p.kind) {
     case "managed":
       return { ...v, host: "", files: "" };
@@ -84,7 +84,7 @@ export function filesCrumbs(rel: string): string[] {
   return ["Drive", ...rel.split("/").filter(Boolean)];
 }
 
-export function placementLabel(p: Placement): string {
+export function placementLabel(p: VolumePlacement): string {
   switch (p.kind) {
     case "managed":
       return "Fog-managed";
@@ -165,7 +165,7 @@ export function driveLibraryOf(rel: string): string {
 
 // The install pane keeps option values as strings; a placement travels as
 // "files:<rel>" or "host:<abs>". "" means "as the template has it".
-export function encodePlacement(p: Placement): string {
+export function encodePlacement(p: VolumePlacement): string {
   switch (p.kind) {
     case "managed":
       return "";
@@ -180,7 +180,7 @@ export function encodePlacement(p: Placement): string {
   }
 }
 
-export function decodePlacement(value: string, ctx: PlacementContext): Placement {
+export function decodePlacement(value: string, ctx: PlacementContext): VolumePlacement {
   if (value.startsWith("files:")) return placementOf({ files: value.slice(6) }, ctx);
   if (value.startsWith("host:")) return placementOf({ host: value.slice(5) }, ctx);
   return { kind: "managed" };

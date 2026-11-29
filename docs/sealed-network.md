@@ -153,8 +153,7 @@ is to remove it and let fog recreate it.
 ## How a sealed app reaches fogd
 
 fogd runs on the host, and every app reaches it at
-`host.docker.internal:<port>` (`FOG_API_URL`, `FLARE_DSN`,
-`FOG_INFERENCE_URL`). An ordinary app's compose file pins that name with
+`host.docker.internal:<port>` (`FOG_API_URL`, `FLARE_DSN`). An ordinary app's compose file pins that name with
 `host-gateway`, which Docker resolves to the *default bridge's* gateway,
 172.17.0.1 on most machines. A container on an internal network has no
 default route, so that address is unreachable from it.
@@ -203,17 +202,19 @@ review of a sealed app should read them as its actual boundary:
 - **fogd is reachable, all of it**, as it is from any app: the `/app/v1`
   surface, and the rest of the host's listening services on the gateway
   address (SSH included), behind their own authentication. fogd acts on the
-  outside world for apps that are granted it: chat, notifications, events.
+  outside world for apps that are granted it: notifications, events.
   `uses` grants still apply, and a sealed app should have few.
 - **A sealed app's widgets are read by whoever holds the `home` grant**
   (docs/widgets-contract.md). fogd reaches into a sealed app's network and hands the
   answer to that app, which needn't be sealed. Whatever `/fog/widgets` and
   `/fog/search` answer has left the boundary, so they are the app's to keep
   content-free or to not serve.
-- **Inference leaves the container by design.** `FOG_INFERENCE_URL` is fogd,
-  which hands the prompt to a machine that lends a model server. A sealed app
-  that uses it wants `locality: household` (docs/compute-contract.md), and
-  that's still only as good as what those machines' servers do with a prompt.
+- **A model call leaves the container by design.** A sealed app that asks
+  the household's models reaches think (a model gateway, not yet
+  published), a sealed peer, which hands the
+  prompt to a machine that has joined it. think runs every model on such a
+  machine, and that's still only as good as what the machine does with a
+  prompt.
 - **Builds aren't sealed.** A build can fetch anything from the internet;
   the seal starts when the container does. It is isolated from other apps,
   though: each git app builds on a BuildKit builder of its own on a network

@@ -16,13 +16,15 @@
 #   FOG_GIT_TOKEN    (keychain)            skips the credential helper
 #   FOG_SIGNING_KEY  ~/.config/fog/release-signing-key.pem
 #                    the ed25519 key latest.json is signed with; its public
-#                    half must be pinned in internal/selfupdate/sign.go,
+#                    half must be pinned in internal/selfupdate/release/sign.go,
 #                    install.sh and imaging/flash.sh (signtool keygen makes one)
 #   git config fog.insecureCredentialHost HOST   the one http:// FOG_GIT_HOST
 #                    the credential may be sent to (repo-local; refused otherwise)
 #   FOG_ARTIFACT_BASE  release download URL written into latest.json —
 #                    set it to serve binaries from a mirror or CDN
-#   FOG_RELEASE_IMAGE=1  also build, gate (QEMU) and publish the installer image
+#   FOG_RELEASE_IMAGE=0  skip the installer image (built, gated in QEMU and
+#                    published by default: README's recommended install is
+#                    the USB image, and flash.sh fetches it from the release)
 #
 # Everything a release is lands in bin/release/ first — the binaries, the
 # unit, the rollback guard, install.sh, flash.sh, the signed manifest,
@@ -45,12 +47,13 @@ GIT_USER="${FOG_GIT_USER:-$OWNER}"
 BASE_DL="${FOG_ARTIFACT_BASE:-$GITEA/$OWNER/$REPO/releases/download/$VERSION}"
 SIGNING_KEY="${FOG_SIGNING_KEY:-$HOME/.config/fog/release-signing-key.pem}"
 REL=bin/release
+IMAGE="${FOG_RELEASE_IMAGE:-1}"
 
 cd "$(dirname "$0")/.."
 
 # The version reaches JSON, URLs, a git tag and the manifest the updater
 # orders releases by: a semver release version exactly as fog parses one
-# (internal/selfupdate/version.go) — vMAJOR.MINOR.PATCH, no leading zeros,
+# (internal/selfupdate/release/version.go) — vMAJOR.MINOR.PATCH, no leading zeros,
 # optionally -prerelease of dot-separated identifiers; no build metadata
 # in a tag. This pattern is checked against the Go parser by
 # release_preflight_test.go, and the Go parser itself checks the tag again
@@ -96,7 +99,7 @@ echo "==> signing key"
 [ -f "$SIGNING_KEY" ] || {
   echo "no release signing key at $SIGNING_KEY (FOG_SIGNING_KEY)." >&2
   echo "a new one: go run ./internal/selfupdate/signtool keygen <path>, then pin the key it prints" >&2
-  echo "in internal/selfupdate/sign.go, install.sh, imaging/flash.sh and the Proxmox scripts' resolver block." >&2
+  echo "in internal/selfupdate/release/sign.go, install.sh, imaging/flash.sh and the Proxmox scripts' resolver block." >&2
   exit 1
 }
 # The key signs what every server installs as root: it must be this user's
@@ -108,10 +111,20 @@ fi
 mkdir -p bin
 go build -o bin/signtool ./internal/selfupdate/signtool
 bin/signtool version "$VERSION" || { echo "version '$VERSION' isn't one fog's updater would order" >&2; exit 1; }
+
+# The installer image needs Docker (to build it) and QEMU with UEFI firmware
+# (its end-to-end gate): checked now, not after the binaries are built.
+if [ "$IMAGE" = 1 ]; then
+  echo "==> installer image tools"
+  docker info >/dev/null 2>&1 \
+    || { echo "the installer image is built in Docker, and Docker isn't running (FOG_RELEASE_IMAGE=0 skips the image)" >&2; exit 1; }
+  command -v qemu-system-x86_64 >/dev/null \
+    || { echo "the installer image's gate needs qemu-system-x86_64 (brew install qemu; FOG_RELEASE_IMAGE=0 skips the image)" >&2; exit 1; }
+fi
 printf 'release key check %s\n' "$VERSION" > bin/.keycheck
 bin/signtool sign "$SIGNING_KEY" bin/.keycheck
 bin/signtool verify bin/.keycheck || {
-  echo "$SIGNING_KEY isn't one of the keys pinned in internal/selfupdate/sign.go — servers would refuse this release." >&2
+  echo "$SIGNING_KEY isn't one of the keys pinned in internal/selfupdate/release/sign.go — servers would refuse this release." >&2
   exit 1
 }
 rm -f bin/.keycheck bin/.keycheck.sig
@@ -180,21 +193,28 @@ sha() {
   echo "$s"
 }
 
-# fog-node, for the machines that lend fog their hardware: fogd fetches the
-# build a paired machine needs from this same manifest, by these keys.
-for p in darwin-arm64 darwin-amd64 linux-amd64 linux-arm64; do
-  CGO_ENABLED=0 GOOS=${p%-*} GOARCH=${p#*-} go build -trimpath -buildvcs=false \
-    -ldflags "-s -w -X gitea.lan/matthew/fog/internal/config.Version=fogd-version=$VERSION" \
-    -o "bin/fog-node-$p" ./cmd/fog-node
-  cp "bin/fog-node-$p" "$REL/"
+# Each binary also ships zstd-compressed, as <file>.zst beside it (about a
+# third the size), made by signtool with the encoder fogd's updater decodes
+# (internal/selfupdate/compressed.go) — no zstd CLI needed, and the same
+# binary always gives the same bytes. The manifest names it as its own
+# artifact, <key>.zst, of the same shape as every entry: install.sh, the
+# Proxmox scripts and fogds before the next release after v0.14.41 look
+# keys up by name and never see it, so they keep fetching the plain file.
+# A fogd that knows the key fetches the .zst, checks its sha256, and keeps
+# what it decompresses to only when that has the plain entry's sha256 —
+# the plain artifact stays the binary's identity. Once every server runs
+# that release or later and install.sh fetches the .zst too, the plain
+# binaries could stop shipping (keeping their sha256 in the manifest).
+for f in fogd-linux-amd64 fogd-linux-arm64; do
+  bin/signtool zstd "$REL/$f"
 done
 
-# The bootable installer rides along when asked for (it adds ~2GB and a
-# Docker-driven build): FOG_RELEASE_IMAGE=1 builds the image, runs the QEMU
-# end-to-end gate, and puts image + checksum + the download page in the
-# release directory.
+# The bootable installer rides along with every release (it adds ~2GB and a
+# Docker-driven build; FOG_RELEASE_IMAGE=0 leaves it out): the image is
+# built, the QEMU end-to-end gate run, and image + checksum + the download
+# page put in the release directory.
 IMG=fog-installer-x86_64.img
-if [ "${FOG_RELEASE_IMAGE:-}" = "1" ]; then
+if [ "$IMAGE" = 1 ]; then
   echo "==> building installer image"
   for arch_bin in fog-setup fog-console; do
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
@@ -216,19 +236,21 @@ if [ "${FOG_RELEASE_IMAGE:-}" = "1" ]; then
 fi
 
 # manifest <prefix> <image url>: latest.json for files named <prefix><file>.
-# The keys are what fogd (linux-*, fog-node-*), install.sh (linux-*,
-# fogd.service, fogd.socket, fogd-rollback) and flash.sh (installer-x86_64)
-# look up.
+# The keys are what fogd (linux-*, and their *.zst twins),
+# install.sh (linux-*, fogd.service, fogd.socket, fogd-rollback) and
+# flash.sh (installer-x86_64) look up.
 manifest() {
   printf '{\n  "version": "%s",\n  "issued_at": %s,\n  "artifacts": {' "$VERSION" "$ISSUED_AT"
   sep=""
   for key_file in linux-amd64:fogd-linux-amd64 linux-arm64:fogd-linux-arm64 \
-      fog-node-darwin-arm64:fog-node-darwin-arm64 fog-node-darwin-amd64:fog-node-darwin-amd64 \
-      fog-node-linux-amd64:fog-node-linux-amd64 fog-node-linux-arm64:fog-node-linux-arm64 \
       fogd.service:fogd.service fogd.socket:fogd.socket fogd-rollback:fogd-rollback install.sh:install.sh flash.sh:flash.sh; do
     key=${key_file%%:*}; file=${key_file#*:}
     printf '%s\n    "%s": { "url": "%s%s", "sha256": "%s" }' "$sep" "$key" "$1" "$file" "$(sha "$REL/$file")"
     sep=","
+    # The compressed twin (see above), when the binary has one.
+    if [ -f "$REL/$file.zst" ]; then
+      printf ',\n    "%s.zst": { "url": "%s%s.zst", "sha256": "%s" }' "$key" "$1" "$file" "$(sha "$REL/$file.zst")"
+    fi
   done
   if [ -n "$2" ]; then
     printf ',\n    "installer-x86_64": { "url": "%s", "sha256": "%s" }' "$2" "$(sha "$REL/$IMG")"
@@ -251,10 +273,10 @@ manifest() {
 # holds the image beside everything else.
 # The signing time, inside the signed bytes: installers and fogd refuse a
 # manifest more than 180 days old (MaxManifestAge in
-# internal/selfupdate/sign.go), so an old release can't be served as current.
+# internal/selfupdate/release/sign.go), so an old release can't be served as current.
 ISSUED_AT=$(date +%s)
 IMG_ABS=""; IMG_REL=""
-if [ "${FOG_RELEASE_IMAGE:-}" = "1" ]; then
+if [ "$IMAGE" = 1 ]; then
   if [ -n "${FOG_ARTIFACT_BASE:-}" ]; then
     IMG_ABS="$BASE_DL/$IMG"
   else
@@ -318,8 +340,8 @@ for f in "$REL"/*; do
   case "$name" in "$IMG") continue ;; esac
   upload "$name" "$f"
 done
-[ "${FOG_RELEASE_IMAGE:-}" != "1" ] || upload download.html bin/download.html
-if [ "${FOG_RELEASE_IMAGE:-}" = "1" ]; then
+[ "$IMAGE" != 1 ] || upload download.html bin/download.html
+if [ "$IMAGE" = 1 ]; then
   # See the manifest note above: the image goes to the package registry.
   # Re-runs replace the version wholesale (a second PUT of the same file
   # would 409).

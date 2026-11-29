@@ -122,14 +122,15 @@ EOF
   exit 1
 fi
 
-# Everything in the directory, except an asset too big for GitHub.
+# Everything in the directory. The signed manifest names each file, so one
+# GitHub can't hold (2 GiB and over: in practice the installer image) would
+# leave a release whose manifest points at nothing — refused, not skipped.
 ASSETS=""
 for name in $(printf '%s\n' "$WANT" | sort -u); do
   f="$REL/$name"
   size=$(wc -c < "$f" | tr -d ' ')
   if [ "$size" -gt "$MAX_ASSET" ]; then
-    echo "publish-github-release: skipping ${f##*/} ($size bytes): GitHub takes assets under 2 GiB" >&2
-    continue
+    die "${f##*/} is $size bytes; GitHub takes assets under 2 GiB, and latest.json names it. Shrink it, or cut the release with FOG_RELEASE_IMAGE=0."
   fi
   ASSETS="$ASSETS
 $f"

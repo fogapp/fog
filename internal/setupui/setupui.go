@@ -1,7 +1,8 @@
 // Package setupui embeds the built installer wizard. Vite builds into
 // dist/app (gitignored, wiped by every build); the tracked placeholder at
 // dist/index.html keeps the Go tree compiling — and honestly explaining
-// itself — when no frontend build has run. Same pattern as internal/ui.
+// itself — when no frontend build has run. Text files are stored as name.gz
+// only. Same pattern as internal/ui.
 package setupui
 
 import (

@@ -2,16 +2,16 @@
 // database-backed app uses: its major, the live container, and the one
 // button that moves it to the major this fog ships.
 
-import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, type PostgresStatus } from "../../api";
 import { StatusLine } from "../../components/Section";
-import { Loading, Spinner, errorText } from "../../components/Async";
+import { ErrorLine, Loading, Spinner } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { formatBytes } from "../../lib/format";
 import { paths } from "../../lib/paths";
+import { useErrorLine } from "../../lib/useErrorLine";
 import ContainerFacts from "./ContainerFacts";
 import { SettingsPage } from "./Frame";
 
@@ -23,7 +23,7 @@ import { SettingsPage } from "./Frame";
 // old data directory is kept (Orphaned data, below) until reclaimed.
 export default function Database() {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [ask, dialog] = useConfirm();
   const status = useQuery({
     queryKey: ["postgres"],
@@ -36,17 +36,16 @@ export default function Database() {
 
   const upgrade = useMutation({
     mutationFn: () => post("/api/system/postgres/upgrade"),
-    onSuccess: () => {
-      setError("");
-      return qc.invalidateQueries({ queryKey: ["postgres"] });
-    },
-    onError: (e) => setError(errorText(e, "Upgrade failed to start")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["postgres"] }),
+    onError: err.fail("Upgrade failed to start"),
   });
 
   const cancel = useMutation({
     mutationFn: () => post("/api/system/postgres/upgrade/cancel"),
+    onMutate: err.clear,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["postgres"] }),
-    onError: (e) => setError(errorText(e, "Could not cancel the upgrade")),
+    onError: err.fail("Could not cancel the upgrade"),
   });
 
   async function stop() {
@@ -73,7 +72,7 @@ export default function Database() {
           <p>
             Fog dumps every database, starts a fresh cluster, restores, and checks every table's row count before the
             apps come back — any mismatch rolls back to Postgres {cluster.major} automatically. The old data directory
-            is kept until you reclaim it.
+            is kept until a verified backup has the new cluster's data, or for two weeks.
           </p>
         </>
       ),
@@ -152,7 +151,7 @@ export default function Database() {
             Reclaim under <Link to={paths.settings("storage/orphans")} className="underline">Orphaned data</Link> once you are satisfied with the migrated data.
           </p>
         )}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
         {dialog}
       </div>
     </SettingsPage>

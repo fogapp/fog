@@ -60,6 +60,22 @@ func TestBackupIsCopiedIntoStore(t *testing.T) {
 		}
 	}
 
+	// An idle store gives back its index; the handle still in hand reads
+	// on, and the next backup through the manager writes as before.
+	if !cs.ReleaseIdle(0) {
+		t.Fatal("an idle store kept its index")
+	}
+	if r, _, err := m.OpenBackupFile(b, "meta.json"); err != nil {
+		t.Fatal(err)
+	} else if _, err := io.ReadAll(r); err != nil {
+		t.Fatalf("read after the store went idle: %v", err)
+	}
+	if next, err := m.BackupApp(ctx, "demo", "manual"); err != nil {
+		t.Fatal(err)
+	} else if nb, _ := st.BackupByID(next); nb.StoreVerifiedAt == "" {
+		t.Fatalf("backup after the store went idle: %+v", nb)
+	}
+
 	// Deleting the backup deletes its store snapshot too.
 	if err := m.DeleteBackup(ctx, id, true); err != nil {
 		t.Fatal(err)

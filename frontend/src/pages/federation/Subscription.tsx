@@ -6,20 +6,21 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { del, post, put, type FedPeer, type FileFedSubscription } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import Modal from "../../components/Modal";
 import Toggle from "../../components/Toggle";
 import { formatBytes, peerLabel, plural, timeAgo } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { filesKey } from "../../lib/useFiles";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { Dot } from "../app/cockpit";
 import { subState } from "./data";
 import { federationQuery, subscriptionsQuery } from "../../queries";
 
 export function SubscriptionModal({ sub, peer, onClose }: { sub: FileFedSubscription; peer?: FedPeer; onClose: () => void }) {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [confirm, setConfirm] = useState<"remove" | "adopt" | null>(null);
   const [mounted, setMounted] = useState<{ mode: "remove" | "adopt"; text: string } | null>(null);
   const name = peer ? peerLabel(peer) : sub.peer ?? "the peer";
@@ -31,22 +32,25 @@ export function SubscriptionModal({ sub, peer, onClose }: { sub: FileFedSubscrip
     ]);
   const action = useMutation({
     mutationFn: (verb: string) => post(`/api/files/subscriptions/${sub.id}/${verb}`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => setError(errorText(e, "That did not work")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("That did not work"),
   });
   const update = useMutation({
     mutationFn: (patch: { backup?: boolean; detail?: "full" | "previews" }) => put(`/api/files/subscriptions/${sub.id}`, patch),
+    onMutate: err.clear,
     onSuccess: () => refresh(),
-    onError: (e) => setError(errorText(e, "That did not work")),
+    onError: err.fail("That did not work"),
   });
   const drop = useMutation({
     mutationFn: ({ mode, force }: { mode: "remove" | "adopt"; force?: boolean }) =>
       del(`/api/files/subscriptions/${sub.id}?mode=${mode}${force ? "&force=1" : ""}`),
+    onMutate: err.clear,
     onSuccess: async () => { await refresh(); onClose(); },
     onError: (e, vars) => {
       const text = errorText(e, "That did not work");
       if (text.includes("mounts this copy")) setMounted({ mode: vars.mode, text });
-      else setError(text);
+      else err.set(text);
     },
   });
   const st = subState(sub);
@@ -131,7 +135,7 @@ export function SubscriptionModal({ sub, peer, onClose }: { sub: FileFedSubscrip
             )}
           </span>
         </div>
-        {error && <p className="text-hint text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="text-hint text-warn" />
       </div>
     </Modal>
   );

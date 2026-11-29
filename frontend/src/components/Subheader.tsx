@@ -7,16 +7,18 @@
 // Inbox, Drive, Connect and the app page all open this way; each used
 // to draw its own strip with its own inset and padding. One component, one
 // gutter, one row height.
+//
+// Items with `to` are pages: a nav of links. Items without are tabs over a
+// panel, and the page wraps the subheader and that panel in Tabs.
 
 import type { ReactNode } from "react";
-import Tabs, { type TabItem } from "./Tabs";
+import { TabList, TabNav, type TabItem } from "./Tabs";
 import { GUTTER } from "./Layout";
 
 export default function Subheader<T extends string>({
   label,
   items,
   active,
-  onChange,
   right,
   notes,
   gutter = GUTTER,
@@ -24,11 +26,9 @@ export default function Subheader<T extends string>({
   // The strip's accessible name: "Inbox view", "App sections".
   label: string;
   items: readonly TabItem<T>[];
-  // Query-routed strips (?tab=) pass active + onChange; segment-routed
-  // ones (/apps/x/logs) pass `to` on each item and let the URL match, or
-  // pass active alone when "you are here" is wider than the link.
+  // Page links only: segment-routed strips (/apps/x/logs) let the URL
+  // match, or pass active when "you are here" is wider than the link.
   active?: T;
-  onChange?: (id: T) => void;
   // What sits at the right end of the strip's line.
   right?: ReactNode;
   // Hint lines under the strip — see Note.
@@ -41,7 +41,11 @@ export default function Subheader<T extends string>({
     <div className={`shrink-0 border-b border-hair ${gutter}`}>
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2">
         <div className="-mb-px">
-          <Tabs variant="underline" inline label={label} items={items} active={active} onChange={onChange} />
+          {items.every((t) => t.to) ? (
+            <TabNav variant="underline" inline label={label} items={items as readonly (TabItem<T> & { to: string })[]} active={active} />
+          ) : (
+            <TabList variant="underline" inline label={label} items={items} />
+          )}
         </div>
         {right && <div className="ml-auto flex flex-wrap items-center gap-3 pb-2">{right}</div>}
       </div>

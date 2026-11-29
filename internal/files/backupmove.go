@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"gitea.lan/matthew/fog/internal/backup"
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/jobs"
 	"gitea.lan/matthew/fog/internal/nas"
 )
@@ -125,12 +126,9 @@ func (m *Manager) validateBackupDir(to, cur string) error {
 	if err := os.MkdirAll(to, 0o700); err != nil {
 		return fmt.Errorf("cannot create %s: %w", to, err)
 	}
-	probe, err := os.CreateTemp(to, ".fog-probe-*")
-	if err != nil {
+	if err := fsx.CanWrite(to); err != nil {
 		return fmt.Errorf("%s is not writable by fog: %w", to, err)
 	}
-	probe.Close()
-	os.Remove(probe.Name())
 	return nil
 }
 

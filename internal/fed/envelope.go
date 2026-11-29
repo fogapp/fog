@@ -71,12 +71,36 @@ type innerRequest struct {
 	Header http.Header `json:"headers,omitempty"`
 }
 
-// EncodeInnerRequest frames a request for sealing.
-func EncodeInnerRequest(method, target string, h http.Header, body []byte) []byte {
+// innerFrame is what precedes an inner request's body: its head's length
+// (uint32 BE), then the head.
+func innerFrame(method, target string, h http.Header) []byte {
 	head, _ := json.Marshal(innerRequest{Method: method, Target: target, Header: h})
-	out := make([]byte, 4, 4+len(head)+len(body))
-	binary.BigEndian.PutUint32(out, uint32(len(head)))
-	return append(append(out, head...), body...)
+	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(head)), uint32(len(head)))
+	return append(frame, head...)
+}
+
+// sealInnerRequest frames a request (innerFrame, then body) and seals it
+// to pub for info. The frame and then body go straight into the sealed
+// buffer, sized up front so it never regrows: a relayed attachment piece
+// is 16 MB, and is held once more here, not two or three times over.
+func sealInnerRequest(pub hpke.PublicKey, info []byte, method, target string, h http.Header, body []byte) ([]byte, error) {
+	frame := innerFrame(method, target, h)
+	var out bytes.Buffer
+	out.Grow(sealedSize(len(frame) + len(body)))
+	sw, err := NewSealWriter(&out, pub, info)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := sw.Write(frame); err != nil {
+		return nil, err
+	}
+	if _, err := sw.Write(body); err != nil {
+		return nil, err
+	}
+	if err := sw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // DecodeInnerRequest reads a framed request back.

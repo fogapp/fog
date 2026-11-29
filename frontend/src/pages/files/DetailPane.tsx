@@ -13,7 +13,7 @@ import CopyButton from "../../components/CopyButton";
 import FileIcon from "../../components/FileIcon";
 import PlayBadge from "../../components/PlayBadge";
 import { categoryOf, kindLabel } from "../../lib/fileKinds";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatDate, formatDateTime } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { rawUrl, thumbUrl, useFileDetail, zipUrl } from "../../lib/useFiles";
 import { filesSharesKey, useFilesActions } from "../../lib/useFilesActions";
@@ -330,7 +330,7 @@ function SingleDetail({ n, isFolderItself, hidden, at, onOpen, onQuickLook, onTo
           <Row label="Size">
             {formatBytes(d.size)}
             {d.walkedAt ? (
-              <span className="text-ink-muted"> as of {new Date(d.walkedAt).toLocaleString()}</span>
+              <span className="text-ink-muted"> as of {formatDateTime(d.walkedAt)}</span>
             ) : (
               <span className="text-ink-muted"> (not yet fully counted)</span>
             )}
@@ -338,7 +338,7 @@ function SingleDetail({ n, isFolderItself, hidden, at, onOpen, onQuickLook, onTo
         ) : (
           <Row label="Size">{d.size.toLocaleString()} bytes</Row>
         )}
-        <Row label="Modified">{new Date(d.modified).toLocaleString()}</Row>
+        <Row label="Modified">{formatDateTime(d.modified)}</Row>
         {d.mime && <Row label="Type" mono>{d.mime}</Row>}
         {detail.data?.width && detail.data?.height ? (
           <Row label="Pixels">{detail.data.width.toLocaleString()} × {detail.data.height.toLocaleString()}</Row>
@@ -494,7 +494,7 @@ function Shares({ path }: { path: string }) {
             <li key={sh.id} className="flex items-center gap-2 text-ink-muted">
               <span className="min-w-0 flex-1 truncate">
                 {sh.hasPassword ? "🔒 " : ""}
-                {sh.expiresAt ? `expires ${new Date(sh.expiresAt).toLocaleDateString()}` : "never expires"} · opened {sh.hits}×
+                {sh.expiresAt ? `expires ${formatDate(sh.expiresAt)}` : "never expires"} · opened {sh.hits}×
                 {sh.lastUsedAt ? `, last ${timeAgo(sh.lastUsedAt)}` : ""}
               </span>
               <button

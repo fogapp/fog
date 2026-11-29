@@ -22,7 +22,7 @@ type Issue struct {
 	Title       string `json:"title"`
 	Detail      string `json:"detail,omitempty"`
 	Fix         string `json:"fix,omitempty"`
-	FixURL      string `json:"fixUrl,omitempty"` // in-app path the fix text points at
+	FixURL      string `json:"fixUrl,omitempty"` // where the fix is: a path in fog, or an https page of the app that reported it
 	Data        string `json:"data,omitempty"`
 	Status      string `json:"status" ts:"\"open\" | \"acked\" | \"resolved\""` // open | acked | resolved
 	DetailsHash string `json:"-"`
@@ -117,7 +117,7 @@ func syncIssuesTx(tx *sql.Tx, kind string, evaluated []int64, findings []IssueFi
 			case cur.Status == "resolved":
 				// The fact came back: a fresh generation. The old ack was
 				// for the old occurrence and does not carry over.
-				if _, err := tx.Exec(`UPDATE issues SET status = 'open', resolved_at = NULL, acked_at = NULL,
+				if _, err := tx.Exec(`UPDATE issues SET status = 'open', resolved_at = NULL, acked_at = NULL, viewed_at = NULL,
 					app_name = ?, severity = ?, title = ?, detail = ?, fix = ?, fix_url = ?, data = ?, details_hash = ?, last_seen = ?
 					WHERE id = ?`,
 					f.AppName, f.Severity, f.Title, f.Detail, f.Fix, f.FixURL, f.Data, hash, n, cur.ID); err != nil {
@@ -127,7 +127,7 @@ func syncIssuesTx(tx *sql.Tx, kind string, evaluated []int64, findings []IssueFi
 			case cur.Status == "acked" && cur.DetailsHash != hash:
 				// Acked, but the finding materially changed (severity is in
 				// the hash, so escalation lands here too) — resurface it.
-				if _, err := tx.Exec(`UPDATE issues SET status = 'open', acked_at = NULL,
+				if _, err := tx.Exec(`UPDATE issues SET status = 'open', acked_at = NULL, viewed_at = NULL,
 					app_name = ?, severity = ?, title = ?, detail = ?, fix = ?, fix_url = ?, data = ?, details_hash = ?, last_seen = ?
 					WHERE id = ?`,
 					f.AppName, f.Severity, f.Title, f.Detail, f.Fix, f.FixURL, f.Data, hash, n, cur.ID); err != nil {
@@ -274,6 +274,21 @@ func (s *Store) CountOpenIssues() (map[string]int64, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// CountUnviewedIssues is the total of CountOpenIssues less the issues
+// someone has opened since they last came back: what the bell counts.
+func (s *Store) CountUnviewedIssues() (int64, error) {
+	var n int64
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM issues WHERE status = 'open' AND viewed_at IS NULL`).Scan(&n)
+	return n, err
+}
+
+// MarkIssueViewed records that someone opened the issue. A recurrence, or
+// a change past an ack, clears it (SyncIssues).
+func (s *Store) MarkIssueViewed(id int64) error {
+	_, err := s.db.Exec(`UPDATE issues SET viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`, now(), id)
+	return err
 }
 
 // PruneResolvedIssues drops resolved rows not seen since cutoff — history

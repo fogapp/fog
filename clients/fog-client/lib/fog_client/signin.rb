@@ -89,9 +89,13 @@ module FogClient
     # visitor — after the sign-in, whatever the provider says or doesn't.
     # expires_at is the same as a Time.
     Identity = Struct.new(:issuer, :subject, :handle, :name, :email, :email_verified, :roles,
-                          :acr, :amr, :sid, :auth_time, :home, :visitor, :id_token, :session_exp, keyword_init: true) do
+                          :acr, :amr, :sid, :auth_time, :home, :visitor, :id_token, :session_exp,
+                          :previous_subjects, keyword_init: true) do
       def role = Array(roles).first
       def visitor? = visitor == true
+      # The subs this person had under the same issuer before their fog
+      # renewed its identity (fog_previous_sub), oldest first.
+      def previous_subs = Array(previous_subjects)
       def expires_at = session_exp && Time.at(session_exp)
     end
 
@@ -106,6 +110,16 @@ module FogClient
       cap = now + (claims["fog_visitor"] == true ? VISITOR_CAP : SESSION_CAP)
       stated = claims["fog_session_exp"]
       stated.is_a?(Integer) ? [stated, cap].min : cap
+    end
+
+    # previous_subjects is Identity#previous_subjects for verified claims:
+    # fog_previous_sub's strings, never for a visitor (fog sends none; a
+    # visitor is never carried onto an account), never the sub itself, and
+    # at most a handful — a renewal is rare.
+    def self.previous_subjects(claims)
+      return [] if claims["fog_visitor"] == true
+
+      Array(claims["fog_previous_sub"]).select { |s| s.is_a?(String) && !s.empty? && s != claims["sub"] }.uniq.first(8)
     end
 
     # B64 is unpadded base64url (RFC 4648 §5), strict, without the base64 gem.
@@ -392,7 +406,8 @@ module FogClient
                      email: c["email"], email_verified: c["email_verified"] == true, roles: Array(c["roles"]),
                      acr: c["acr"], amr: Array(c["amr"]), sid: c["sid"],
                      auth_time: c["auth_time"].is_a?(Integer) ? Time.at(c["auth_time"]) : nil, home: c["fog_home"],
-                     visitor: c["fog_visitor"] == true, id_token: raw, session_exp: Signin.session_exp(c, now))
+                     visitor: c["fog_visitor"] == true, id_token: raw, session_exp: Signin.session_exp(c, now),
+                     previous_subjects: Signin.previous_subjects(c))
       end
 
       # end_session_url signs the person out of the provider too, returning
@@ -536,7 +551,8 @@ module FogClient
     #               refuses — never bootstrap, adopt or link, which are for
     #               this household's people
     module Linker
-      Decision = Struct.new(:action, :account, keyword_init: true)
+      # from: for :carry, the previous subject the account was linked by.
+      Decision = Struct.new(:action, :account, :from, keyword_init: true)
 
       # adapter responds to:
       #   find_by_identity(issuer, subject) -> account | nil
@@ -552,6 +568,18 @@ module FogClient
           return Decision.new(action: :sign_in, account: a)
         end
         return Decision.new(action: :visit) if identity.visitor?
+
+        # fog renewed its identity since this person last signed in: the
+        # issuer vouches, in the token it signed, for the sub they had. Only
+        # a household account is carried; a visitor's under an old sub is
+        # someone else's.
+        identity.previous_subs.reverse_each do |prev|
+          a = adapter.find_by_identity(identity.issuer, prev)
+          next unless a
+          next if adapter.respond_to?(:visitor_account?) && adapter.visitor_account?(a)
+
+          return Decision.new(action: :carry, account: a, from: prev)
+        end
         if (a = adapter.find_by_external_id(identity.subject))
           return Decision.new(action: :adopt, account: a)
         end

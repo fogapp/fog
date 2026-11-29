@@ -30,7 +30,10 @@ import (
 // GCOptions tune a collection.
 type GCOptions struct {
 	// RepackBelow rewrites a pack whose live share has fallen under it
-	// (0.5 when zero; negative turns repacking off).
+	// (0.7 when zero; negative turns repacking off). Seventy rather than
+	// half: a store thinned by retention otherwise keeps packs that are
+	// up to half dead weight indefinitely, and on a filling disk that
+	// slack is the space a backup tonight needs.
 	RepackBelow float64
 	// DryRun reports without changing anything.
 	DryRun bool
@@ -128,8 +131,13 @@ func (s *Store) live(ctx context.Context) (map[ChunkID]bool, int, int, error) {
 // GC collects what no snapshot uses.
 func (s *Store) GC(ctx context.Context, opt GCOptions) (GCReport, error) {
 	var rep GCReport
+	done, err := s.pin()
+	if err != nil {
+		return rep, err
+	}
+	defer done()
 	if opt.RepackBelow == 0 {
-		opt.RepackBelow = 0.5
+		opt.RepackBelow = 0.7
 	}
 	grace := s.grace
 	if opt.Grace > 0 {
@@ -220,6 +228,7 @@ func (s *Store) GC(ctx context.Context, opt GCOptions) (GCReport, error) {
 // that looked up an old location just before still finds it.
 func (s *Store) repack(ctx context.Context, names []string, set map[ChunkID]bool) (int, error) {
 	pw := s.newPackWriter()
+	defer pw.discard()
 	flush := func() error {
 		name, entries, size, err := pw.flush()
 		if err != nil || name == "" {
@@ -246,7 +255,9 @@ func (s *Store) repack(ctx context.Context, names []string, set map[ChunkID]bool
 				// moving it would only spread the loss.
 				return moved, fmt.Errorf("repacking %s: %w", name, err)
 			}
-			pw.add(l.ID, b)
+			if err := pw.add(l.ID, b); err != nil {
+				return moved, err
+			}
 			if pw.full() {
 				if err := flush(); err != nil {
 					return moved, err

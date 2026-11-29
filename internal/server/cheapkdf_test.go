@@ -3,7 +3,6 @@ package server
 import (
 	"gitea.lan/matthew/fog/internal/auth"
 	"gitea.lan/matthew/fog/internal/backup"
-	"gitea.lan/matthew/fog/internal/compute"
 )
 
 // Key stretching at full strength is seconds per call under -race, and
@@ -12,5 +11,4 @@ import (
 func init() {
 	backup.CheapKitKDFForTests()
 	auth.CheapPasswordHashForTests()
-	compute.CheapJoinKeyForTests()
 }

@@ -41,6 +41,10 @@ type vector struct {
 	// AllBefore is a sessions-revoked logout's "before": every session from a
 	// sign-in issued earlier ends.
 	AllBefore int64 `json:"all_before,omitempty"`
+	// PreviousSubs are the fog_previous_sub a relying party takes from a valid
+	// ID token: the subs the person had before their fog renewed its
+	// identity. Never a visitor's, whatever the token says.
+	PreviousSubs []string `json:"previous_subs,omitempty"`
 }
 
 type vectors struct {
@@ -74,6 +78,10 @@ func TestWriteSigninVectors(t *testing.T) {
 	subject := oidc.Subject{Address: "person:01J9HOUSEHOLD0000000000000/01J9PERSON00000000000000000", Home: "01J9HOUSEHOLD0000000000000", Handle: "kim", Name: "Kim"}
 	visitor := oidc.Subject{Address: "person:01J9AWAY000000000000000000/01J9DAVE00000000000000000", Home: "01J9AWAY000000000000000000",
 		Handle: "dave", Name: "Dave", Visitor: true}
+	// Kim, after the household's fog renewed its identity away from the
+	// legacy ID her address had.
+	renewed := oidc.Subject{Address: "person:G1J9HOUSEHOLD0000000000000/01J9PERSON00000000000000000", Home: "G1J9HOUSEHOLD0000000000000",
+		Handle: "kim", Name: "Kim", PreviousAddresses: []string{subject.Address}}
 	grant := func(nonce string) oidc.Grant {
 		return oidc.Grant{Request: oidc.AuthorizeRequest{ClientID: client, Scope: []string{"openid", "profile", "roles"}, Nonce: nonce},
 			Role: "member", SID: "sid-1", AMR: []string{"pop", "user"}, ACR: oidc.ACRPhishingResistant, AuthTime: now}
@@ -115,6 +123,11 @@ func TestWriteSigninVectors(t *testing.T) {
 		{Name: "unknown key", Token: rekid(good), Nonce: "n-1"},
 		{Name: "no nonce when one was sent", Token: sign(oidc.IDToken(iss, subject, grant(""), "", personExp, now), "JWT"), Nonce: "n-1"},
 		{Name: "visitor", Token: sign(oidc.IDToken(iss, visitor, grant("n-1"), "", visitorExp, now), "JWT"), Valid: true, Nonce: "n-1",
+			Sub: visitor.Address, Roles: []string{"member"}, Visitor: true, SessionExp: visitorExp.Unix()},
+		{Name: "after a renewal", Token: sign(oidc.IDToken(iss, renewed, grant("n-1"), "", personExp, now), "JWT"), Valid: true, Nonce: "n-1",
+			Sub: renewed.Address, Roles: []string{"member"}, SessionExp: personExp.Unix(), PreviousSubs: renewed.PreviousAddresses},
+		{Name: "a visitor claiming a previous sub", Token: sign(with(oidc.IDToken(iss, visitor, grant("n-1"), "", visitorExp, now),
+			oidc.ClaimPreviousSubjects, []string{subject.Address}), "JWT"), Valid: true, Nonce: "n-1",
 			Sub: visitor.Address, Roles: []string{"member"}, Visitor: true, SessionExp: visitorExp.Unix()},
 		// Another provider, or an older fog: no fog_session_exp at all. Still
 		// valid; the relying party caps the session itself.

@@ -19,6 +19,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/execx"
+	"gitea.lan/matthew/fog/internal/loop"
 )
 
 // A fog's store is built from a list of catalogs, each a git repository it
@@ -170,6 +171,11 @@ type Registry struct {
 	// Key returns the private key ssh catalogs are cloned with.
 	Key func() (string, error)
 	Log *slog.Logger
+	// Unreachable, when set, reports that a catalog's repository cannot be
+	// reached because the Internet is down
+	// (connectivity.Monitor.Unreachable). It is then not fetched, and the
+	// store keeps showing it as last fetched.
+	Unreachable func(target string) bool
 	// Seed overrides the embedded seed (tests).
 	Seed fs.FS
 
@@ -226,6 +232,10 @@ func (r *Registry) Sync(ctx context.Context) {
 	errs := map[string][2]string{}
 	synced := map[string]time.Time{}
 	for _, rm := range remotes {
+		if r.Unreachable != nil && r.Unreachable(rm.URL) {
+			errs[rm.Name] = [2]string{OfflineNote, OfflineNote}
+			continue
+		}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		err := r.fetch(ctx, rm)
 		cancel()
@@ -254,6 +264,10 @@ func (r *Registry) Sync(ctx context.Context) {
 	r.mu.Unlock()
 	r.reload()
 }
+
+// OfflineNote is a catalog's status while the Internet is down: not an
+// error of the catalog's, and nothing to fix.
+const OfflineNote = "The Internet is unreachable, so this catalog shows what was last fetched. Fog fetches it again when the Internet is back."
 
 func (r *Registry) statusFor(name string) *Status {
 	if r.status == nil {
@@ -387,7 +401,7 @@ func (r *Registry) read(rm Remote) (*Catalog, struct{ from, commit, err string }
 		rd.err = err.Error()
 	}
 	if sub, err := fs.Sub(r.seedFS(), rm.Name); err == nil && Trusted(rm) {
-		if c, err := Load(sub, rm.Name); err == nil {
+		if c, err := loadSeed(sub, rm.Name); err == nil {
 			rd.from = "seed"
 			return c, rd
 		}
@@ -450,17 +464,10 @@ func (r *Registry) Asset(catalog, id, file string) (fs.File, string, error) {
 // Loop fetches every catalog now and then every interval; wake makes it
 // fetch early (the list changed, or someone asked).
 func (r *Registry) Loop(ctx context.Context, every time.Duration, wake <-chan struct{}) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
+	loop.Run(ctx, 0, wake, func(ctx context.Context) time.Duration {
 		r.Sync(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		case <-wake:
-		}
-	}
+		return every
+	})
 }
 
 func dirExists(p string) bool {

@@ -496,13 +496,21 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if spec.UpdatePolicy == "auto" {
+	// A queued fog update holds push-to-deploy: the push is recorded as an
+	// available update instead, and the update checks' first pass after fog
+	// restarts (a couple of minutes in) deploys it under the same policy.
+	held := s.updater != nil && s.updater.Holding()
+	if spec.UpdatePolicy == "auto" && !held {
 		s.auditAs("webhook", "app.deploy.webhook", name, nil)
 		s.deployAsync("webhook deploy", name, 0, "webhook")
 		writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 		return
 	}
-	s.auditAs("webhook", "app.update-check.webhook", name, nil)
+	if held {
+		s.auditAs("webhook", "app.deploy.webhook.held", name, map[string]any{"reason": "a fog update is queued"})
+	} else {
+		s.auditAs("webhook", "app.update-check.webhook", name, nil)
+	}
 	s.goSafe("webhook update check", func() {
 		ctx, cancel := s.deployCtx()
 		defer cancel()

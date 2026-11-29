@@ -14,9 +14,10 @@ import { useConfirm } from "../../components/ConfirmDialog";
 import Field, { Select } from "../../components/Field";
 import { RowList } from "../../components/SettingRow";
 import { SettingsPage } from "./Frame";
-import { LoadError, Loading, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, errorText, phaseOf } from "../../components/Async";
 import { formatBytes } from "../../lib/format";
 import { paths } from "../../lib/paths";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { disksQuery, nasQuery } from "../../queries";
 
 // Every filesystem fog puts bytes on, as one list: the system disk first,
@@ -40,7 +41,7 @@ export default function Disks() {
   const [editing, setEditing] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [form, setForm] = useState(EMPTY_SHARE);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const disks = useQuery({
     ...disksQuery,
@@ -58,39 +59,44 @@ export default function Disks() {
 
   const add = useMutation({
     mutationFn: () => post<{ ok: boolean; error?: string }>("/api/nas", form),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       await refresh();
       closeForm();
       // Stored but the mount failed — the error sits by the list, where
       // the row's Mount button retries.
-      setError(res.ok ? "" : (res.error ?? "Mount failed — the share was saved; retry from the list above."));
+      err.set(res.ok ? "" : (res.error ?? "Mount failed — the share was saved; retry from the list above."));
     },
-    onError: (e) => setError(errorText(e, "Adding the share failed")),
+    onError: err.fail("Adding the share failed"),
   });
   // Mount state is the whole point of this list, so every action waits for
   // the refreshed truth before its button stops saying "Mounting…".
   const mount = useMutation({
     mutationFn: (name: string) => post(`/api/nas/${name}/mount`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => { setError(errorText(e, "Mount failed")); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: (e) => { err.set(errorText(e, "Mount failed")); return refresh(); },
   });
   const unmount = useMutation({
     mutationFn: (name: string) => post(`/api/nas/${name}/unmount`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => { setError(errorText(e, "Unmount failed")); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: (e) => { err.set(errorText(e, "Unmount failed")); return refresh(); },
   });
   const update = useMutation({
     mutationFn: (name: string) => put<{ ok: boolean; error?: string }>(`/api/nas/${name}`, form),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       await refresh();
       closeForm();
-      setError(res.ok ? "" : (res.error ?? "Mount failed — the change was saved; retry from the list above."));
+      err.set(res.ok ? "" : (res.error ?? "Mount failed — the change was saved; retry from the list above."));
     },
-    onError: (e) => setError(errorText(e, "Saving the share failed")),
+    onError: err.fail("Saving the share failed"),
   });
   const remove = useMutation({
     mutationFn: (v: { name: string; force?: boolean }) => del(`/api/nas/${v.name}${v.force ? "?force=1" : ""}`),
-    onSuccess: () => { setError(""); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
     onError: (e, v) => {
       // An unreachable server fails the unmount that guards deletion. The
       // share can still go — after an explicit ok to detach the dead mount.
@@ -103,13 +109,13 @@ export default function Disks() {
         }).then((ok) => {
           if (ok) remove.mutate({ name: v.name, force: true });
           else {
-            setError(errorText(e, "Remove failed"));
+            err.set(errorText(e, "Remove failed"));
             void refresh();
           }
         });
         return;
       }
-      setError(errorText(e, "Remove failed"));
+      err.set(errorText(e, "Remove failed"));
       return refresh();
     },
   });
@@ -118,7 +124,7 @@ export default function Disks() {
     setEditing(null);
     setAdding(true);
     setShowAdvanced(false);
-    setError("");
+    err.clear();
   };
   const startEdit = (sh: NasShare) => {
     setForm({
@@ -128,7 +134,7 @@ export default function Disks() {
     setEditing(sh.name);
     setAdding(false);
     setShowAdvanced(Boolean(sh.options));
-    setError("");
+    err.clear();
   };
   const confirmRemove = async (d: Disk) => {
     const depends = [
@@ -256,12 +262,12 @@ export default function Disks() {
                 {add.isPending ? "Mounting…" : "Add & mount"}
               </Button>
             )}
-            <Button onClick={() => { closeForm(); setError(""); }}>Cancel</Button>
+            <Button onClick={() => { closeForm(); err.clear(); }}>Cancel</Button>
           </div>
         </div>
       )}
 
-      {error && <p className="break-words text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="break-words text-sm text-warn" />
       {dialog}
     </SettingsPage>
   );

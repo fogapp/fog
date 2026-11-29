@@ -142,8 +142,7 @@ func (s *Store) ListFeedback(status string, limit int) ([]Feedback, error) {
 }
 
 func (s *Store) FeedbackByID(id int64) (*Feedback, error) {
-	// No row is sql.ErrNoRows here, not ErrNotFound: callers check for it.
-	return ptr(scanFeedback(s.db.QueryRow(`SELECT `+feedbackFullCols+` FROM feedback WHERE id = ?`, id)))
+	return ptr(queryOne(s.db, scanFeedback, `SELECT `+feedbackFullCols+` FROM feedback WHERE id = ?`, id))
 }
 
 // statusStamp is now, to the millisecond: a status change's stamp is also
@@ -187,7 +186,7 @@ func (s *Store) SetFeedbackStatus(id int64, status string) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
+		return ErrNotFound
 	}
 	return nil
 }
@@ -280,7 +279,7 @@ func (s *Store) DeleteFeedback(id int64) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return sql.ErrNoRows
+		return ErrNotFound
 	}
 	return nil
 }
@@ -288,7 +287,7 @@ func (s *Store) DeleteFeedback(id int64) error {
 // CountOpenFeedback counts open reports: all of them, and the ones that
 // arrived from peers (someone else's report, waiting on this household).
 func (s *Store) CountOpenFeedback() (all, fromPeers int64, err error) {
-	err = s.db.QueryRow(`SELECT COUNT(*), COUNT(peer_id) FROM feedback WHERE status = 'open'`).Scan(&all, &fromPeers)
+	err = s.rdb.QueryRow(`SELECT COUNT(*), COUNT(peer_id) FROM feedback WHERE status = 'open'`).Scan(&all, &fromPeers)
 	return
 }
 

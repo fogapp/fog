@@ -1,6 +1,6 @@
 # The home view
 
-`GET /app/v1/home` is what a start page (newtab) shows of this server, in
+`GET /app/v1/home` is what a start page app (such as newtab, the household's own) shows of this server, in
 one read: every app with its state, the Inbox summary and the host's
 vitals. It is built from the same calls as the dashboard and the Inbox
 badge, so the three never disagree.

@@ -1,8 +1,6 @@
 package fsx
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -29,26 +27,12 @@ func TestParseStamp(t *testing.T) {
 	}
 }
 
-// Same-second snapshots must each get a directory of their own: the second
-// is never handed the first one's.
-func TestMkdirStampedSuffixesACollision(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "app")
+// Same-second snapshots must each get a name of their own: the second is
+// never handed the first one's.
+func TestFreeStampSkipsTakenNames(t *testing.T) {
 	at := time.Date(2026, 8, 27, 1, 3, 14, 0, time.UTC)
-	var got []string
-	for range 3 {
-		dir, err := MkdirStamped(parent, at, 0o700)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, filepath.Base(dir))
-	}
-	if got[0] != "20260827-010314" || got[1] != "20260827-010314-2" || got[2] != "20260827-010314-3" {
-		t.Fatalf("names %q", got)
-	}
-	if FreeStamp(at, func(s string) bool {
-		_, err := os.Stat(filepath.Join(parent, s))
-		return err == nil
-	}) != "20260827-010314-4" {
-		t.Fatal("FreeStamp did not skip the taken names")
+	taken := map[string]bool{"20260827-010314": true, "20260827-010314-2": true}
+	if got := FreeStamp(at, func(s string) bool { return taken[s] }); got != "20260827-010314-3" {
+		t.Fatalf("FreeStamp = %q", got)
 	}
 }

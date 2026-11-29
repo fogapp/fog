@@ -133,7 +133,7 @@ blob a file maps to. Root 1 is therefore never removed from the ring.
 A plain (uncompressed) tar of the backup's snapshot directory as fog keeps
 it on disk, entries at the top level, in name order:
 
-- delegated (`fog-backup/1`) apps: `artifact.tar`, `manifest.json`;
+- delegated (`fog-backup/1` and `/2`) apps: `artifact.tar`, `manifest.json`;
 - volume-mode apps: `meta.json`, `volume-<name>.tar.gz`…, `db-<name>.dump`….
 
 Restoring a snapshot means unpacking this tar into
@@ -151,7 +151,7 @@ needed to move the bytes.
   "created_at": "2026-08-27T01:03:14Z",
   "size_bytes": 574643,
   "snapshot_sha256": "<sha256 of the plaintext .snapshot tar>",
-  "artifact_format": "fog-backup/1",
+  "artifact_format": "fog-backup/2",
   "artifact_sha256": "<sha256 of artifact.tar>",
   "manifest": "<the artifact's manifest.json, verbatim>",
   "verified_at": "2026-08-27T01:44:44Z",

@@ -440,7 +440,7 @@ func (s *Server) handleVisitStart(w http.ResponseWriter, r *http.Request) {
 	if q.Get("acr") == identity.ACRPhishingResistant {
 		p.ACR = identity.ACRPhishingResistant
 	}
-	resp, err := s.fed.SignedPostVerified(r.Context(), peer, "/fed/v1/signin/par", "application/json", []byte(mustMarshal(p)))
+	resp, err := s.fed.SignedPost(r.Context(), peer, "/fed/v1/signin/par", "application/json", []byte(mustMarshal(p)))
 	var par struct {
 		Authorize string `json:"authorize"`
 	}
@@ -541,7 +541,7 @@ func (s *Server) handleVisitCallback(w http.ResponseWriter, r *http.Request) {
 // by a key the home serves over the pairing, for us, from the home, about
 // one of the home's own people — never a third household's — and fresh.
 func (s *Server) redeemVisit(r *http.Request, peer *store.FedPeer, code string, txn visitTxn) (*visitClaims, error) {
-	resp, err := s.fed.SignedPostVerified(r.Context(), peer, "/fed/v1/signin/token", "application/json",
+	resp, err := s.fed.SignedPost(r.Context(), peer, "/fed/v1/signin/token", "application/json",
 		[]byte(mustMarshal(map[string]string{"code": code, "codeVerifier": txn.Verifier})))
 	if err != nil {
 		return nil, err
@@ -725,7 +725,7 @@ func (s *Server) sendVisitLogout(ctx context.Context, peerID int64, sid string) 
 	if err != nil {
 		return nil // unpaired: its visitor sessions went with the pairing
 	}
-	_, err = s.fed.SignedPostVerified(ctx, peer, "/fed/v1/signin/logout", "application/json", []byte(mustMarshal(map[string]string{"sid": sid})))
+	_, err = s.fed.SignedPost(ctx, peer, "/fed/v1/signin/logout", "application/json", []byte(mustMarshal(map[string]string{"sid": sid})))
 	return err
 }
 
@@ -796,7 +796,7 @@ type visitorGrantView struct {
 }
 
 func (s *Server) visitorClient(w http.ResponseWriter, r *http.Request) (*store.OIDCClient, string, bool) {
-	a, ok := s.appByPath(w, r)
+	a, ok := s.appFromPath(w, r)
 	if !ok {
 		return nil, "", false
 	}

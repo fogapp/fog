@@ -550,3 +550,67 @@ func TestIntegrationAppWantWires(t *testing.T) {
 		t.Fatalf("disconnect: %d %s", w.Code, w.Body)
 	}
 }
+
+// Several providers connect in one request: each lands in the spec, a
+// refused one leaves the others connected, and a consent provider can't
+// ride along (only one trip to an approval page fits in a round trip).
+func TestIntegrationConnectMany(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	lensID, _ := appWithToken(t, f.s, "lens")
+	withSpec(t, f.s, lensID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "lens"},
+		Routes: []apps.Route{{Port: 80}},
+		Connection: &apps.Connection{Port: 80, Offers: []apps.Offer{{
+			ID: "telemetry", Title: "Telemetry", Blurb: "Traces show up in Lens.",
+			Env: map[string]string{"LENS_URL": "{{url}}"}, Secrets: []string{"GLASS_API_KEY"},
+		}}},
+	})
+	f.s.store.SetAppCurrentRev(lensID, 1)
+	f.s.store.SetAppDesiredState(lensID, "running")
+	spec := latestSpec(t, f.s, f.newtabID)
+	spec.Wants = append(spec.Wants, apps.Want{Offer: "lens/telemetry", As: map[string]string{"GLASS_API_KEY": "LENS_API_KEY"}})
+	withSpec(t, f.s, f.newtabID, *spec)
+	if got := f.list(t); len(got.Available) != 2 {
+		t.Fatalf("available: %+v", got.Available)
+	}
+
+	connectMany := func(body string) (int, struct {
+		Results   []integrations.ConnectResult
+		Deploying bool
+	}) {
+		w := do(t, f.h, "POST", "/api/apps/newtab/integrations", body, withCookie(f.cookie))
+		var out struct {
+			Results   []integrations.ConnectResult
+			Deploying bool
+		}
+		json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+
+	code, out := connectMany(`{"providers":["glass","lens","nope"],"deploy":true}`)
+	if code != http.StatusOK || len(out.Results) != 3 {
+		t.Fatalf("connect many: %d %+v", code, out)
+	}
+	if out.Results[0].Error != "" || out.Results[1].Error != "" || out.Results[2].Error == "" {
+		t.Fatalf("results: %+v", out.Results)
+	}
+	spec = latestSpec(t, f.s, f.newtabID)
+	if !slices.Contains(spec.Secrets, "GLASS_API_KEY") || !slices.Contains(spec.Secrets, "LENS_API_KEY") || spec.Env["LENS_URL"] == "" {
+		t.Fatalf("spec: env %v secrets %v", spec.Env, spec.Secrets)
+	}
+	if got := f.list(t); len(got.Connected) != 2 || len(got.Available) != 0 {
+		t.Fatalf("after: %+v", got)
+	}
+
+	// A consent provider is refused before anything is asked of anyone.
+	spec.Wants = append(spec.Wants, apps.Want{Offer: "glass/read"})
+	withSpec(t, f.s, f.newtabID, *spec)
+	if code, _ := connectMany(`{"providers":["glass"]}`); code != http.StatusConflict {
+		t.Fatalf("consent in a batch: %d", code)
+	}
+	if f.provider.returnTo != "" {
+		t.Fatalf("consent was asked: %q", f.provider.returnTo)
+	}
+}

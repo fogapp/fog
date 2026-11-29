@@ -4,8 +4,9 @@
 // read, so the count and the page can never disagree. Anything that changes
 // what is open invalidates inboxSummaryKey.
 
-import { useQuery } from "@tanstack/react-query";
-import { get, type InboxSummary } from "../api";
+import { useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { get, post, type InboxSummary } from "../api";
 
 export const inboxSummaryKey = ["inbox-summary"] as const;
 // Every feedback query (the Feedback tab's lists and reports) sits under
@@ -21,10 +22,14 @@ export interface InboxCounts {
   // someone in another household wrote, which is what the bell counts.
   feedback: { open: number; fromPeers: number };
   fogUpdate: InboxSummary["fogUpdate"] | null;
-  // total is what the badge shows: everything a human has to act on,
-  // including a fog release that hasn't been ignored.
+  // total is what the sidebar's Inbox row shows: everything a human has to
+  // act on, including a fog release that hasn't been ignored.
   total: number;
   hot: boolean;
+  // What the bell counts: errors and issues (notices among them) nobody has
+  // opened since they last came back. Opening one (useMarkViewed) takes it
+  // off.
+  unviewed: { errors: number; issues: number; total: number };
   refetch: () => void;
 }
 
@@ -47,6 +52,25 @@ export function useInboxCounts(): InboxCounts {
     fogUpdate: d?.fogUpdate ?? null,
     total: (d?.errors ?? 0) + issues + (d?.notices ?? 0) + (d?.feedback?.fromPeers ?? 0) + fog,
     hot: (d?.errors ?? 0) > 0 || (d?.issues.critical ?? 0) > 0,
+    unviewed: {
+      errors: d?.unviewed.errors ?? 0,
+      issues: (d?.unviewed.issues ?? 0) + (d?.unviewed.notices ?? 0),
+      total: (d?.unviewed.errors ?? 0) + (d?.unviewed.issues ?? 0) + (d?.unviewed.notices ?? 0),
+    },
     refetch: () => void q.refetch(),
   };
+}
+
+// Opening an error, issue or notice tells fogd it was seen, so the bell
+// stops counting it until it comes back (regresses, recurs, is posted
+// again). `kind` and `id` name what is open in the pane; null is nothing.
+export function useMarkViewed(kind: "errors" | "issues" | "notices", id: number | null) {
+  const qc = useQueryClient();
+  useEffect(() => {
+    if (id === null || Number.isNaN(id)) return;
+    // A failed mark only leaves the bell counting it; nothing to say.
+    post(`/api/${kind}/${id}/viewed`)
+      .then(() => qc.invalidateQueries({ queryKey: inboxSummaryKey }))
+      .catch(() => {});
+  }, [kind, id, qc]);
 }

@@ -56,6 +56,7 @@ func TestLoadReportsBadEntries(t *testing.T) {
 		"escape":     strings.Replace(strings.Replace(goodApp, "id: web", "id: escape", 1), "logo: logo.svg", "logo: ../web/logo.svg", 1),
 		"badtarget":  strings.Replace(strings.Replace(goodApp, "id: web", "id: badtarget", 1), "target: env:TZ", "target: file:/etc", 1),
 		"selftrust":  strings.Replace(goodApp, "id: web", "id: selftrust\ntrusted: true", 1),
+		"selfcert":   strings.Replace(goodApp, "id: web", "id: selfcert\ncertified: true", 1),
 		"noroute":    strings.Replace(strings.Replace(goodApp, "id: web", "id: noroute", 1), "  routes:\n    - port: 80\n", "", 1),
 		"homefolder": strings.Replace(strings.Replace(goodApp, "id: web", "id: homefolder", 1), "  routes:", "  volumes:\n    - name: data\n      mount: /data\n      files: Apps/Web/data\n  routes:", 1),
 	}
@@ -83,8 +84,8 @@ func TestLoadReportsBadEntries(t *testing.T) {
 	if web.Logo != "/api/catalog/assets/test/web/logo.svg" || web.Screenshots[0].Src != "/api/catalog/assets/test/web/shot-1.webp" {
 		t.Errorf("artwork not served by fog: %q %+v", web.Logo, web.Screenshots)
 	}
-	if web.Catalog != "test" || web.Trusted {
-		t.Errorf("catalog %q trusted %v", web.Catalog, web.Trusted)
+	if web.Catalog != "test" || web.Trusted || web.Certified {
+		t.Errorf("catalog %q trusted %v certified %v", web.Catalog, web.Trusted, web.Certified)
 	}
 }
 
@@ -260,6 +261,15 @@ func TestRegistrySeed(t *testing.T) {
 	}
 	if e := find(t, reg.Entries(), "planner"); !e.Trusted {
 		t.Error("planner from fog's own catalog isn't trusted")
+	}
+	// Built from its own fog repository: certified. A packaged image isn't.
+	for _, e := range reg.Entries() {
+		if e.Certified != (e.FirstParty != "") {
+			t.Errorf("%s: certified %v, firstParty %q", e.ID, e.Certified, e.FirstParty)
+		}
+	}
+	if e := find(t, reg.Entries(), "planner"); !e.Certified {
+		t.Error("planner is built for fog but isn't certified")
 	}
 	if len(reg.Featured()) == 0 {
 		t.Error("nothing featured")

@@ -10,6 +10,7 @@ import { DRIVE_GUTTER } from "./gutter";
 import SnapshotMenu from "./SnapshotMenu";
 import type { useViewPrefs } from "./viewPrefs";
 import { control } from "../../components/Field";
+import { Hint } from "@/fog-ui/fog/hint";
 
 const SORTS: { id: FilesSort; label: string }[] = [
   { id: "name", label: "Name" },
@@ -106,7 +107,7 @@ export default function DriveToolbar({
         <Link to={paths.trash} className="hover:text-ink">
           Trash{trashItems > 0 ? ` (${trashItems})` : ""}
         </Link>
-        <button type="button" onClick={onRefresh} className="px-1 hover:text-ink" title="Refresh">↻</button>
+        <Hint text="Refresh"><button type="button" onClick={onRefresh} className="px-1 hover:text-ink" aria-label="Refresh">↻</button></Hint>
       </span>
     </div>
   );

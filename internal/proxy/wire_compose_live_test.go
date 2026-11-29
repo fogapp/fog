@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,13 @@ import (
 func TestLiveWireComposeUp(t *testing.T) {
 	if testing.Short() || exec.Command("docker", "compose", "version").Run() != nil {
 		t.Skip("needs docker compose")
+	}
+	// The wire's Caddy puts its admin socket in /config, a bind mount of
+	// the test's folder; a Mac's file sharing (Docker Desktop's, Colima's)
+	// refuses the socket's chmod and Caddy exits on start. On the Linux
+	// hosts fog runs on, and in CI, the mount is a plain directory.
+	if runtime.GOOS == "darwin" {
+		t.Skip("the wire's admin socket can't live on a Mac bind mount; run it on Linux")
 	}
 	livetest.Lock(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)

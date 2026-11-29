@@ -25,6 +25,14 @@
 #   bootstrap!(identity)                     -> account   the first admin
 #   provision!(identity)                     -> account   a new account
 #   link!(account, identity)                 -> void      remember the pair
+#   carry!(account, identity, from:)         -> void      optional: the account
+#                                               was linked by `from`, a sub
+#                                               this person had before their
+#                                               fog renewed its identity
+#                                               (fog_previous_sub); move that
+#                                               link to identity.subject.
+#                                               Without it the kit calls link!,
+#                                               and the old pair stays behind
 #   authenticate_local(login, password)      -> account | nil      (link page)
 #   account_from_request(request)            -> account | nil      optional: the
 #                                               app's own signed-in session, for
@@ -86,7 +94,8 @@
 #     the visit's end, at most 12 hours; never count them as household
 #     accounts (account_count) or let them be admin.
 # Nothing here matches accounts by email: an existing account is linked only
-# by its owner signing in to it once (Linker, :link).
+# by its owner signing in to it once (Linker, :link), or carried from the sub
+# fog itself says they had before renewing its identity (Linker, :carry).
 
 require "json"
 require "securerandom"
@@ -100,6 +109,19 @@ module FogClient
       LINK_COOKIE = "__Host-fog_link"
       PENDING_TTL = 600
       PHR = "urn:fog:acr:phr"
+
+      # Whether the adapter's start_session! takes expires_at:. Read from the
+      # method as written: sorbet-runtime replaces a method that has a sig
+      # with a (*args, **kwargs, &blk) wrapper, which would otherwise look as
+      # if it takes any keyword — and every typed adapter would be handed one
+      # it refuses, failing every sign-in.
+      def self.takes_expires_at?(adapter)
+        method = adapter.method(:start_session!)
+        if defined?(::T::Utils) && ::T::Utils.respond_to?(:signature_for_method)
+          method = ::T::Utils.signature_for_method(method)&.method || method
+        end
+        method.parameters.any? { |kind, name| name == :expires_at || kind == :keyrest }
+      end
 
       # The link step takes passwords: limit it like the app's own sign-in.
       def self.included(base)
@@ -140,7 +162,7 @@ module FogClient
         adapter = signin_adapter
         decision = FogClient::Signin::Linker.resolve(identity, adapter, admin_role: adapter.admin_role)
         account = case decision.action
-                  when :sign_in, :adopt then decision.account
+                  when :sign_in, :adopt, :carry then decision.account
                   when :refuse
                     raise FogClient::Signin::Denied.new("visitor_mismatch", "visitor and account disagree")
                   when :bootstrap then adapter.bootstrap!(identity)
@@ -157,7 +179,11 @@ module FogClient
                     pending = seal_pending(identity, return_to, link_binding)
                     return redirect_to("/auth/link##{URI.encode_www_form('pending' => pending)}")
                   end
-        adapter.link!(account, identity) unless decision.action == :sign_in
+        if decision.action == :carry && adapter.respond_to?(:carry!)
+          adapter.carry!(account, identity, from: decision.from)
+        elsif decision.action != :sign_in
+          adapter.link!(account, identity)
+        end
         finish_sign_in(adapter, account, identity, return_to)
       rescue FogClient::Signin::Denied => e
         redirect_to "/login##{URI.encode_www_form('signin_error' => e.code)}"
@@ -258,8 +284,11 @@ module FogClient
       # identity's expires_at, handed over as a keyword when the adapter's
       # start_session! takes it.
       def start_session(adapter, account, identity)
-        takes = adapter.method(:start_session!).parameters.any? { |kind, name| name == :expires_at || kind == :keyrest }
-        takes ? adapter.start_session!(account, identity, expires_at: identity.expires_at) : adapter.start_session!(account, identity)
+        if FogClient::Signin::Rails.takes_expires_at?(adapter)
+          adapter.start_session!(account, identity, expires_at: identity.expires_at)
+        else
+          adapter.start_session!(account, identity)
+        end
       end
 
       def signin_provider

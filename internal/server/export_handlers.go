@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/build"
 	"gopkg.in/yaml.v3"
 )
 
@@ -32,10 +33,7 @@ func (s *Server) handleImportCompose(w http.ResponseWriter, r *http.Request) {
 
 // ---- manifest export / import ----
 
-type manifest struct {
-	Name string       `yaml:"name" json:"name"`
-	Spec apps.AppSpec `yaml:"spec" json:"spec"`
-}
+type manifest = apps.Manifest
 
 // specYAML round-trips through JSON so manifests use the same camelCase
 // field names as the API, with empty fields omitted.
@@ -51,18 +49,7 @@ func specYAML(m manifest) ([]byte, error) {
 	return yaml.Marshal(generic)
 }
 
-func yamlManifest(text string) (*manifest, error) {
-	var generic map[string]any
-	if err := yaml.Unmarshal([]byte(text), &generic); err != nil {
-		return nil, err
-	}
-	j, err := json.Marshal(generic)
-	if err != nil {
-		return nil, err
-	}
-	m := &manifest{}
-	return m, json.Unmarshal(j, m)
-}
+func yamlManifest(text string) (*manifest, error) { return apps.ParseManifest(text) }
 
 func (s *Server) handleExportApp(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -264,4 +251,85 @@ func (s *Server) handleConfirmReview(w http.ResponseWriter, r *http.Request) {
 	}
 	s.goSafe("wiring", func() { s.wireConsumersOf(s.bgContext(), name, actor) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "deploying": req.Deploy})
+}
+
+// ---- bringing an installed app up to date with its manifest ----
+
+// manifestMerge is what the Config page shows before an operator saves:
+// the spec the app would have with its manifest laid over it
+// (apps.MergeManifest), what that changes, and where the manifest came
+// from. Nothing is written — the operator's save is the ordinary one.
+type manifestMerge struct {
+	Spec    apps.AppSpec          `json:"spec"`
+	Changes []apps.ManifestChange `json:"changes"`
+	// From: "repository" (<name>.fog.yaml in the last checkout) or "pasted".
+	From string `json:"from" ts:"\"repository\" | \"pasted\""`
+	File string `json:"file,omitempty"`
+	// Problem is what a save of this spec would be refused for, if anything
+	// (Engine.CheckSpec) — shown beside the changes, so the operator fixes it
+	// before saving rather than after.
+	Problem string `json:"problem,omitempty"`
+}
+
+func manifestFile(name string) string { return apps.ManifestFile(name) }
+
+// handleManifestMerge lays a manifest over an installed app's spec and
+// answers the result without saving it. The manifest is the one pasted, or
+// with none, the app's own <name>.fog.yaml from the repository as its last
+// build checked it out.
+func (s *Server) handleManifestMerge(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	app, ok := s.appFromPath(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Yaml string `json:"yaml"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	current, err := apps.LatestSpec(s.store, app.ID)
+	if err != nil {
+		writeError(w, fmt.Errorf("app %s: %w", name, err))
+		return
+	}
+	res := manifestMerge{From: "pasted"}
+	text := req.Yaml
+	if text == "" {
+		if current.Source.Type != "git" || s.engine == nil || s.engine.Builder == nil {
+			badRequest(w, "this app isn't built from a repository: paste its manifest instead")
+			return
+		}
+		raw, err := build.ReadCheckoutFile(s.engine.Builder.CheckoutDir(name), manifestFile(name))
+		if err != nil {
+			badRequest(w, fmt.Sprintf("there is no %s in the repository as fog last checked it out: deploy once to fetch it, or paste the manifest", manifestFile(name)))
+			return
+		}
+		text, res.From, res.File = string(raw), "repository", manifestFile(name)
+	}
+	m, err := yamlManifest(text)
+	if err != nil {
+		badRequest(w, "not a valid manifest: "+err.Error())
+		return
+	}
+	if m.Name != "" && m.Name != name {
+		badRequest(w, fmt.Sprintf("this manifest is for %q, not %q", m.Name, name))
+		return
+	}
+	merged, changes, err := apps.MergeManifest(*current, m.Spec)
+	if err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	if s.engine != nil {
+		if err := s.engine.CheckSpec(name, &merged); err != nil {
+			res.Problem = err.Error()
+		}
+	}
+	res.Spec, res.Changes = merged, changes
+	if res.Changes == nil {
+		res.Changes = []apps.ManifestChange{}
+	}
+	writeJSON(w, http.StatusOK, res)
 }

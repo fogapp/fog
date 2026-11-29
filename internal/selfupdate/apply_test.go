@@ -238,73 +238,10 @@ func TestApplyRefusesConcurrentApply(t *testing.T) {
 // A manifest committed with gitea.lan artifact URLs, read by a server that
 // reaches Gitea by IP: the binary lives at the same path on the configured
 // origin, not next to the manifest, so that path is tried.
-func TestDownloadArtifactRebasesOntoSourceOrigin(t *testing.T) {
-	t.Parallel()
-
-	const assetPath = "/matthew/fog/releases/download/v9.9.9/fogd-linux-amd64"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == assetPath {
-			w.Write([]byte("new binary"))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	u := &Updater{}
-	m := &Manifest{
-		FetchedFrom:  srv.URL + "/matthew/fog/raw/branch/main/release/latest.json",
-		SourceOrigin: srv.URL,
-	}
-	sum := sha256.Sum256([]byte("new binary"))
-	dst := filepath.Join(t.TempDir(), "fogd")
-	if _, err := u.downloadArtifact(context.Background(), m, ManifestArtifact{URL: "http://gitea.invalid" + assetPath, SHA256: hex.EncodeToString(sum[:])}, dst); err != nil {
-		t.Fatalf("downloadArtifact: %v", err)
-	}
-	if b, _ := os.ReadFile(dst); string(b) != "new binary" {
-		t.Errorf("downloaded %q", b)
-	}
-}
-
 // A location that answers 200 with the wrong bytes — another server where
 // the manifest's host used to be, a captive portal — is passed over for the
 // next, not taken as the end of the download; and if none has the release's
 // bytes, nothing unverified is left behind.
-func TestDownloadArtifactSkipsALocationWithTheWrongBytes(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/old-host/fogd": // where the manifest points: something else now
-			w.Write([]byte("<html>welcome to the hotel wifi</html>"))
-		case "/pub/fogd": // beside the manifest
-			w.Write([]byte("the real fogd"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	u := &Updater{}
-	m := &Manifest{FetchedFrom: srv.URL + "/pub/latest.json"}
-	sum := sha256.Sum256([]byte("the real fogd"))
-	art := ManifestArtifact{URL: srv.URL + "/old-host/fogd", SHA256: hex.EncodeToString(sum[:])}
-	dst := filepath.Join(t.TempDir(), "fogd")
-	if _, err := u.downloadArtifact(context.Background(), m, art, dst); err != nil {
-		t.Fatalf("downloadArtifact: %v", err)
-	}
-	if b, _ := os.ReadFile(dst); string(b) != "the real fogd" {
-		t.Errorf("downloaded %q", b)
-	}
-
-	art.SHA256 = strings.Repeat("0", 64)
-	_, err := u.downloadArtifact(context.Background(), m, art, dst)
-	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
-		t.Fatalf("err = %v", err)
-	}
-	if _, err := os.Stat(dst); err == nil {
-		t.Error("unverified bytes left at the destination")
-	}
-}
 
 // An app mid-deploy blocks the update: fogd's restart would kill the run
 // halfway. Checked up front, and again after the download in case a deploy

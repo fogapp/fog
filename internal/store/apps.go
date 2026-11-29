@@ -398,10 +398,13 @@ func (s *Store) FailInterruptedDeploys() (int64, error) {
 // PruneDeploys trims each app's deploy history to its most recent keep rows.
 // A superseded deploy is pure history — nothing references it — but each row
 // can carry a build log up to the 256 KB live-log cap, so unbounded history
-// is real disk on a small box. Returns rows deleted.
-func (s *Store) PruneDeploys(keep int) (int64, error) {
+// is real disk on a small box. The deploys behind each app's newest
+// versionKeep versions stay whatever their age: the Updates tab lists those
+// versions with their deploy output. Returns rows deleted.
+func (s *Store) PruneDeploys(keep, versionKeep int) (int64, error) {
 	r, err := s.db.Exec(`DELETE FROM deploys WHERE id NOT IN
-		(SELECT d2.id FROM deploys d2 WHERE d2.app_id = deploys.app_id ORDER BY d2.id DESC LIMIT ?)`, keep)
+		(SELECT d2.id FROM deploys d2 WHERE d2.app_id = deploys.app_id ORDER BY d2.id DESC LIMIT ?)
+		AND id NOT IN (`+versionDeploysSQL+`)`, keep, versionKeep)
 	if err != nil {
 		return 0, err
 	}
@@ -412,11 +415,13 @@ func (s *Store) PruneDeploys(keep int) (int64, error) {
 // most recent keep rows. The rows themselves stay — who deployed what, when,
 // and whether it worked is cheap history worth holding long after the build
 // log stopped being useful. A running deploy has no log yet (FinishDeploy
-// writes it), so in-flight rows are untouched by construction. Returns rows
-// cleared.
-func (s *Store) ClearOldDeployLogs(keep int) (int64, error) {
+// writes it), so in-flight rows are untouched by construction. The deploys
+// behind each app's newest versionKeep versions keep their logs, as in
+// PruneDeploys. Returns rows cleared.
+func (s *Store) ClearOldDeployLogs(keep, versionKeep int) (int64, error) {
 	r, err := s.db.Exec(`UPDATE deploys SET log = '' WHERE log != '' AND id NOT IN
-		(SELECT d2.id FROM deploys d2 WHERE d2.app_id = deploys.app_id ORDER BY d2.id DESC LIMIT ?)`, keep)
+		(SELECT d2.id FROM deploys d2 WHERE d2.app_id = deploys.app_id ORDER BY d2.id DESC LIMIT ?)
+		AND id NOT IN (`+versionDeploysSQL+`)`, keep, versionKeep)
 	if err != nil {
 		return 0, err
 	}
@@ -440,6 +445,13 @@ func (s *Store) ListDeploySummaries(appID int64, limit, tailBytes int) ([]Deploy
 		WHERE d.app_id = ? ORDER BY d.id DESC LIMIT ?`, tailBytes, tailBytes, appID, limit)
 }
 
+// SucceededDeployIDs lists the app's most recent succeeded deploys that
+// still have their log, newest first.
+func (s *Store) SucceededDeployIDs(appID int64, limit int) ([]int64, error) {
+	return queryAll(s.rdb, scanValue[int64], `SELECT id FROM deploys
+		WHERE app_id = ? AND status = 'succeeded' AND log != '' ORDER BY id DESC LIMIT ?`, appID, limit)
+}
+
 // DeployLog returns one deploy's full build log, for the reader that needs
 // all of it (failure diagnosis) after a summary query served the rest.
 func (s *Store) DeployLog(deployID int64) (string, error) {
@@ -448,6 +460,48 @@ func (s *Store) DeployLog(deployID int64) (string, error) {
 		err := sc.Scan(&log)
 		return log, err
 	}, `SELECT log FROM deploys WHERE id = ?`, deployID)
+}
+
+// RecordFailedDeploy writes a deploy that failed before one was started —
+// an update stopped at its snapshot or its pull — so it is listed among the
+// app's deploys with the output that explains it, like any other failure.
+func (s *Store) RecordFailedDeploy(appID, revisionID int64, actor, status, log string) (int64, error) {
+	t := now()
+	res, err := s.db.Exec(`INSERT INTO deploys (app_id, revision_id, status, log, actor, started_at, finished_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, appID, revisionID, status, log, actor, t, t)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// DeployForApp returns one of the app's deploys with its whole log.
+// ErrNotFound for a deploy that is another app's: the id comes from a URL.
+func (s *Store) DeployForApp(appID, deployID int64) (*Deploy, error) {
+	return ptr(queryOne(s.rdb, func(sc scanner) (Deploy, error) {
+		var d Deploy
+		err := sc.Scan(&d.ID, &d.AppID, &d.RevisionID, &d.Rev, &d.Status, &d.Log,
+			&d.Actor, &d.StartedAt, &d.FinishedAt)
+		return d, err
+	}, `SELECT d.id, d.app_id, d.revision_id, r.rev, d.status, d.log, d.actor, d.started_at, COALESCE(d.finished_at, '')
+		FROM deploys d JOIN app_revisions r ON r.id = d.revision_id
+		WHERE d.app_id = ? AND d.id = ?`, appID, deployID))
+}
+
+// ListFailedDeploys lists the app's failed and cancelled deploys started at
+// or after since ("" for no bound), newest first, each carrying only the
+// last tailBytes of its log — enough for the line that says why.
+func (s *Store) ListFailedDeploys(appID int64, since string, limit, tailBytes int) ([]Deploy, error) {
+	return queryAll(s.rdb, func(sc scanner) (Deploy, error) {
+		var d Deploy
+		err := sc.Scan(&d.ID, &d.AppID, &d.RevisionID, &d.Rev, &d.Status, &d.Log, &d.LogTruncated,
+			&d.Actor, &d.StartedAt, &d.FinishedAt)
+		return d, err
+	}, `SELECT d.id, d.app_id, d.revision_id, r.rev, d.status,
+			substr(d.log, -?), length(d.log) > ?, d.actor, d.started_at, COALESCE(d.finished_at, '')
+		FROM deploys d JOIN app_revisions r ON r.id = d.revision_id
+		WHERE d.app_id = ? AND d.status IN ('failed', 'cancelled') AND d.started_at >= ?
+		ORDER BY d.id DESC LIMIT ?`, tailBytes, tailBytes, appID, since, limit)
 }
 
 // DeployTiming is what the shell's deploy tray estimates progress from: when

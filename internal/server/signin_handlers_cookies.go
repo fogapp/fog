@@ -92,14 +92,10 @@ func (s *Server) clearBrowserCookie(w http.ResponseWriter, r *http.Request) {
 // browser binding.
 func (s *Server) expirePlantedCookies(w http.ResponseWriter, r *http.Request) {
 	var dup []string
-	for _, name := range []string{auth.CookieName, browserCookie, "fog_chat"} {
+	for _, name := range []string{auth.CookieName, browserCookie} {
 		if len(cookieValues(r, name)) > 1 {
 			dup = append(dup, name)
 		}
-	}
-	// A single fog_chat that isn't this browser's is a plant too.
-	if len(cookieValues(r, "fog_chat")) == 1 && s.chatCredentialPlanted(r) {
-		dup = append(dup, "fog_chat")
 	}
 	if len(dup) == 0 {
 		return

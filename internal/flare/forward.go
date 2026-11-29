@@ -36,6 +36,11 @@ type Forwarder struct {
 
 	outOnce sync.Once
 	out     *fed.Outbox[string]
+
+	// full is, per peer, whether its queue was dropping reports when one
+	// was last queued (noteQueue).
+	fullMu sync.Mutex
+	full   map[int64]bool
 }
 
 // destination is one peer this instance forwards to, with its parsed mode.
@@ -105,9 +110,42 @@ func (f *Forwarder) Enqueue(appName string, payload []byte) {
 			f.Log.Warn("flare forward: tag failed, dropping", "peer", d.peer.Name, "err", err)
 			continue
 		}
-		if err := f.Store.EnqueueFedOutbox(d.peer.ID, "flare", appName, string(out)); err != nil {
+		dropped, err := f.Store.EnqueueFedOutbox(d.peer.ID, "flare", appName, string(out))
+		if err != nil {
 			f.Log.Warn("flare forward: enqueue failed", "peer", d.peer.Name, "err", err)
+			continue
 		}
+		f.noteQueue(d.peer, dropped > 0)
+	}
+}
+
+// NoticeQueueFull is the notice that error reports queued for a peer are
+// being dropped; keyed by the peer's name.
+const NoticeQueueFull = "flare-forward-full"
+
+// noteQueue says once that a peer's queue has started dropping its oldest
+// reports, and takes that back when a report next fits without pushing one
+// out — the peer has been taking them again. The first report queued after
+// a start settles a notice left from before it either way.
+func (f *Forwarder) noteQueue(peer store.FedPeer, dropping bool) {
+	f.fullMu.Lock()
+	was, known := f.full[peer.ID]
+	if f.full == nil {
+		f.full = map[int64]bool{}
+	}
+	f.full[peer.ID] = dropping
+	f.fullMu.Unlock()
+	switch {
+	case dropping && !was:
+		f.Log.Warn("flare forward: the queue is full, dropping the oldest", "peer", peer.Name)
+		f.Store.CreateNotice(NoticeQueueFull, peer.Name,
+			"Error reports for "+peer.Name+" are being dropped",
+			peer.Name+" has not taken the error reports this server forwards to it, and the queue of them is full. "+
+				"Each new report now pushes the oldest one out, so the oldest will never reach "+peer.Name+". "+
+				"Every report is still kept on this server, in the Inbox and on its app's Errors tab.\n\n"+
+				"Nothing needs doing here if "+peer.Name+" is only away: forwarding resumes when it answers, and this notice is taken down.")
+	case !dropping && (was || !known):
+		f.Store.DismissNoticeByKind(NoticeQueueFull, peer.Name)
 	}
 }
 

@@ -16,8 +16,9 @@ import (
 )
 
 // plantFilesSnapshot writes a hardlink-style snapshot directory the way
-// files.RunSnapshot does — the tree plus .fog-snapshot.json — and records
-// it. Returns the row id.
+// Drive wrote them before the store — the tree plus .fog-snapshot.json —
+// and records it; a box that has not finished importing still holds these.
+// Returns the row id.
 func plantFilesSnapshot(t *testing.T, h *harness, root, stamp string, files map[string][]byte) int64 {
 	t.Helper()
 	dir := filepath.Join(root, "files", stamp)

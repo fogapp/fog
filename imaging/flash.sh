@@ -37,7 +37,7 @@ MANIFEST="${FOG_MANIFEST_URL:-$DEFAULT_MANIFEST}"
 CACHE="${FOG_CACHE:-$HOME/.cache/fog-installer}"
 IMG_NAME=fog-installer-x86_64.img
 RESOLVE_ONLY="${FOG_FLASH_RESOLVE_ONLY:-0}"
-# fog's release key, as install.sh pins it (internal/selfupdate/sign.go is
+# fog's release key, as install.sh pins it (internal/selfupdate/release/sign.go is
 # the canonical list; shellsource_test.go holds the copies together).
 RELEASE_KEYS="${FOG_RELEASE_KEYS:-MCowBQYDK2VwAyEAzrGQX7hwCDQn0KNY31d+VHb3CU2wIg/qt7CeHpDzMUg=}"
 
@@ -140,7 +140,7 @@ on macOS: brew install openssl@3). FOG_ALLOW_UNSIGNED=1 skips the check."
   # entry with sed so a bare rescue shell without python still works.
   ENTRY=$(tr -d '\n' < "$WORK/latest.json" | sed -n 's/.*"installer-x86_64"[^{]*{\([^}]*\)}.*/\1/p')
   [ -n "$ENTRY" ] || die "manifest has no installer-x86_64 artifact yet.
-Publish one with: FOG_RELEASE_IMAGE=1 ./scripts/release.sh vX.Y.Z
+Releases carry one unless cut with FOG_RELEASE_IMAGE=0.
 Or point at any hosted copy: FOG_IMAGE_URL=http://host/path/$IMG_NAME"
   IMG_URL=$(printf '%s' "$ENTRY" | sed -n 's/.*"url"[^"]*"\([^"]*\)".*/\1/p')
   IMG_SHA=$(printf '%s' "$ENTRY" | sed -n 's/.*"sha256"[^"]*"\([^"]*\)".*/\1/p')

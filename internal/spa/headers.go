@@ -13,7 +13,7 @@ import (
 // beacon, the gate's refusal).
 //
 // Scripts come from fog's own origin and nowhere else — no inline script,
-// no eval — so markup that slips past escaping (a chat message, an app's
+// no eval — so markup that slips past escaping (a file's name, an app's
 // name) has nothing to run. The theme bootstrap that used to sit inline in
 // index.html is /theme-boot.js for that reason.
 //
@@ -21,9 +21,9 @@ import (
 // theme in a <style> element at runtime, and the server-rendered pages and
 // placeholders carry style attributes. CSS cannot run script.
 //
-// Images allow blob: (chat attachments decrypted in the browser, Drive
-// previews) and data: (inlined icons); media allows blob: for decrypted chat
-// video and audio; fonts allow data: for any Vite inlines. connect-src names
+// Images allow blob: (Drive previews built in the browser) and data:
+// (inlined icons); media allows blob: for video and audio built in the
+// browser; fonts allow data: for any Vite inlines. connect-src names
 // the page's own ws:/wss: origin as well as 'self', for browsers that do not
 // yet count same-origin websockets as 'self'. frame-src stays 'self' — Drive's
 // PDF preview frames fog's own sandboxed file route.

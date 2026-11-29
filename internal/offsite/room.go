@@ -16,11 +16,8 @@ var ErrNoRoom = errors.New("not enough room on this server")
 
 // diskSpace reports the bytes available and the filesystem's size.
 func diskSpace(dir string) (avail, total int64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dir, &st); err != nil {
-		return 0, 0, false
-	}
-	return int64(st.Bavail) * int64(st.Bsize), int64(st.Blocks) * int64(st.Bsize), true
+	t, a, err := fsx.DiskSpace(dir)
+	return int64(a), int64(t), err == nil
 }
 
 // roomFloorMax caps the free space a check leaves untouched: a twentieth

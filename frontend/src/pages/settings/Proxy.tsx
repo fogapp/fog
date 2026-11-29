@@ -2,16 +2,16 @@
 // of every app, set up by the domain wizard. Here: the live container and
 // the escape hatches.
 
-import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { post } from "../../api";
-import { Loading, errorText } from "../../components/Async";
+import { ErrorLine, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import Field from "../../components/Field";
 import { StatusLine } from "../../components/Section";
 import { useFlash } from "../../lib/useFlash";
 import { paths } from "../../lib/paths";
+import { useErrorLine } from "../../lib/useErrorLine";
 import ContainerFacts from "./ContainerFacts";
 import { SettingsPage } from "./Frame";
 import { useDomainStatus } from "./Domain";
@@ -20,16 +20,16 @@ import { settingsQuery } from "../../queries";
 
 export default function Proxy() {
   const { value, set, SaveButton, loading } = useSettingsForm(["acme_email", "caddy_image"]);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [proxyNote, flashProxyNote] = useFlash();
 
   const applyProxy = useMutation({
     mutationFn: () => post("/api/proxy/apply"),
+    onMutate: err.clear,
     onSuccess: () => {
-      setError("");
       flashProxyNote("Proxy applied ✓");
     },
-    onError: (e) => setError(errorText(e, "Proxy apply failed")),
+    onError: err.fail("Proxy apply failed"),
   });
 
   // The status reports what's *stored*, not what's typed: a draft left in
@@ -75,7 +75,7 @@ export default function Proxy() {
               placeholder="ghcr.io/caddybuilds/caddy-cloudflare:latest" />
           </>
         )}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
         <div className="flex flex-wrap items-end gap-3">
           {SaveButton}
           {/* The tick is transient: it reports what just happened, not a

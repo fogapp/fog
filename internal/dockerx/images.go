@@ -72,6 +72,20 @@ func PinDigest(ref, digest string) string {
 	return ImageName(ref) + "@" + digest
 }
 
+// SplitTag splits a reference into the repository and tag it names, "latest"
+// when it names none. ok is false for one pinned to a digest, which is not a
+// name that can be moved.
+func SplitTag(ref string) (repo, tag string, ok bool) {
+	if ref == "" || strings.Contains(ref, "@") {
+		return "", "", false
+	}
+	repo = ImageName(ref)
+	if tag = strings.TrimPrefix(ref[len(repo):], ":"); tag == "" {
+		tag = "latest"
+	}
+	return repo, tag, true
+}
+
 // ImageSummary is one local image as /images/json lists it.
 type ImageSummary struct {
 	ID       string   `json:"Id"`

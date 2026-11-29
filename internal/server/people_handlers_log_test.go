@@ -63,7 +63,7 @@ func TestSecretsInPathsNeverReachTheLog(t *testing.T) {
 	}
 	do(t, h, "DELETE", "/api/nowhere/"+guessed+"/deeper", "", withCookie(admin)) // no route at all
 	do(t, h, "GET", "/s/"+guessed, "")
-	do(t, h, "POST", "/hooks/chat/"+guessed, `{}`)
+	do(t, h, "POST", "/hooks/someapp/"+guessed, `{}`)
 
 	got := logs.String()
 	for _, s := range []string{secret, guessed} {

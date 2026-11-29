@@ -1,0 +1,21 @@
+{
+  "$comment": "Managed by fog-ui (http://gitea.lan/matthew/fog-ui.git). Files under \"dir\" are copies; change them in fog-ui and run `fog-ui update`.",
+  "source": "http://gitea.lan/matthew/fog-ui.git",
+  "commit": "eae99d458306",
+  "frontend": "frontend",
+  "dir": "frontend/src/fog-ui",
+  "items": [
+    "alert-dialog",
+    "dialog",
+    "fog-data-table",
+    "fog-hint",
+    "fog-palette",
+    "fog-sidebar",
+    "fog-table-toolbar",
+    "fog-toaster",
+    "popover",
+    "sidebar",
+    "sonner",
+    "tabs"
+  ]
+}

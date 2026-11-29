@@ -1,7 +1,7 @@
 # fog-signin/1 — household sign-in
 
 *Sibling of fog-federation/1 ([federation-contract.md](federation-contract.md)),
-fog-connect/1 ([connect-contract.md](connect-contract.md)) and fog-backup/1
+fog-connect/1 ([connect-contract.md](connect-contract.md)) and fog-backup/2
 ([backup-contract.md](backup-contract.md)).*
 
 fog is the household's OpenID provider. An app implements ordinary OIDC, so
@@ -12,7 +12,7 @@ who a person is; the app keeps its own users, sessions and roles, and fog's
 tokens are never its API credential.
 
 Three paths: **fog-signin/1 apps** (reference implementation
-`FogClient::Signin`; adopters include Stream, Manor, Glass, Office, Fit);
+`FogClient::Signin`; adopters include Stream and Glass);
 **third-party OIDC images**, declared in the spec (Paperless); and **apps that
 speak nothing**, behind [the gate](#the-gate).
 
@@ -126,9 +126,19 @@ the token endpoint signs it once the person is checked to be still signed in.
 correlation across the household's own apps is the point. It survives a
 rename; `preferred_username` follows one.
 
+It does not survive **renewing the fog's identity** (`federation.identity.renew`):
+the instance part changes, so every person's `sub` does. The old instance ID is
+kept in `fed_identity_retired` (carried from the ledger for a fog renewed before
+the table), and a person's ID token lists the addresses they had under each,
+oldest first, as `fog_previous_sub` — never a visitor's. The issuer is unchanged
+and vouches for them, so an app whose `(iss, sub)` lookup misses may look up each
+previous sub and carry that link to the new one (fog-client's `:carry`). A logout
+by subject alone is also sent once per previous address, each with its own `jti`,
+so an app that hasn't seen the person since still ends their sessions.
+
 | Scope | Claims |
 |---|---|
-| `openid` | `sub`, `sid`, `auth_time`, `acr`, `amr`; `fog_home` (the home instance) and `fog_session_exp` in the ID token; `fog_visitor: true` and `fog_home` for a visitor, in userinfo too |
+| `openid` | `sub`, `sid`, `auth_time`, `acr`, `amr`; `fog_home` (the home instance), `fog_session_exp` and, after a renewal, `fog_previous_sub` in the ID token; `fog_visitor: true` and `fog_home` for a visitor, in userinfo too |
 | `profile` | `preferred_username`, `name` |
 | `email` | `email`, `email_verified`, only when the person has an address |
 | `roles` | `roles`: the role in this app, a one-element array |
@@ -143,8 +153,8 @@ sets, and nothing else.
 linking an account and never goes to a peer.
 
 Sessions record `amr`: `["pwd"]` for a password, `["pop", "user"]` for a passkey
-with the user verified, `["pop"]` for an unverified passkey or a chat device's
-key, `[]` for joining by invite without a password. `acr` is `urn:fog:acr:phr` for
+with the user verified, `["pop"]` for an unverified passkey, `[]` for joining
+by invite without a password. `acr` is `urn:fog:acr:phr` for
 `pop` with `user`, otherwise `urn:fog:acr:pwd`.
 
 `acr: phr`, or asking for it in `acr_values`, sends a lesser session to
@@ -166,8 +176,8 @@ operator only. **Role**: a per-person override, else `default`, else the fog rol
 outside `roles` is refused, and an override never changes who is admitted.
 **Assurance**: short of `acr` or `max_age`, step up.
 
-A refusal reads "Manor isn't shared with you yet", with **Ask for access**:
-`POST /oauth2/ask` files "Name asked to use Manor" in the Inbox. The operator's
+A refusal reads "Stream isn't shared with you yet", with **Ask for access**:
+`POST /oauth2/ask` files "Name asked to use Stream" in the Inbox. The operator's
 API is `/api/apps/{name}/signin`, with `/rotate` (`{"now": true}` to revoke at
 once), `/signout` and `/visitors`; and `/api/signin/keys`, with `/retire`.
 
@@ -205,8 +215,7 @@ themselves — password, passkey, joining, setup — mint a browser session, at
 most 30 per person per 15 minutes (beyond that `429`); nothing else spends that
 budget. A person holds at most 50 browser sessions: minting another ends the
 least recently used, with the logout its apps are owed — but never one seen in
-the last 15 minutes (a session in use is never ended to make room), and never
-a device's token. Signing
+the last 15 minutes (a session in use is never ended to make room). Signing
 out ends only a session the request could use — the same checks as any other
 request — and a token that is no one there gets `401` and ends nothing.
 
@@ -224,43 +233,20 @@ never read from the name or header a request presents it under:
   it, so presented as `__Host-fog_session` it is not pinned. Presented any other
   way — a plain cookie on a bare address, a bearer — it has left that cookie,
   and is pinned like `plain`.
-- **`device`**: a native chat client's bearer token, proven by its device key.
-  It is never accepted as a cookie, and not pinned, so the client keeps
-  working as it moves. Because it is unpinned, only a browser session proven
-  within 10 minutes may mint one (registering a native device, or a
-  device-key sign-in asking for a native token).
-- **`chat`** and **`chat-host`**: a browser's chat device's credential: a
-  cookie of its own, `fog_chat` (`chat`), or `__Host-fog_chat` where the
-  session is `__Host-` (`chat-host`), read only on chat's routes, where it
-  comes first. Which one fog set is recorded: `chat` is pinned like `plain`
-  however it is presented, and only a `chat-host` credential presented as
-  `__Host-fog_chat` is not. It counts only when it is bound to a
-  `fog_browser` cookie the request carries (when it carries any, as a
-  browser always does) and is the same person as the browser's own session
-  when that is present; a `fog_chat` that isn't this browser's is expired
-  wherever it could have been set. Opening chat never touches the browser's
-  session, which stays the person's full session.
 
-Only the sign-in endpoints mint a browser session. A device's credential —
-`chat` or `device` — is minted only from the browser's own session: a fog
-session cookie not tied to any device, the same person, at most 10 per
-minting session per 15 minutes; a browser with chat open mints from its own
-session, never its chat credential. A bearer, a chat credential or a device's
-token mints and binds nothing. On chat's routes, a chat credential or a
-device's token alone lists and ends only devices' sessions, never a
-browser's; where the person's alerts go — moving their ntfy topic, turning
-push off — changes only with the browser's own session proven within 10
-minutes (else `403`, or `409 reauth_required` for a stale one); and a chat
-credential or a device's token adds or removes only its own device's push
-target, never another device's. Every other chat route stays inside chat. A device holds one credential at a time;
-revoking it ends it; signing out ends this browser's chat credential too, and
-signing someone else in on the browser ends one that isn't theirs. Any
-session tied to a chat device — `chat`, `device`, or a browser chat session
-from before `chat` — reaches chat alone, by its record, however it is
-presented: outside `/api/chat/` it is no one, so no operator route ever
-accepts it. Before a device is written, the request's budgets are checked;
-a person holds at most 20 live chat devices, and one registration carries at
-most 100 key packages.
+Those are the only sessions fog hands out. Older releases also minted
+sessions for devices: a native client's bearer token (`device`) and a
+browser's device cookie, `fog_chat` or `__Host-fog_chat` (`chat`,
+`chat-host`). fog no longer does. Any such session, or any session tied to a
+device, is no one wherever and however it is presented, and the ones left in
+the table are deleted.
+
+Only the sign-in endpoints mint a browser session; a bearer mints and binds
+nothing. Where the person's alerts go — their ntfy topic, their push
+subscriptions, their quiet hours — is the browser's own session's to change
+(docs/notify-contract.md); moving the ntfy topic or turning push off takes
+that session proven within 10 minutes (`409 reauth_required` for a stale
+one).
 
 No session of any kind is accepted from an app container's network (this
 host's Docker bridges), and no one is signed in from there: password, passkey
@@ -341,7 +327,7 @@ Deleting a person writes, in the same statement, a `scim_departures` row for
 every SCIM app that was told they were active or saw them sign in. Each reconcile
 sends those `active: false` first and deletes the row only once the app has
 heard, so a removal survives an unreachable app and a restart. A client whose
-reconcile has failed for an hour is in the Inbox ("Manor hasn't heard who may use
+reconcile has failed for an hour is in the Inbox ("Stream hasn't heard who may use
 it", `scim_health`), and the notice goes when it next succeeds.
 
 ## The gate
@@ -420,9 +406,9 @@ grants nothing.
 
 **Directory.** `people.directory` ([federation](federation-contract.md)) is
 granted by default at pairing, with `{"people": "members" | ["handle", …]}`. A
-peer learns address, handle, display name and fog role, with identity keys and
-devices only under a `chat` grant. Guests, bots and suspended people are never
-advertised, and the type has no field for email.
+peer learns address, handle, display name and fog role, and nothing else: no
+keys, no devices. Guests, bots and suspended people are never advertised, and
+the type has no field for email.
 
 **Both operators consent.** The home grants `people.visit` (same config,
 requires `people.directory`); the person must be an active operator or member
@@ -464,21 +450,19 @@ latest with the hourly prune.
 
 ## One person
 
-A person is one `people` row, and one fog session is what chat's web client runs
-on and what authorize reads. Apps that declare the contract read `GET
+A person is one `people` row, and one fog session is what authorize reads.
+Apps that declare the contract read `GET
 /app/v1/people` and `/app/v1/people/{address}` with `FOG_API_TOKEN`: `{address,
-handle, displayName, home: {instance, name, ours}, status, email?, chat?, pages}`.
+handle, displayName, home: {instance, name, ours}, status, email?, pages,
+actions}`.
 
 Guests and bots are left out; suspended people stay, marked. `email` needs the
 scope. A peer's people appear only for apps that also declare `fog-connect/1`,
 under that peer's instance. `PUT /app/v1/person-pages {address, url, label}` says
-where a person lives in the app (https on its own hosts; empty `url` removes), and
-chat shows "Open in …". `chat` is `https://fog.<domain>/chat/with/<address>`, the
-rooms the viewer shares with them, so the app never learns who talks to whom.
-
-ID tokens carry no chat key material, an app-facing token is never accepted on a
-chat endpoint, and signing in never registers a chat device. Chat still emits
-`fog:<instance>/<handle>` addresses; fog resolves a handle or a ULID there.
+where a person lives in the app (https on its own hosts; empty `url` removes), so
+other apps can link to it.
+`actions` is what the household's other apps do with the person — `{app, label,
+url}` from each one's fog-shell/1 `person` block (docs/shell-contract.md).
 
 ## Device sign-in
 
@@ -523,7 +507,9 @@ state, so a failed check never reopens sign-in, is the adopter's job.
 `Linker.resolve` is pure, and **never links by email**. In order: `:sign_in`
 (`(iss, sub)` is linked; `:refuse` if visitor and account disagree); `:visit` (a
 visitor with no account: `visit!`, or refused); `:adopt` (SCIM made an account with
-this `externalId`); `:bootstrap` (no accounts, and the role is the app's admin: the
+this `externalId`); `:carry` (a `fog_previous_sub` is linked to a household
+account: `carry!(account, identity, from:)` moves the link, else `link!` adds the
+new pair); `:bootstrap` (no accounts, and the role is the app's admin: the
 setup wizard, on fog); `:link` (accounts exist: `/auth/link#pending=…` proves one
 or starts fresh, in the same browser, by `__Host-fog_link`); `:provision`.
 
@@ -543,9 +529,8 @@ held to `clients/fog-client/test/vectors/signin.json`.
   changes*: sign-ins, passwords, passkeys and sessions, newest first. Adding a
   passkey or a first password, or removing either, takes a browser's own session
   proven within 10 minutes (a sign-in, joining, or `/confirm`, which the page
-  sends the person through: `409 reauth_required`). A chat device's session,
-  and any session not presented as fog's cookie, can't change credentials at
-  all; changing a password takes the current one. The same holds for the
+  sends the person through: `409 reauth_required`). A session not presented
+  as fog's cookie can't change credentials at all; changing a password takes the current one. The same holds for the
   operator acting on someone else: *Set password* and *Reset identity* under
   Settings › People take the operator's own browser session, freshly proven.
   The operator's own account changes only here, never through those.
@@ -622,8 +607,7 @@ Guarantees:
   address, at ten times one address's budget.
 - **Strangers fill only strangers' room.** A caller fog knows only by its
   address — a sign-in attempt, a passkey ceremony, a made-up token at
-  userinfo, a wrong client secret, a signed-out authorize, a visit start, a
-  chat webhook with a wrong token, MCP, WebDAV, share links, pairing and
+  userinfo, a wrong client secret, a signed-out authorize, a visit start, MCP, WebDAV, share links, pairing and
   restore — is limited in a limiter of addresses alone (an IPv6 address
   counts as its /64), apart from every limiter keyed by something fog checked
   (an account, a person, an app, a registered client, a live token's client, a
@@ -685,13 +669,13 @@ Guarantees:
   browser silently: the home asks first.
 - **A person hears of changes to their sign-in**: sign-ins, passwords, passkeys,
   revoked sessions and identity resets are told to them through the channels
-  they set for chat (Web Push, their ntfy topic) and listed under Settings › Your
+  they set in fog (Web Push, their ntfy topic; docs/notify-contract.md) and listed under Settings › Your
   sign-in. Any audited change of those kinds does both (`auditAs`).
 
 Accepted:
 
 - **The operator can act as anyone in an app**, as any identity provider's admin
-  can, but not in chat. The person is told of each credential change the
+  can. The person is told of each credential change the
   operator makes.
 - **Login CSRF on fog itself**: the form relies on same-origin, the Origin and
   `Sec-Fetch-Site` checks on `/api/` and `SameSite=Lax`.
@@ -732,7 +716,8 @@ Known gaps:
 - **A failed sign-in can say a handle exists.** Once the shared bucket for
   handles no one holds is spent, a guess at one answers `429` where a guess at
   a real handle with budget left answers `401`. Each such probe costs the
-  prober's address budget. Handles are not secrets: they are chat addresses.
+  prober's address budget. Handles are not secrets: they are in every person's
+  address.
 - **A plant that replaces fog's cookie outright.** On an http setup or a bare
   address, something sharing the host can overwrite fog's own `fog_session`
   and `fog_browser` at `/` with a session of its own signed in from the same
@@ -752,4 +737,4 @@ Known gaps:
 - One-click Inbox approval of access requests.
 - Signing with anything but ES256; guests signing in; public clients, DPoP,
   refresh tokens; pictures in claims; a people-changed event; a break-glass link
-  in fog-client; chat emitting the person ULID form.
+  in fog-client.

@@ -10,7 +10,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -443,7 +442,7 @@ func (s *Server) feedbackFromPath(w http.ResponseWriter, r *http.Request) (*stor
 	if err == nil {
 		if f, ferr := s.store.FeedbackByID(id); ferr == nil {
 			return f, true
-		} else if !errors.Is(ferr, sql.ErrNoRows) {
+		} else if !errors.Is(ferr, store.ErrNotFound) {
 			writeError(w, ferr)
 			return nil, false
 		}
@@ -606,7 +605,7 @@ func (s *Server) handleDeleteFeedback(w http.ResponseWriter, r *http.Request) {
 // retry of one already stored) or refused with the reason — and the answer
 // is signed, because the sender settles its deliveries on it for good.
 func (s *Server) handleFedFeedback(w http.ResponseWriter, r *http.Request) {
-	peer, body, ok := s.fedAuthed(w, r, 8<<20)
+	peer, body, ok := s.fedAuthed(w, r, maxFedFeedbackBody)
 	if !ok {
 		return
 	}

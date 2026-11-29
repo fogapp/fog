@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"gitea.lan/matthew/fog/internal/appevents"
 	"io"
 	"log/slog"
 	"net"
@@ -15,11 +14,14 @@ import (
 	"syscall"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/appevents"
+	"gitea.lan/matthew/fog/internal/connectivity"
+	"gitea.lan/matthew/fog/internal/homedns"
+	"gitea.lan/matthew/fog/internal/push"
+
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/bootmark"
-	"gitea.lan/matthew/fog/internal/chat"
-	"gitea.lan/matthew/fog/internal/compute"
 	"gitea.lan/matthew/fog/internal/config"
 	"gitea.lan/matthew/fog/internal/dnssync"
 	"gitea.lan/matthew/fog/internal/dockerx"
@@ -80,27 +82,31 @@ type daemon struct {
 	jan      *janitor.Janitor
 	sampler  *metrics.Sampler
 
+	// conn is the one judge of whether the Internet can be reached
+	// (internal/connectivity); everything that needs it asks here.
+	conn *connectivity.Monitor
+
 	// Networking.
 	tun    *tunnel.Manager
 	vpnMgr *vpn.Manager
 	fwd    *portfwd.Forwarder
 	nasMgr *nas.Manager
 	dns    *dnssync.Keeper
+	// home is the DNS server fog runs for the house (internal/homedns).
+	home *homedns.Server
 
-	// Federation and chat.
+	// push reaches a person where they asked to be reached.
+	push *push.Sender
+
+	// Federation.
 	fedSvc      *fed.Service
 	flareFwd    *flare.Forwarder
 	feedbackFwd *feedback.Forwarder
-	chatSvc     *chat.Service
 
 	// Files and offsite.
 	fm   *files.Manager
 	ffed *filesfed.Service
 	off  *offsite.Manager
-	// comp is the machines that lend fog their hardware.
-	comp *compute.Service
-	// relay is fogd as each pool's transcoder to the apps.
-	relay *compute.Relay
 
 	iss        *issues.Scanner
 	pgUpgrader *pg.Upgrader
@@ -156,6 +162,8 @@ const usage = `usage:
 // run is fogd from boot to exit; it returns the process exit code. Its own
 // defers run before main exits, whatever the code.
 func run() int {
+	// A soft heap target unless GOMEMLIMIT names one (memlimit.go).
+	setMemLimit()
 	// Stdout stays the record (journald keeps it); the ring beside it is the
 	// short tail a feedback report attaches, and Glass, once connected, gets
 	// the lines at its log_level.
@@ -200,10 +208,11 @@ func run() int {
 	d.wireIssues()
 	d.wireHooks()
 	d.wirePGUpgrader()
-	d.chatSvc = server.NewChatService(d.cfg, d.st, d.fedSvc, d.log)
 	d.wireHTTP()
 
 	listenErr := d.serve()
+	// Go's profiler, on loopback only and only when FOG_PPROF asks (pprof.go).
+	d.servePprof()
 	d.startRuntime()
 	d.startFederation()
 	d.startBackups()

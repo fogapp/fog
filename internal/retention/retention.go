@@ -2,9 +2,7 @@
 // when. Each table's rule used to live beside whichever loop happened to
 // run it — main's daily block, Flare's own loop, an hourly closure, the
 // tail of the issues scan — so a table nobody had written a loop for
-// (consumed key packages, the bot's mirror marks) simply grew forever. A
-// new rule is now one entry in Store, or in Chat for the one pass that
-// needs more than the store.
+// simply grew forever. A new rule is now one entry in Store.
 package retention
 
 import (
@@ -38,31 +36,44 @@ const (
 	// log. Older rows stay as cheap history with the log emptied.
 	deployKeep    = 50
 	deployLogKeep = 10
+	// The deploys behind each app's newest versions keep their rows and
+	// logs past both limits: the Updates tab lists those versions with the
+	// output of the deploy that put them live. Ten covers the five it shows
+	// with room for a redeploy-heavy week pushing them down.
+	versionLogKeep = 10
 	// Revisions per app kept regardless of references. 200 covers the
 	// 50-row history view and the 200 specs backupsEnabledAt walks;
 	// anything a kept deploy, a version row or current_rev names survives
 	// beyond it.
 	revisionKeep = 200
+	// Version rows per app: the rollback list's history, as deep as the
+	// revisions it names. A version row holds its revision back, so a
+	// deeper version history would only keep revisions past revisionKeep.
+	versionKeep = revisionKeep
 	// Flare: events (payloads) age out; groups stay much longer — the
 	// counters and first/last-seen history are cheap and answer "has this
 	// ever happened before". Open groups are never pruned at all.
 	errorEventRetention = 90 * 24 * time.Hour
 	errorGroupRetention = 365 * 24 * time.Hour
-	// A consumed MLS key package is never offered again; a month covers
-	// any welcome still in flight that names it.
-	keyPackageRetention = 30 * 24 * time.Hour
 	// The event stream is a delivery queue, not a history: a week covers a
 	// consumer that was down over a long weekend.
 	appEventRetention = 7 * 24 * time.Hour
-	// An accepted chat invite has done its job; the membership is the
-	// record. A month leaves it visible while anyone might ask about it.
-	chatInviteRetention = 30 * 24 * time.Hour
 	// Resolved Inbox issues are history, useful for a while (did this
 	// happen last month too?), then dead weight.
 	resolvedIssueRetention = 90 * 24 * time.Hour
-	// Compute activity is for seeing how machines are doing lately; a
-	// month answers "has this been failing since the update?".
-	computeActivityRetention = 30 * 24 * time.Hour
+	// A dismissed notice is done with, and nothing lists it again; a
+	// month keeps it to hand for anyone asking what a recent one said.
+	dismissedNoticeRetention = 30 * 24 * time.Hour
+	// A closed maintenance case keeps its transcript and plan for half a
+	// year, like the audit trail that names it.
+	closedCaseRetention = 180 * 24 * time.Hour
+	// A year of "when was the Internet down" answers whether the line is
+	// getting worse, and is a few rows.
+	outageRetention = 365 * 24 * time.Hour
+	// Free pages one compaction hands back: 16 MiB at SQLite's 4 KiB page,
+	// a pass of tens of milliseconds on the writer. A big prune's free
+	// space goes back over a few hours, and is reused meanwhile.
+	compactPages = 4096
 )
 
 func cutoff(now time.Time, age time.Duration) string {
@@ -77,14 +88,15 @@ func Store(st *store.Store) []Job {
 		{"audit", day, func(now time.Time) (int64, error) {
 			return st.PruneAudit(cutoff(now, auditRetention))
 		}},
-		// One job, in order: revisions only the trimmed deploys named can
-		// go in the same pass as those deploys.
+		// One job, in order: revisions only the trimmed deploys and version
+		// rows named can go in the same pass as those rows.
 		{"deploy history", day, func(time.Time) (int64, error) {
 			var total int64
 			for _, step := range []func() (int64, error){
-				func() (int64, error) { return st.PruneDeploys(deployKeep) },
+				func() (int64, error) { return st.PruneDeploys(deployKeep, versionLogKeep) },
+				func() (int64, error) { return st.PruneAppVersions(versionKeep) },
 				func() (int64, error) { return st.PruneRevisions(revisionKeep) },
-				func() (int64, error) { return st.ClearOldDeployLogs(deployLogKeep) },
+				func() (int64, error) { return st.ClearOldDeployLogs(deployLogKeep, versionLogKeep) },
 			} {
 				n, err := step()
 				total += n
@@ -99,12 +111,6 @@ func Store(st *store.Store) []Job {
 		}},
 		{"error groups", day, func(now time.Time) (int64, error) {
 			return st.PruneStaleErrorGroups(cutoff(now, errorGroupRetention))
-		}},
-		{"key packages", day, func(now time.Time) (int64, error) {
-			return st.PruneKeyPackages(cutoff(now, keyPackageRetention))
-		}},
-		{"bot mirror marks", day, func(time.Time) (int64, error) {
-			return st.PruneChatBotSeen()
 		}},
 		{"app events", time.Hour, func(now time.Time) (int64, error) {
 			return st.PruneAppEvents(cutoff(now, appEventRetention))
@@ -124,33 +130,27 @@ func Store(st *store.Store) []Job {
 		{"visits", time.Hour, func(time.Time) (int64, error) {
 			return st.PruneVisits()
 		}},
-		{"disappearing chat messages", time.Hour, func(time.Time) (int64, error) {
-			return st.PruneExpiredChatEvents()
-		}},
-		{"chat invites", time.Hour, func(now time.Time) (int64, error) {
-			return st.PruneChatInvites(cutoff(now, chatInviteRetention))
-		}},
-		{"compute activity", time.Hour, func(now time.Time) (int64, error) {
-			return st.PruneComputeActivity(cutoff(now, computeActivityRetention))
-		}},
 		// Hourly, as when it rode along at the end of each issues scan.
 		{"resolved issues", time.Hour, func(now time.Time) (int64, error) {
 			return st.PruneResolvedIssues(cutoff(now, resolvedIssueRetention))
 		}},
+		{"dismissed notices", day, func(now time.Time) (int64, error) {
+			return st.PruneDismissedNotices(cutoff(now, dismissedNoticeRetention))
+		}},
+		{"outages", day, func(now time.Time) (int64, error) {
+			return st.PruneOutages(cutoff(now, outageRetention))
+		}},
+		{"closed maintenance cases", day, func(now time.Time) (int64, error) {
+			return st.PruneClosedCases(cutoff(now, closedCaseRetention))
+		}},
+		// Not a table but the file under them all: a deleted row's pages
+		// stay in fog.db, and a WAL at its high-water mark, until handed
+		// back. Hourly, with the hourly jobs, so what they free goes
+		// back the same hour; its count is pages, not rows.
+		{"compact", time.Hour, func(time.Time) (int64, error) {
+			return st.Compact(context.Background(), compactPages)
+		}},
 	}
-}
-
-// RoomHistory is chat's per-room retention (chat.Service.PruneHistory).
-// Each room's policy sets how long it keeps history, and attachment files
-// on disk go with their messages, so the pass belongs to the chat service
-// rather than to a store query.
-type RoomHistory interface {
-	PruneHistory(now time.Time) (int64, error)
-}
-
-// Chat is the chat service's retention rule.
-func Chat(c RoomHistory) []Job {
-	return []Job{{"chat room history", time.Hour, c.PruneHistory}}
 }
 
 // Run runs every job on its own schedule until ctx ends, and returns once

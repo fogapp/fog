@@ -220,3 +220,35 @@ func mustSlim(t *testing.T, s *Store, tid int64) []OffsiteCopy {
 	}
 	return cs
 }
+
+// Hiding a copy drops its document — a legacy Files manifest is tens of MB
+// that every recovery kit would carry until the row is pruned — and keeps
+// the summary and the rest of the row.
+func TestHidingAnOffsiteCopyDropsItsDoc(t *testing.T) {
+	t.Parallel()
+
+	s := testStore(t)
+	tid, err := s.CreateOffsiteTarget(OffsiteTarget{Name: "a", Endpoint: "https://a", Bucket: "a", LockerID: "la"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := OffsiteCopy{TargetID: tid, Kind: "files-snapshot", Subject: "1", Key: "k1", State: "stored",
+		Doc: `{"files":[{"path":"a"}]}`, Summary: `{"stamp":"s1"}`, Bytes: 10}
+	if err := s.UpsertOffsiteCopy(c); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.OffsiteCopy(tid, c.Kind, c.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOffsiteCopyState(got.ID, OffsiteHidden); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.OffsiteCopy(tid, c.Kind, c.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != OffsiteHidden || got.HiddenAt == "" || got.Doc != "" || got.Summary != c.Summary || got.Bytes != c.Bytes {
+		t.Errorf("hidden copy = state %q hidden_at %q doc %q summary %q bytes %d", got.State, got.HiddenAt, got.Doc, got.Summary, got.Bytes)
+	}
+}

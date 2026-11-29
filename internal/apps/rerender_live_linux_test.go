@@ -95,7 +95,7 @@ func TestLiveUpgradeReappliesTheRulesToRunningApps(t *testing.T) {
 	rev, _ := st.CreateRevision(a.ID, string(b), "", "t")
 	st.SetAppCurrentRev(a.ID, rev.Rev)
 	st.SetAppDesiredState(a.ID, "running")
-	st.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t")
+	st.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t", 0)
 
 	// The render an older fog wrote: capabilities kept, the raw path bound.
 	dir := m.AppDir(name)
@@ -236,7 +236,7 @@ func TestLivePlantedLinkIsNotRevived(t *testing.T) {
 	rev, _ := e.Store.CreateRevision(a.ID, string(b), "", "t")
 	e.Store.SetAppCurrentRev(a.ID, rev.Rev)
 	e.Store.SetAppDesiredState(a.ID, "running")
-	e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t")
+	e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t", 0)
 
 	// The old render, and the swap under it.
 	dir := m.AppDir(name)
@@ -393,7 +393,7 @@ func TestLiveSlowShareAtBootWaitsThenStarts(t *testing.T) {
 	rev, _ := e.Store.CreateRevision(a.ID, string(b), "", "t")
 	e.Store.SetAppCurrentRev(a.ID, rev.Rev)
 	e.Store.SetAppDesiredState(a.ID, "running")
-	e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t")
+	e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t", 0)
 
 	// Running under an older render; then the power cut: the host goes
 	// down, and comes back before the NAS.
@@ -497,7 +497,7 @@ func TestLiveRootPlantedLinkIsRefused(t *testing.T) {
 		rev, _ := e.Store.CreateRevision(a.ID, string(b), "", "t")
 		e.Store.SetAppCurrentRev(a.ID, rev.Rev)
 		e.Store.SetAppDesiredState(a.ID, "running")
-		e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t")
+		e.Store.RecordAppVersion(a.ID, "image", "sha256:x", liveNetImage, rev.Rev, "t", 0)
 		if err := e.ApproveSpec(name, spec, "admin"); err != nil {
 			t.Fatal(err)
 		}
@@ -578,7 +578,7 @@ func TestLiveImageLabelCannotDodgeTheDisarm(t *testing.T) {
 		rev, _ := e.Store.CreateRevision(a.ID, string(b), "", "t")
 		e.Store.SetAppCurrentRev(a.ID, rev.Rev)
 		e.Store.SetAppDesiredState(a.ID, "running")
-		e.Store.RecordAppVersion(a.ID, "image", "sha256:x", img, rev.Rev, "t")
+		e.Store.RecordAppVersion(a.ID, "image", "sha256:x", img, rev.Rev, "t", 0)
 	}
 	// An older render of one, by hand: no fog.rules of its own.
 	os.MkdirAll(m.AppDir(old), 0o755)

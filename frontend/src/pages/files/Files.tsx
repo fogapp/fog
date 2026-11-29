@@ -11,7 +11,7 @@ import { ApiError, type FileNode, type FileSnapshot, type FilesConflict, type Fi
 import { LoadError, Loading, errorText } from "../../components/Async";
 import { DRIVE_GUTTER } from "./gutter";
 import ContextMenu from "../../components/ContextMenu";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatDateTime } from "../../lib/format";
 import { filesRelFromPath, paths } from "../../lib/paths";
 import { APPS_DIR, CONTENT_DIR } from "../../lib/volumePlacement";
 import { rawUrl, zipUrl } from "../../lib/useFiles";
@@ -24,7 +24,7 @@ import EntryList from "./EntryList";
 import JobsTray from "./JobsTray";
 import QuickLook from "./QuickLook";
 import SharedView from "./SharedView";
-import Toast, { type ToastState } from "./Toast";
+import { notify } from "../../lib/toast";
 import UploadTray from "./UploadTray";
 import PeerShareComposer from "../../components/files/PeerShareComposer";
 import { useSelection } from "./useSelection";
@@ -91,7 +91,6 @@ export default function Files() {
   const [ql, setQl] = useState<number | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<Clipboard | null>(null);
-  const [toast, setToast] = useState<ToastState | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; node: FileNode | null } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const [sharing, setSharing] = useState<string | null>(null);
@@ -101,7 +100,7 @@ export default function Files() {
     setMenu(null);
   }, [rel, searching]);
 
-  const fail = useCallback((e: unknown, what: string) => setToast({ message: errorText(e, what), tone: "error" }), []);
+  const fail = useCallback((e: unknown, what: string) => notify({ message: errorText(e, what), tone: "error" }), []);
 
   // ---- pins ----
   const pins = useFilePins();
@@ -111,7 +110,7 @@ export default function Files() {
     const name = path.slice(path.lastIndexOf("/") + 1);
     try {
       await (on ? pin : unpin).mutateAsync(path);
-      setToast({ message: on ? `Pinned “${displayName(name)}” to the sidebar` : `Unpinned “${displayName(name)}”` });
+      notify({ message: on ? `Pinned “${displayName(name)}” to the sidebar` : `Unpinned “${displayName(name)}”` });
     } catch (e) {
       fail(e, on ? "Could not pin" : "Could not unpin");
     }
@@ -194,7 +193,7 @@ export default function Files() {
       try {
         const items = await act.trash(ps);
         const label = items.length === 1 ? `“${displayName(items[0].name)}”` : `${items.length} items`;
-        setToast({
+        notify({
           message: `Moved ${label} to the Trash`,
           undo: () => act.putBack(items.map((it) => it.id)).catch((e) => fail(e, "Could not put it back")),
         });
@@ -212,12 +211,12 @@ export default function Files() {
       try {
         if (verb === "move") {
           const res = await act.move(ps, to, policy);
-          if (res.job) setToast({ message: `Moving ${res.job.label.replace(/^Move /, "")} across filesystems…` });
+          if (res.job) notify({ message: `Moving ${res.job.label.replace(/^Move /, "")} across filesystems…` });
         } else if (verb === "copy") {
           await act.copy(ps, to, policy);
         } else if (at) {
           await act.restore(at, ps, undefined, policy);
-          setToast({ message: `Restoring ${ps.length === 1 ? "“" + ps[0].slice(ps[0].lastIndexOf("/") + 1) + "”" : ps.length + " items"} to where ${ps.length === 1 ? "it" : "they"} lived…` });
+          notify({ message: `Restoring ${ps.length === 1 ? "“" + ps[0].slice(ps[0].lastIndexOf("/") + 1) + "”" : ps.length + " items"} to where ${ps.length === 1 ? "it" : "they"} lived…` });
         }
       } catch (e) {
         const c = conflictOf(e);
@@ -232,7 +231,7 @@ export default function Files() {
     async (n: FileNode, keep: boolean) => {
       try {
         await act.setKept(n.path, keep);
-        setToast({ message: keep ? `“${displayName(n.name)}” stays on this box — it leaves every share` : `“${displayName(n.name)}” may be shared again` });
+        notify({ message: keep ? `“${displayName(n.name)}” stays on this box — it leaves every share` : `“${displayName(n.name)}” may be shared again` });
       } catch (e) {
         fail(e, "Could not change that");
       }
@@ -243,9 +242,9 @@ export default function Files() {
   const toggleOffline = useCallback(
     async (n: FileNode, keep: boolean) => {
       try {
-        setToast({ message: keep ? `Fetching “${displayName(n.name)}” from ${n.peer?.peer ?? "the peer"}…` : `Freeing “${displayName(n.name)}”…` });
+        notify({ message: keep ? `Fetching “${displayName(n.name)}” from ${n.peer?.peer ?? "the peer"}…` : `Freeing “${displayName(n.name)}”…` });
         await act.setOffline(n.path, keep);
-        setToast({ message: keep ? `“${displayName(n.name)}” is kept offline on this box` : `“${displayName(n.name)}” is online-only again` });
+        notify({ message: keep ? `“${displayName(n.name)}” is kept offline on this box` : `“${displayName(n.name)}” is online-only again` });
       } catch (e) {
         fail(e, keep ? "Could not fetch that" : "Could not free that");
       }
@@ -261,7 +260,7 @@ export default function Files() {
       setRejectArmed(null);
       try {
         await act.reject(n.path);
-        setToast({ message: n.peer?.stub ? `Removed “${displayName(n.name)}”` : `Rejected “${displayName(n.name)}” — ${n.peer?.peer ?? "the peer"} keeps their own` });
+        notify({ message: n.peer?.stub ? `Removed “${displayName(n.name)}”` : `Rejected “${displayName(n.name)}” — ${n.peer?.peer ?? "the peer"} keeps their own` });
       } catch (e) {
         fail(e, "Could not reject that");
       }
@@ -280,7 +279,7 @@ export default function Files() {
     async (n: FileNode, excluded: boolean) => {
       try {
         await act.setExcluded(n.path, excluded);
-        setToast({ message: excluded ? `“${displayName(n.name)}” will be left out of backups` : `“${displayName(n.name)}” is backed up again` });
+        notify({ message: excluded ? `“${displayName(n.name)}” will be left out of backups` : `“${displayName(n.name)}” is backed up again` });
       } catch (e) {
         fail(e, "Could not change the backup setting");
       }
@@ -295,7 +294,7 @@ export default function Files() {
   const snapshotNow = useCallback(async () => {
     try {
       await act.snapshotNow();
-      setToast({ message: "Snapshot started — watch the tray." });
+      notify({ message: "Snapshot started — watch the tray." });
     } catch (e) {
       fail(e, "Could not start a snapshot");
     }
@@ -409,7 +408,7 @@ export default function Files() {
         <div className={`flex flex-wrap items-center gap-3 border-b border-warn/30 bg-warn/10 py-2 text-xs text-warn ${DRIVE_GUTTER}`}>
           <span>
             ⏱ Viewing Drive as of{" "}
-            <strong>{snapshot ? new Date(snapshot.createdAt).toLocaleString() : `snapshot ${at}`}</strong> — read only.
+            <strong>{snapshot ? formatDateTime(snapshot.createdAt) : `snapshot ${at}`}</strong> — read only.
             {snapshot?.mode === "mirror" && " This is the rolling mirror, not a dated snapshot."}
           </span>
           <span className="ml-auto flex gap-2">
@@ -559,7 +558,6 @@ export default function Files() {
         />
       )}
       {sharing !== null && <PeerShareComposer path={sharing} onClose={() => setSharing(null)} />}
-      <Toast toast={toast} onDone={() => setToast(null)} />
       <UploadTray />
       <JobsTray />
     </div>

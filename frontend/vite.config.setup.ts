@@ -6,7 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 
 // The files the wizard takes from the dashboard's public/: the icons
 // setup/index.html links and the mark Logo masks. The rest of public/ — the
-// chat service worker, store logos, PWA images, fonts the CSS already
+// push service worker, store logos, PWA images, fonts the CSS already
 // bundles — has no business in the fog-setup binary, so the directory is
 // not the wizard's publicDir; these are served in dev and emitted at build.
 const SETUP_PUBLIC: Record<string, string> = {

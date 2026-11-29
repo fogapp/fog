@@ -143,3 +143,35 @@ func TestRawFileUploadSendsSectionsWithoutSpooling(t *testing.T) {
 		t.Fatalf("multipart uploads: %d", fake.Calls("create-multipart"))
 	}
 }
+
+// A part staged in memory sits in a pooled buffer of exactly memPartMax:
+// its bytes and digests are what was read, and a released part reads no
+// more (its buffer may already be staging the next part).
+func TestStagePartUsesFixedPooledBuffers(t *testing.T) {
+	orig := memPartMax
+	memPartMax = 64 << 10
+	t.Cleanup(func() { memPartMax = orig })
+	for _, n := range []int{0, 1, 5000, 64<<10 - 1} {
+		data := make([]byte, n)
+		rand.Read(data)
+		p, err := stagePart(bytes.NewReader(data), t.TempDir())
+		if err != nil {
+			t.Fatalf("n=%d: %v", n, err)
+		}
+		if p.mem == nil || p.spool != nil {
+			t.Fatalf("n=%d: not staged in memory", n)
+		}
+		if c := cap(*p.mem.buf); c != int(memPartMax) {
+			t.Fatalf("n=%d: buffer cap %d, want %d", n, c, memPartMax)
+		}
+		got, err := io.ReadAll(p.r)
+		if err != nil || !bytes.Equal(got, data) || p.n != int64(n) || p.d.SHA256 != fileSHA(data) {
+			t.Fatalf("n=%d: staged %d bytes (%v), digest %s", n, len(got), err, p.d.SHA256)
+		}
+		r := p.r
+		p.release()
+		if _, err := r.Read(make([]byte, 1)); err != errPartReleased {
+			t.Fatalf("n=%d: read after release: %v", n, err)
+		}
+	}
+}

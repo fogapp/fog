@@ -525,6 +525,20 @@ func PlanWires(st *store.Store) ([]Wire, error) {
 	return planNetworks(specs, widgets).wires, nil
 }
 
+// PlanWiresWith answers the wires PlanWires would, and the wires a sealed app
+// asks for that are refused ("consumer → provider"), as they would be with
+// override's specs standing in for the apps it names: a config change's
+// wires before it is made. An override for an app never deployed counts as
+// deployed.
+func PlanWiresWith(st *store.Store, override map[string]*AppSpec) ([]Wire, []string, error) {
+	specs, widgets, err := deployedSpecsFrom(st, override)
+	if err != nil {
+		return nil, nil, err
+	}
+	p := planNetworks(specs, widgets)
+	return p.wires, p.refused, nil
+}
+
 // prepareNetworks makes the networks a deploy of name at spec joins, and
 // puts fog's proxy and (if it needs one) Postgres on the app's own network
 // before anything of the app's starts — its release command may migrate.

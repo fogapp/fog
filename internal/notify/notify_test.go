@@ -4,18 +4,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
+	"sync"
 	"time"
 
-	"gitea.lan/matthew/fog/internal/appevents"
-	"gitea.lan/matthew/fog/internal/store/storetest"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"gitea.lan/matthew/fog/internal/appevents"
+	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
 // send's status handling: only 2xx is success. A 4xx (wrong topic, auth
@@ -223,5 +226,72 @@ func TestValidServer(t *testing.T) {
 		if got := ValidServer(v) == nil; got != ok {
 			t.Errorf("ValidServer(%q) ok=%v, want %v", v, got, ok)
 		}
+	}
+}
+
+// An alert raised while the Internet is down is held, not tried and
+// dropped; when it is back the held alerts go out after one summary,
+// oldest first. Good news from during the outage is let go.
+func TestAlertsAreHeldThroughAnOutage(t *testing.T) {
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, r.Header.Get("Title")+" | "+string(body))
+		mu.Unlock()
+	}))
+	defer srv.Close()
+	st.SetSetting(SettingNtfyServer, srv.URL)
+	st.SetSetting(SettingNtfyTopic, "ops")
+
+	offline := true
+	n := &Notifier{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Unreachable: func(target string) bool { return offline && target == srv.URL }}
+
+	n.Send("Backup failures", "notes: disk full", false)
+	n.Send("Backups complete", "snapshots taken: wiki", true)
+	n.Send("Deploy failed: wiki", "exit 1", false)
+	if err := n.SendNow(context.Background(), "Test", "hello", true); !errors.Is(err, ErrOffline) {
+		t.Fatalf("SendNow while offline: %v", err)
+	}
+	held, _ := st.HeldAlerts()
+	if len(held) != 2 || held[0].Title != "Backup failures" || held[1].Title != "Deploy failed: wiki" {
+		t.Fatalf("held: %+v", held)
+	}
+	if len(got) != 0 {
+		t.Fatalf("something was sent while offline: %v", got)
+	}
+
+	offline = false
+	sent, err := n.Flush(context.Background(), func(k int) (string, string) {
+		return "The Internet is back", fmt.Sprintf("%d alerts were raised meanwhile", k)
+	})
+	if err != nil || sent != 2 {
+		t.Fatalf("Flush: sent %d, %v", sent, err)
+	}
+	if len(got) != 3 || !strings.HasPrefix(got[0], "The Internet is back | 2 alerts") ||
+		!strings.HasPrefix(got[1], "Backup failures | Raised ") || !strings.HasSuffix(got[1], "notes: disk full") ||
+		!strings.HasPrefix(got[2], "Deploy failed: wiki | ") {
+		t.Fatalf("pushed after the outage: %q", got)
+	}
+	if held, _ := st.HeldAlerts(); len(held) != 0 {
+		t.Fatalf("still held after the flush: %+v", held)
+	}
+
+	// The network failing mid-flush leaves the rest held.
+	st.HoldAlert("One", "1")
+	st.HoldAlert("Two", "2")
+	srv.Close()
+	if sent, err := n.Flush(context.Background(), nil); err == nil || sent != 0 {
+		t.Fatalf("Flush to a server that is gone: sent %d, %v", sent, err)
+	}
+	if held, _ := st.HeldAlerts(); len(held) != 2 {
+		t.Fatalf("alerts lost when the flush failed: %+v", held)
 	}
 }

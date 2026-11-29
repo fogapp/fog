@@ -22,6 +22,7 @@ import { useFilesStatus } from "../../lib/useFiles";
 import { SettingsPage } from "./Frame";
 import { useSettingsForm } from "./useSettingsForm";
 import { backupsStatusQuery } from "../../queries";
+import { DataTable } from "@/fog-ui/fog/data-table";
 
 export default function Backups() {
   return (
@@ -92,82 +93,94 @@ function StatusSection() {
       ) : phase === "empty" ? (
         <p className="text-sm text-ink-muted">No apps yet — Drive is the only thing to back up.</p>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-veil-edge bg-veil">
-          <table className="w-full text-left text-cell">
-            <thead>
-              <tr className="caps-label border-b border-hair-strong">
-                <th className="px-4 py-2.5 font-medium">App</th>
-                <th className="px-3 py-2.5 font-medium">Schedule</th>
-                <th className="px-3 py-2.5 font-medium">Last backup</th>
-                <th className="hidden px-3 py-2.5 font-medium md:table-cell">Size</th>
-                <th className="hidden px-3 py-2.5 font-medium md:table-cell">Mode</th>
-                <th className="hidden px-3 py-2.5 font-medium md:table-cell">Offsite</th>
-                <th className="px-3 py-2.5" />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => {
-                const busy = backup.isPending && backup.variables === r.app;
-                return (
-                  <tr key={r.app} className={`border-b border-divider last:border-0 ${r.stale ? "bg-warn/10" : ""}`}>
-                    <td className="px-4 py-2.5">
-                      <Link to={paths.app(r.app, "drive")} className="font-medium text-ink hover:underline">{r.app}</Link>
-                    </td>
-                    <td className="px-3 py-2.5 text-xs">
-                      {!r.enabled ? (
-                        <span className="text-ink-muted">off</span>
-                      ) : r.hourUTC === null ? (
-                        <span className="text-warn">enabled, no hour set</span>
-                      ) : (
-                        <span className="text-ink-muted">
-                          daily {String(r.hourUTC).padStart(2, "0")}:00 UTC
-                          {r.nextAt && <span className="text-ink-muted"> · next {timeUntil(r.nextAt)}</span>}
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-xs">
-                      {r.lastAt ? (
-                        <span className={r.stale ? "font-medium text-warn" : "text-ink-muted"}>
-                          {r.stale ? "⚠ " : ""}{timeAgo(r.lastAt)}
-                          {r.lastVerifiedAt && <span className="ml-1.5 rounded-full bg-accent/10 px-2 py-px text-[11px] font-medium text-accent">Verified</span>}
-                        </span>
-                      ) : r.stale ? (
-                        <span className="font-medium text-warn">⚠ never</span>
-                      ) : r.hourUTC !== null ? (
-                        // Scheduled but never run: the first backup is still
-                        // ahead of it, not overdue behind it.
-                        <span className="text-ink-muted">awaiting first</span>
-                      ) : (
-                        <span className="text-ink-muted">never</span>
-                      )}
-                    </td>
-                    <td className="hidden px-3 py-2.5 text-xs text-ink-muted md:table-cell">
-                      {r.lastSizeBytes ? formatBytes(r.lastSizeBytes) : "—"}
-                    </td>
-                    <td className="hidden px-3 py-2.5 text-xs text-ink-muted md:table-cell">{r.mode}</td>
-                    <td className="hidden px-3 py-2.5 text-xs md:table-cell">
-                      {!r.offsite ? (
-                        <span className="text-ink-faint">—</span>
-                      ) : r.offsite === "verified" ? (
-                        <span className="text-accent" title="Fetched back from the locker and test-restored">✓ verified</span>
-                      ) : r.offsite === "stored" ? (
-                        <span className="text-accent">✓ copied</span>
-                      ) : r.offsite === "uploading" ? (
-                        <span className="text-accent">↑ uploading</span>
-                      ) : (
-                        <span className="text-ink-muted">pending</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 text-right">
-                      <Button size="sm" onClick={() => backup.mutate(r.app)} disabled={backup.isPending}>
-                        {busy ? "Backing up…" : "Back up now"}
-                      </Button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
+          <DataTable
+            caption="Backup status"
+            rowKey={(r) => r.app}
+            rows={rows}
+            rowClassName={(r) => (r.stale ? "bg-warn/10" : undefined)}
+            tableClassName="text-cell"
+            columns={[
+              {
+                key: "app",
+                header: "App",
+                cell: (r) => <Link to={paths.app(r.app, "drive")} className="font-medium text-ink hover:underline">{r.app}</Link>,
+              },
+              {
+                key: "schedule",
+                header: "Schedule",
+                className: "text-xs",
+                cell: (r) =>
+                  !r.enabled ? (
+                    <span className="text-ink-muted">off</span>
+                  ) : r.hourUTC === null ? (
+                    <span className="text-warn">enabled, no hour set</span>
+                  ) : (
+                    <span className="text-ink-muted">
+                      daily {String(r.hourUTC).padStart(2, "0")}:00 UTC
+                      {r.nextAt && <span className="text-ink-muted"> · next {timeUntil(r.nextAt)}</span>}
+                    </span>
+                  ),
+              },
+              {
+                key: "last",
+                header: "Last backup",
+                className: "text-xs",
+                cell: (r) =>
+                  r.lastAt ? (
+                    <span className={r.stale ? "font-medium text-warn" : "text-ink-muted"}>
+                      {r.stale ? "⚠ " : ""}{timeAgo(r.lastAt)}
+                      {r.lastVerifiedAt && <span className="ml-1.5 rounded-full bg-accent/10 px-2 py-px text-[11px] font-medium text-accent">Verified</span>}
+                    </span>
+                  ) : r.stale ? (
+                    <span className="font-medium text-warn">⚠ never</span>
+                  ) : r.hourUTC !== null ? (
+                    // Scheduled but never run: the first backup is still
+                    // ahead of it, not overdue behind it.
+                    <span className="text-ink-muted">awaiting first</span>
+                  ) : (
+                    <span className="text-ink-muted">never</span>
+                  ),
+              },
+              {
+                key: "size",
+                header: "Size",
+                hideBelow: "2xl",
+                className: "text-xs text-ink-muted",
+                cell: (r) => (r.lastSizeBytes ? formatBytes(r.lastSizeBytes) : "—"),
+              },
+              { key: "mode", header: "Mode", hideBelow: "2xl", className: "text-xs text-ink-muted", cell: (r) => r.mode },
+              {
+                key: "offsite",
+                header: "Offsite",
+                hideBelow: "2xl",
+                className: "text-xs",
+                cell: (r) =>
+                  !r.offsite ? (
+                    <span className="text-ink-faint">—</span>
+                  ) : r.offsite === "verified" ? (
+                    <span className="text-accent" title="Fetched back from the locker and test-restored">✓ verified</span>
+                  ) : r.offsite === "stored" ? (
+                    <span className="text-accent">✓ copied</span>
+                  ) : r.offsite === "uploading" ? (
+                    <span className="text-accent">↑ uploading</span>
+                  ) : (
+                    <span className="text-ink-muted">pending</span>
+                  ),
+              },
+              {
+                key: "actions",
+                header: "",
+                srHeader: "Actions",
+                align: "right",
+                cell: (r) => (
+                  <Button size="sm" onClick={() => backup.mutate(r.app)} disabled={backup.isPending}>
+                    {backup.isPending && backup.variables === r.app ? "Backing up…" : "Back up now"}
+                  </Button>
+                ),
+              },
+            ]}
+          />
         </div>
       )}
       {status.isError && status.data && <StaleNote what="this table" />}

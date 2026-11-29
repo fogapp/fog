@@ -182,7 +182,8 @@ func TestDiscoveryClaimsAreWhatIsIssued(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	issued := map[string]bool{}
 	for _, visitor := range []bool{false, true} {
-		s := Subject{Address: "person:I/U", Home: "I", Handle: "kim", Name: "Kim", Email: "kim@example.com", Visitor: visitor}
+		s := Subject{Address: "person:I/U", Home: "I", Handle: "kim", Name: "Kim", Email: "kim@example.com", Visitor: visitor,
+			PreviousAddresses: []string{"person:OLD/U"}}
 		g := Grant{Request: AuthorizeRequest{ClientID: "stream", Scope: []string{"openid", "profile", "email", "roles"}, Nonce: "n"},
 			Role: "member", SID: "sid", AMR: []string{"pwd"}, ACR: ACRAny, AuthTime: now}
 		for k := range IDToken("https://fog.home.test", s, g, "at", now.Add(time.Hour), now) {
@@ -237,4 +238,27 @@ func FuzzParseAuthorize(f *testing.F) {
 			t.Fatal("accepted without PKCE or scope")
 		}
 	})
+}
+
+// TestPreviousSubjectsAreAPersons: the subs a person had before a renewal
+// ride in the ID token only, and never for a visitor, whose address is
+// their home's to change.
+func TestPreviousSubjectsAreAPersons(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	g := Grant{Request: AuthorizeRequest{ClientID: "stream", Scope: []string{"openid", "profile"}}, AuthTime: now}
+	kim := Subject{Address: "person:NEW/KIM", PreviousAddresses: []string{"person:OLD/KIM"}}
+	if got, _ := IDToken("https://fog.home.test", kim, g, "", now, now)[ClaimPreviousSubjects].([]string); len(got) != 1 || got[0] != "person:OLD/KIM" {
+		t.Fatalf("%s = %v", ClaimPreviousSubjects, got)
+	}
+	if _, ok := UserInfo(kim, g)[ClaimPreviousSubjects]; ok {
+		t.Fatal("userinfo carries previous subs")
+	}
+	dave := Subject{Address: "person:AWAY/DAVE", Visitor: true, PreviousAddresses: []string{"person:OLD/DAVE"}}
+	if _, ok := IDToken("https://fog.home.test", dave, g, "", now, now)[ClaimPreviousSubjects]; ok {
+		t.Fatal("a visitor's ID token claims a previous sub")
+	}
+	plain := Subject{Address: "person:NEW/KIM"}
+	if _, ok := IDToken("https://fog.home.test", plain, g, "", now, now)[ClaimPreviousSubjects]; ok {
+		t.Fatal("a fog never renewed claims a previous sub")
+	}
 }

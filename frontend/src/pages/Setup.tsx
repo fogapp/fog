@@ -4,8 +4,10 @@ import { post, postForm, put, type LockerPreview } from "../api";
 import DockerInstall from "../components/DockerInstall";
 import Field from "../components/Field";
 import Logo from "../components/Logo";
-import { errorText } from "../components/Async";
+import { ErrorLine } from "../components/Async";
+import { useAction } from "../lib/useAction";
 import { usePollUntilRestart } from "../lib/usePollUntilRestart";
+import { formatDate, formatDateTime } from "../lib/format";
 import { meQuery, settingsQuery, setupStatusQuery, systemQuery } from "../queries";
 
 type Step = "admin" | "recovery" | "docker" | "domain";
@@ -70,8 +72,7 @@ function AdminStep({ onDone }: { onDone: () => void }) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [serverName, setServerName] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { run, busy, error, setError } = useAction();
 
   // Full-server DR door: restore an encrypted recovery kit instead of
   // starting fresh. fogd restores its state and restarts; the page reloads
@@ -99,29 +100,21 @@ function AdminStep({ onDone }: { onDone: () => void }) {
   });
 
   async function lookInLocker() {
-    setBusy(true);
-    setError("");
     setPreview(null);
     setAcceptLegacyKit(false);
-    try {
-      setPreview(await post<LockerPreview>("/api/setup/restore-offsite", cloudBody(true)));
-    } catch (err) {
-      setError(errorText(err, "Couldn't open the locker"));
-    } finally {
-      setBusy(false);
-    }
+    const found = await run(() => post<LockerPreview>("/api/setup/restore-offsite", cloudBody(true)), "Couldn't open the locker");
+    if (found) setPreview(found);
   }
 
   async function restoreFromLocker() {
-    setBusy(true);
-    setError("");
-    try {
-      await post("/api/setup/restore-offsite", cloudBody(false));
-      restart.begin({ intervalMs: 3000, deadlineMs: 3 * 60_000 });
-    } catch (err) {
-      setError(errorText(err, "Restore failed"));
-      setBusy(false);
-    }
+    await run(
+      async () => {
+        await post("/api/setup/restore-offsite", cloudBody(false));
+        restart.begin({ intervalMs: 3000, deadlineMs: 3 * 60_000 });
+      },
+      "Restore failed",
+      { holdOnSuccess: true },
+    );
   }
   // Down-then-up: a poll landing before fogd actually restarts must not
   // reload into the OLD process while the screen claims "Restoring…".
@@ -133,18 +126,17 @@ function AdminStep({ onDone }: { onDone: () => void }) {
       setError("Choose a recovery kit (.enc) first");
       return;
     }
-    setBusy(true);
-    setError("");
-    try {
-      const form = new FormData();
-      form.append("kit", file);
-      form.append("passphrase", kitPassphrase);
-      await postForm("/api/setup/restore-kit", form);
-      restart.begin({ intervalMs: 3000, deadlineMs: 3 * 60_000 });
-    } catch (err) {
-      setError(errorText(err, "Restore failed"));
-      setBusy(false);
-    }
+    await run(
+      async () => {
+        const form = new FormData();
+        form.append("kit", file);
+        form.append("passphrase", kitPassphrase);
+        await postForm("/api/setup/restore-kit", form);
+        restart.begin({ intervalMs: 3000, deadlineMs: 3 * 60_000 });
+      },
+      "Restore failed",
+      { holdOnSuccess: true },
+    );
   }
 
   if (restart.state !== "idle") {
@@ -172,32 +164,26 @@ function AdminStep({ onDone }: { onDone: () => void }) {
       setError("Passwords do not match");
       return;
     }
-    setBusy(true);
-    setError("");
-    try {
+    await run(async () => {
       await post("/api/setup", { username, password, serverName });
       // The setup response sets the session cookie; the app is now authed.
       await qc.invalidateQueries({ queryKey: setupStatusQuery.queryKey });
       await qc.invalidateQueries({ queryKey: meQuery.queryKey });
       onDone();
-    } catch (err) {
-      setError(errorText(err, "Setup failed"));
-    } finally {
-      setBusy(false);
-    }
+    }, "Setup failed");
   }
 
   return (
     <form onSubmit={submit} className="space-y-4">
       {/* This name is a handle: it is what you sign in with, what the
-          household sees in chat, and what an audit line names. Everyone on
+          household sees in its apps, and what an audit line names. Everyone on
           this fog gets one, so it answers the same rules theirs do. */}
       <Field label="Handle" value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} autoFocus required
         hint="Lowercase letters, digits, '.', '_' or '-'; 2 to 32 characters." />
       <Field label="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} hint="At least 10 characters." required />
       <Field label="Confirm password" type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)} required />
       <Field label="Server name (optional)" value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="basement-server" />
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={error} />
       <button
         type="submit"
         disabled={busy}
@@ -249,7 +235,7 @@ function AdminStep({ onDone }: { onDone: () => void }) {
             <Field label="Locker id (only if the prefix holds several)" value={cloud.lockerId} onChange={setCloudField("lockerId")} />
             {preview && (
               <div className="rounded-md border border-hair bg-fog-950/40 p-3 text-xs text-ink-muted">
-                <p className="font-medium text-ink">Locker “{preview.name}” · created {new Date(preview.createdAt).toLocaleDateString()}</p>
+                <p className="font-medium text-ink">Locker “{preview.name}” · created {formatDate(preview.createdAt)}</p>
                 <p>{preview.kits.length} recovery kit{preview.kits.length === 1 ? "" : "s"}{preview.kits[0] ? ` · newest ${preview.kits[0].stamp}` : ""}</p>
                 <p>{preview.apps.length > 0 ? `Apps: ${preview.apps.join(", ")}` : "No app snapshots yet"}</p>
                 <p>{preview.files.length > 0 ? `Drive snapshots: ${preview.files.length}` : "No Drive snapshots"}</p>
@@ -277,13 +263,13 @@ function AdminStep({ onDone }: { onDone: () => void }) {
                   <p className="mt-2 text-warn">The newest kit can't be used: {preview.newestKit.error}</p>
                 )}
                 {preview.newestKit && !preview.newestKit.error && !preview.newestKit.legacy && preview.newestKit.date && (
-                  <p>Kit sealed {new Date(preview.newestKit.date).toLocaleString()}</p>
+                  <p>Kit sealed {formatDateTime(preview.newestKit.date)}</p>
                 )}
                 {preview.newestKit?.legacy && (
                   <div className="mt-2 rounded border border-warn/30 bg-warn/10 p-2 text-ink">
                     <p className="font-medium">Legacy kit — its date can't be verified</p>
                     <p>
-                      Written by an older fog{preview.newestKit.date ? `, dated ${new Date(preview.newestKit.date).toLocaleString()} inside` : ""}: {preview.newestKit.warning}
+                      Written by an older fog{preview.newestKit.date ? `, dated ${formatDateTime(preview.newestKit.date)} inside` : ""}: {preview.newestKit.warning}
                     </p>
                     <label className="mt-1 flex items-center gap-2">
                       <input type="checkbox" checked={acceptLegacyKit} onChange={(e) => setAcceptLegacyKit(e.target.checked)} />
@@ -318,8 +304,7 @@ function RecoveryStep({ onDone }: { onDone: () => void }) {
   const qc = useQueryClient();
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { run, busy, error, setError } = useAction();
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -331,16 +316,15 @@ function RecoveryStep({ onDone }: { onDone: () => void }) {
       setError("Passphrases do not match");
       return;
     }
-    setBusy(true);
-    setError("");
-    try {
-      await put("/api/settings", { recovery_kit_passphrase: passphrase });
-      await qc.invalidateQueries({ queryKey: settingsQuery.queryKey });
-      onDone();
-    } catch (err) {
-      setError(errorText(err, "Saving failed"));
-      setBusy(false);
-    }
+    await run(
+      async () => {
+        await put("/api/settings", { recovery_kit_passphrase: passphrase });
+        await qc.invalidateQueries({ queryKey: settingsQuery.queryKey });
+        onDone();
+      },
+      "Saving failed",
+      { holdOnSuccess: true },
+    );
   }
 
   return (
@@ -359,7 +343,7 @@ function RecoveryStep({ onDone }: { onDone: () => void }) {
         Keep it somewhere that survives this machine — a password manager, a note in a
         drawer. Without it the kit can&apos;t be opened, and fog can&apos;t recover it for you.
       </p>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={error} />
       <button
         type="submit"
         disabled={busy}
@@ -408,22 +392,20 @@ function DockerStep({ onDone }: { onDone: () => void }) {
 function DomainStep() {
   const qc = useQueryClient();
   const [domain, setDomain] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { run, busy, error } = useAction();
 
   async function finish(skip: boolean) {
-    setBusy(true);
-    setError("");
-    try {
-      if (!skip && domain) {
-        await put("/api/settings", { base_domain: domain });
-      }
-      await qc.invalidateQueries();
-      window.location.href = "/";
-    } catch (err) {
-      setError(errorText(err, "Saving failed"));
-      setBusy(false);
-    }
+    await run(
+      async () => {
+        if (!skip && domain) {
+          await put("/api/settings", { base_domain: domain });
+        }
+        await qc.invalidateQueries();
+        window.location.href = "/";
+      },
+      "Saving failed",
+      { holdOnSuccess: true },
+    );
   }
 
   return (
@@ -435,7 +417,7 @@ function DomainStep() {
         placeholder="home.example.com"
         hint="Apps will get names like app.home.example.com. TLS setup arrives with the proxy — you can set or change this later in Settings."
       />
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={error} />
       <button
         onClick={() => finish(false)}
         disabled={busy}

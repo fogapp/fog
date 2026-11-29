@@ -127,7 +127,7 @@ func TestFeedbackRelaysToPeer(t *testing.T) {
 		{UID: f.UID, Body: "again", CreatedAt: f.CreatedAt},
 		{UID: "bad", Body: "", CreatedAt: f.CreatedAt},
 	}})
-	raw, err := p.b.fed.SignedPostVerified(context.Background(), p.aPeerOnB, "/fed/v1/feedback", "application/json", batch)
+	raw, err := p.b.fed.SignedPost(context.Background(), p.aPeerOnB, "/fed/v1/feedback", "application/json", batch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestFedFeedbackNeedsGrant(t *testing.T) {
 
 	p := twoFogs(t, `[]`)
 	batch, _ := json.Marshal(feedback.Batch{Items: []feedback.Item{{UID: "x", Body: "hi", CreatedAt: "2026-09-10T10:00:00Z"}}})
-	if _, err := p.b.fed.SignedPostVerified(context.Background(), p.aPeerOnB, "/fed/v1/feedback", "application/json", batch); err == nil {
+	if _, err := p.b.fed.SignedPost(context.Background(), p.aPeerOnB, "/fed/v1/feedback", "application/json", batch); err == nil {
 		t.Fatal("an ungranted peer's report should be refused")
 	}
 	if all, _, _ := p.a.store.CountOpenFeedback(); all != 0 {

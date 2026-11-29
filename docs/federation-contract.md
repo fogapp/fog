@@ -1,14 +1,13 @@
 # fog-federation/1 — fog to fog
 
 *Sibling of fog-connect/1 ([connect-contract.md](connect-contract.md)),
-fog-files/1 ([files-contract.md](files-contract.md)), fog-chat/1
-([chat-contract.md](chat-contract.md)) and fog-signin/1
+fog-files/1 ([files-contract.md](files-contract.md)) and fog-signin/1
 ([signin-contract.md](signin-contract.md)).*
 
 Federation is the mutual, keyed, capability-scoped relationship between two
 fog instances. An operator pastes one invite code; from then on the two speak
 signed HTTPS to each other's `/fed/v1` endpoints, and every shared thing —
-errors, app directory, Connect, folders, chat, sign-in — is a toggle on that
+errors, app directory, Connect, folders, sign-in — is a toggle on that
 pairing, never a new credential exchange.
 
 This document is the **federation plane**, fogd to fogd. The **app plane** is
@@ -21,8 +20,7 @@ credentials this plane handed over; fog never proxies app traffic.
 - **The receiver assigns identity.** Origin comes from the verified key, never
   from a payload.
 - **Invite-only and pairwise.** No discovery, no gossip. Trust does not cross
-  two hops, with one bounded exception:
-  [third households](chat-contract.md#third-households) in chat.
+  two hops.
 - **Fog is a convenience.** An app outside fog keeps everything it has.
 
 ## Instance identity
@@ -74,20 +72,23 @@ their pinned keys.
   before the invite is spent, saying which side must renew.
 - **Renewing** (`POST /api/federation/identity/renew {breakPairings}`) mints new
   identity and encryption keys and the ID they derive. Everything that knows the fog
-  by its old ID stops recognising it: paired households, and chat, whose addresses
-  and room memberships carry the instance ID. So when any household is paired or any
-  chat room exists, a request without `breakPairings: true` is a `409`
-  `{error, households, chatRooms}` saying exactly that; with it, the identity is
-  renewed, an Inbox notice names the households to pair again, and the ledger gets
-  `federation.identity.renew`. Peer rows are kept, so pairing again refreshes each in
+  by its old ID stops recognising it: paired households, and every app that signs
+  people in with fog, whose `sub` for each person is their address. So when any
+  household is paired or any app signs in with fog, a request without
+  `breakPairings: true` is a `409` `{error, households, signinApps}` saying
+  exactly that; with it, the identity is renewed, an Inbox
+  notice names what was affected, and the ledger gets `federation.identity.renew`
+  with the old ID as `from`. The old ID is kept as retired, so ID tokens name each
+  person's previous sub (`fog_previous_sub`, signin-contract.md): apps on
+  fog-client find each person again at their next sign-in; any other sees a
+  stranger. Peer rows are kept, so pairing again refreshes each in
   place, grants and all; this fog's own contributions in peers' shares are carried
   to the new ID. The new seeds are staged in the vault before the identity row is
   rewritten, and a renewal interrupted between the two is finished on the next load.
 - **A row is checked wherever it stands for a household.** A peer row whose ID is in
   the derived form but isn't its key's — accepted by a fog from before the check —
-  stands for nobody: its requests are refused (`key_unusable`), nothing is sent to it,
-  and chat doesn't count it as pairing that household (a person address's home, a
-  room's hub, the third-household rule).
+  stands for nobody: its requests are refused (`key_unusable`) and nothing is sent to
+  it.
 
 ## Pairing: one paste
 
@@ -200,8 +201,7 @@ trickles.
 **An envelope is held to its route.** The first record names the inner method and
 target, so while the rest is still arriving the read is held to what that route
 takes — 64 KiB for a `GET` or `DELETE`, 1 MiB for most `POST`s, 8 MiB for flare,
-feedback, chat notices and contribution chunks, chat's own sizes for its blobs,
-submissions and group info; a refusal's worth (64 KiB) for a route whose grant the
+feedback and contribution chunks; a refusal's worth (64 KiB) for a route whose grant the
 peer doesn't hold — and refused with a `413` past it. Nothing is acted on from that
 peek: the whole body is verified first. Bodies past 1 MiB are spooled to disk, not
 held in memory — to `fed-spool` under fog's data directory, never `/tmp` (memory on
@@ -399,10 +399,10 @@ carries:
 | `POST /fed/v1/heartbeat` | signed | State exchange (1 MiB) |
 | `POST /fed/v1/flare/envelope` | `flare.ingest` | Error batches (8 MiB) |
 | `POST /fed/v1/feedback` | `feedback.ingest` | Feedback batches (8 MiB) |
+| `POST /fed/v1/fixes` | `fixes.share` | Known fixes by error fingerprint (64 KiB); [maintenance.md](maintenance.md#known-fixes) |
 | `POST /fed/v1/connect` | signed, then Connect's checks | [connect-contract.md](connect-contract.md) |
 | `POST /fed/v1/signin/par`, `/token`, `/logout`; `GET /fed/v1/signin/keys` | signed; `par` needs `people.visit` | [Visitors](signin-contract.md#other-households) |
 | `/fed/v1/files/*` | `files.share` | [Files across peers](#files-across-peers) |
-| `/fed/v1/chat/*` | `chat` | [chat-contract.md](chat-contract.md#the-wire) |
 
 ### Heartbeat
 
@@ -432,9 +432,9 @@ leading exchange at start. One dial refreshes both sides.
   box advertises its live LAN address.
 - `grants` are the names we grant them. Display only.
 - `directory` needs an `apps.directory` grant; `people` a `people.directory`
-  grant. Identity keys and devices ride along only with `chat` granted too. Guests
-  and bots are never advertised, and the type has no field for email, sessions,
-  app roles or presence.
+  grant: address, handle, display name and fog role. Guests and bots are never
+  advertised, and the type has no field for email, sessions, app roles, keys or
+  presence.
 - `feedback` is the status of reports this peer relayed here: state, not events. It
   applies only to reports delivered to that peer, only while this side still sends it
   reports (the `feedback.ingest` use row), and only with a stamp no later than five
@@ -461,16 +461,15 @@ advice). Unreachable is a soft state, never an error.
 | `fed_peers` | `instance_id`, `name`, `label`, `url`, `public_key`, `enc_public_key`, `fog_version`, `remote_grants`, `directory`, `people`, `last_seen_at`, `unpaired_at`, `reject_streak` |
 | `fed_capabilities` | `(peer_id, capability, direction)` with a JSON `config` |
 | `fed_invites` | `secret_digest`, pre-selected `grants`, `expires_at`, `claimed_by` |
-| `fed_outbox` | Queued rows per peer and `kind` (`flare`, `chat`) |
+| `fed_outbox` | Queued rows per peer and `kind` (`flare`) |
 
 `name` is the unique slug everything machine-facing uses. `label` is the operator's
 free-form display name and addresses nothing. An empty `url` means dial-in only.
 `remote_grants`, `directory` and `people` come from the last verified heartbeat and
-are not enforcement inputs, except that a hub checks a remote device against
-`people` before admitting it.
+are not enforcement inputs.
 
 **Unpair** (`DELETE /api/federation/peers/{id}`) runs while the channel still
-exists: files say `revoked`, chat cuts the household, visits end, the row goes
+exists: files say `revoked`, visits end, the row goes
 (cascading its capabilities, outbox rows and relayed error groups), and contracted
 apps are asked best-effort to revoke what Connect minted.
 
@@ -485,10 +484,10 @@ rows on the receiving side.
 |---|---|---|---|
 | `flare.ingest` | Peer may post error envelopes here | Forward our errors there | use: `{mode: redacted\|full, apps?: […]}`, `apps` non-empty when present |
 | `feedback.ingest` | Peer may send reports here | Send ours there | use: `{mode: note\|full}`, required |
+| `fixes.share` | Peer may ask for our patches that fix an error | Unused | none |
 | `apps.directory` | Publish our apps in heartbeats | Show this peer to our apps | grant: `{}` every app, `{apps: […]}` exactly those (`[]` is none) |
 | `apps.introduce` | Peer's apps may connect to ours | Unused | grant: `{}` every contracted app, `{apps: […]}` exactly those (`[]` is none) |
 | `files.share` | Peer may read what we share with it | We subscribe to it | use: `{bandwidthBps?}` |
-| `chat` | Peer's people may share rooms with ours | Unused | grant: `{acceptThirdHouseholds?}` |
 | `people.directory` | Peer sees who is here | Unused | grant: `{people: "members" \| […]}` |
 | `people.visit` | Our people may sign in to the peer's apps | Unused | grant: `{people: "members" \| […]}` |
 
@@ -500,8 +499,7 @@ covers no app, never every app.
 `files.share`'s grant is written when a share is created, its use row on subscribing.
 Withdrawing the grant stops every share to that peer as if each were stopped by hand
 (the peer is told `revoked`, the rows go), so a later share can't bring the old ones
-back. `chat` must be granted on both sides for a room to span them; revoking it cuts
-the household from every shared room. Withdrawing `apps.introduce`, or narrowing its
+back. Withdrawing `apps.introduce`, or narrowing its
 allow-list, asks each contracted app it no longer covers to revoke what it minted for
 the peer (`DELETE /fog/connect/grants/{instance}`), as unpairing does. **A grant
 names apps, not names:** revocations at an app are owed durably — recorded per peer
@@ -550,7 +548,7 @@ copy is the durable record; this stream is a courtesy.
 `POST /fed/v1/feedback` takes `{items: […]}` and answers
 `{accepted: […], refused: {uid: reason}}`.
 
-**The outbox** (`fed.Outbox`) drains flare, chat and feedback, each keeping its own
+**The outbox** (`fed.Outbox`) drains flare and feedback, each keeping its own
 queue and settlement. Peers drain independently, four at a time. `fed_outbox` keeps
 1,000 rows per peer and kind, trimming the oldest. A failed batch waits 30 seconds
 doubling to an hour. An answer must be signed before rows settle, since the address
@@ -753,7 +751,6 @@ in the wire shape and not populated. A directory entry grants nothing.
 | `POST /app/v1/connect/grants` | A credential from a sibling app ([connect-contract.md](connect-contract.md)) |
 | `GET /app/v1/connect/reachability` | The operator's reachability verdict |
 | `GET /app/v1/files/mounts` | This app's mounts ([files-contract.md](files-contract.md)) |
-| `GET /app/v1/chat/rooms`, `POST /app/v1/chat/rooms/{id}/messages` | Rooms the fog bot is in, for an app with `chat` in its `uses` ([chat-contract.md](chat-contract.md#bots)) |
 
 **`clients/fog-client`** is the vendored Ruby wrapper: `FogClient.available?`,
 `FogClient.connect.peers`, `.request`, `.reachability`. Inert without the variables, and
@@ -839,11 +836,6 @@ addresses.
   random ULID was taken as given when it was paired, and still is: its key is pinned,
   so nobody else can be that row, but nothing proves the household that paired under
   that ID was the one that minted it. No new pairing can name a legacy ID.
-- **Chat can't check a third household it holds no row for.** A person address names
-  its household's instance ID, and where that ID is key-derived it is checked against
-  the household's key wherever the key is known — a peer row. A household this fog
-  isn't paired with has no key here, so its ID is taken as the hub says, under the
-  `acceptThirdHouseholds` rule.
 
 ## Not built
 

@@ -19,6 +19,7 @@ import (
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/chunkstore"
 	"gitea.lan/matthew/fog/internal/jobs"
+	"gitea.lan/matthew/fog/internal/neterr"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -99,34 +100,45 @@ func (m *Manager) syncStoreConfig(ctx context.Context, t *store.OffsiteTarget, r
 		Bytes: int64(len(conf)), UploadedAt: m.now().UTC().Format(time.RFC3339), RetainUntil: retainUntil(up.Lock)})
 }
 
-// syncOneStore copies one store-backed backup: its missing packs, then its
-// row. The packs are checked against their names on the way out — what
-// leaves the house is what the store wrote.
-func (m *Manager) syncOneStore(ctx context.Context, t *store.OffsiteTarget, r *Reader, up *Uploader, p *jobs.Progress,
-	ix copyIndex, app *store.App, b *store.Backup, subject string) error {
-	stamp := stampOfBackup(b)
+// storeCopy is one store snapshot as it stands in a locker once its packs
+// are there: what its row or manifest has to name.
+type storeCopy struct {
+	cs     *chunkstore.Store
+	snap   *chunkstore.Snapshot
+	doc    []byte
+	packs  []string
+	copied int // packs this pass had to send
+}
+
+// pushStoreSnapshot gets one store snapshot's pieces into the target, for
+// an app's backup and Drive's alike: the store's settings, then every pack
+// the snapshot is made of that the target doesn't hold yet. The packs are
+// checked against their names on the way out — what leaves the house is
+// what the store wrote. what names the snapshot in the job's progress.
+func (m *Manager) pushStoreSnapshot(ctx context.Context, t *store.OffsiteTarget, r *Reader, up *Uploader, p *jobs.Progress,
+	snapshotID, what string) (*storeCopy, error) {
 	cs, err := m.ChunkStore()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	snap, err := cs.Snapshot(b.StoreSnapshot)
+	snap, err := cs.Snapshot(snapshotID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	doc, err := cs.DocBytes(snap.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	packs, err := cs.PacksOf(snap)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := m.syncStoreConfig(ctx, t, r, up, cs); err != nil {
-		return err
+		return nil, err
 	}
 	pix, err := m.copyIndex(t, kindPack)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var todo []string
 	for _, name := range packs {
@@ -134,14 +146,33 @@ func (m *Manager) syncOneStore(ctx context.Context, t *store.OffsiteTarget, r *R
 			todo = append(todo, name)
 		}
 	}
-	p.Current(fmt.Sprintf("%s %s · %d of %d pieces to copy", app.Name, stamp, len(todo), len(packs)))
+	p.Current(fmt.Sprintf("%s · %d of %d pieces to copy", what, len(todo), len(packs)))
 	if err := m.uploadPacks(ctx, t, r, up, p, pix, cs, todo); err != nil {
+		return nil, err
+	}
+	return &storeCopy{cs: cs, snap: snap, doc: doc, packs: packs, copied: len(todo)}, nil
+}
+
+// rowMode is how a backup's row says it was taken.
+func rowMode(b *store.Backup) string {
+	if b.Format == backup.ArtifactFormat {
+		return apps.BackupModeDelegated
+	}
+	return apps.BackupModeVolumes
+}
+
+// syncOneStore copies one store-backed backup: its missing packs, then its
+// row. The packs are checked against their names on the way out — what
+// leaves the house is what the store wrote.
+func (m *Manager) syncOneStore(ctx context.Context, t *store.OffsiteTarget, r *Reader, up *Uploader, p *jobs.Progress,
+	ix copyIndex, app *store.App, b *store.Backup, subject string) error {
+	stamp := stampOfBackup(b)
+	c, err := m.pushStoreSnapshot(ctx, t, r, up, p, b.StoreSnapshot, app.Name+" "+stamp)
+	if err != nil {
 		return err
 	}
-	mode := apps.BackupModeVolumes
-	if b.Format == backup.ArtifactFormat {
-		mode = apps.BackupModeDelegated
-	}
+	cs, snap, doc, packs := c.cs, c.snap, c.doc, c.packs
+	mode := rowMode(b)
 	files := []string{}
 	cs.Walk(snap, func(e chunkstore.Entry) error {
 		if e.Type == chunkstore.TypeFile {
@@ -172,7 +203,7 @@ func (m *Manager) syncOneStore(ctx context.Context, t *store.OffsiteTarget, r *R
 		return err
 	}
 	p.Add(0, 1)
-	m.Log.Info("offsite: backup copied", "target", t.Name, "app", app.Name, "stamp", stamp, "packs", len(todo))
+	m.Log.Info("offsite: backup copied", "target", t.Name, "app", app.Name, "stamp", stamp, "packs", c.copied)
 	return nil
 }
 
@@ -337,21 +368,47 @@ func fetchFromStore(ctx context.Context, r *Reader, ref storeRef, scratch, dest,
 		return err
 	}
 	defer cs.Close()
-	for i, name := range ref.packs {
-		if progress != nil {
-			progress(i, len(ref.packs))
+	// The packs come down a few at a time, as they went up (uploadPacks):
+	// the wait is the bucket's, and one after another a restore took as
+	// many round trips as it has packs. Each is checked against its name
+	// as it lands; the store adopts them one at a time.
+	var mu sync.Mutex
+	done := 0
+	if progress != nil {
+		progress(0, len(ref.packs))
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(blobWorkers)
+	for _, name := range ref.packs {
+		if gctx.Err() != nil {
+			break
 		}
-		p := filepath.Join(tmp, "fetch-"+name)
-		sum, _, err := r.FetchTo(ctx, r.Layout.StorePack(ref.store, name), p)
-		if err != nil {
-			return err
-		}
-		if sum != name {
-			return fmt.Errorf("pack %s in the bucket does not match its name", name[:12])
-		}
-		if err := cs.AdoptPack(name, p); err != nil {
-			return err
-		}
+		g.Go(func() error {
+			p := filepath.Join(tmp, "fetch-"+name)
+			sum, _, err := r.FetchTo(gctx, r.Layout.StorePack(ref.store, name), p)
+			if err != nil {
+				return err
+			}
+			if sum != name {
+				return fmt.Errorf("pack %s in the bucket does not match its name", name[:12])
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if err := cs.AdoptPack(name, p); err != nil {
+				return err
+			}
+			done++
+			if progress != nil {
+				progress(done, len(ref.packs))
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := cs.PutDoc(ref.snapshot, ref.doc); err != nil {
 		return fmt.Errorf("the snapshot document: %w", err)
@@ -390,39 +447,11 @@ func fetchFromStore(ctx context.Context, r *Reader, ref storeRef, scratch, dest,
 func (m *Manager) syncFilesStore(ctx context.Context, t *store.OffsiteTarget, r *Reader, up *Uploader, p *jobs.Progress,
 	ix copyIndex, row *store.FileSnapshot, subject string) error {
 	stamp := stampOfSnapshot(row)
-	cs, err := m.ChunkStore()
+	c, err := m.pushStoreSnapshot(ctx, t, r, up, p, row.StoreSnapshot, "Drive "+stamp)
 	if err != nil {
 		return err
 	}
-	snap, err := cs.Snapshot(row.StoreSnapshot)
-	if err != nil {
-		return err
-	}
-	doc, err := cs.DocBytes(snap.ID)
-	if err != nil {
-		return err
-	}
-	packs, err := cs.PacksOf(snap)
-	if err != nil {
-		return err
-	}
-	if err := m.syncStoreConfig(ctx, t, r, up, cs); err != nil {
-		return err
-	}
-	pix, err := m.copyIndex(t, kindPack)
-	if err != nil {
-		return err
-	}
-	var todo []string
-	for _, name := range packs {
-		if !packStored(pix, packSubject(cs.ID(), name)) {
-			todo = append(todo, name)
-		}
-	}
-	p.Current(fmt.Sprintf("Drive %s · %d of %d pieces to copy", stamp, len(todo), len(packs)))
-	if err := m.uploadPacks(ctx, t, r, up, p, pix, cs, todo); err != nil {
-		return err
-	}
+	cs, snap, doc, packs := c.cs, c.snap, c.doc, c.packs
 	fs := FilesSnapshot{Format: Format, Stamp: stamp, CreatedAt: row.CreatedAt, Files: []FileEntry{},
 		Bytes: row.Bytes, Count: row.Files, SourceSnapshotID: row.ID,
 		Store: cs.ID(), StoreSnapshot: snap.ID, StoreDoc: doc, Packs: packs}
@@ -489,6 +518,7 @@ func (m *Manager) HealChunks(ctx context.Context, cs *chunkstore.Store, ids []st
 		return ids, err
 	}
 	fetched := map[string]string{} // pack → local copy
+	unreachable := false           // a locker that holds a needed pack could not be reached
 	defer func() {
 		for _, p := range fetched {
 			os.Remove(p)
@@ -510,10 +540,12 @@ func (m *Manager) HealChunks(ctx context.Context, cs *chunkstore.Store, ids []st
 			}
 			r, err := m.Reader(ctx, t)
 			if err != nil {
+				unreachable = unreachable || neterr.Transport(err)
 				continue
 			}
 			p := filepath.Join(m.spool(), "heal-"+pack)
 			if _, _, err := r.FetchTo(ctx, r.Layout.StorePack(cs.ID(), pack), p); err != nil {
+				unreachable = unreachable || neterr.Transport(err)
 				continue
 			}
 			fetched[pack] = p
@@ -525,6 +557,11 @@ func (m *Manager) HealChunks(ctx context.Context, cs *chunkstore.Store, ids []st
 	if len(failed) < len(ids) {
 		m.Log.Info("backup store: repaired from the offsite copy", "chunks", len(ids)-len(failed))
 		m.Store.Audit("system", "backup.store.heal", "", fmt.Sprintf(`{"healed":%d,"failed":%d}`, len(ids)-len(failed), len(failed)))
+	}
+	if err == nil && len(failed) > 0 && unreachable {
+		// The other copy exists; it just could not be fetched. That is not
+		// "no other copy", and the caller must not say so.
+		err = backup.ErrHealDeferred
 	}
 	return failed, err
 }

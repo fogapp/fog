@@ -77,8 +77,16 @@ type Engine struct {
 	// run on its next boot (wired to the backup manager, like RestoreStaged).
 	// DeployRecovered needs it; nothing else does.
 	StageArtifact func(appName string, spec *AppSpec, artifactPath string, confirmIdentity, forgetSecrets bool, stagedBy string) error
+	// AnswersBackupContract asks the running app for its backup descriptor
+	// and says why it could not be had (wired to the backup manager). A save
+	// that switches an app to delegated backups goes through it, so an app
+	// with no producer is refused there rather than failing every night.
+	AnswersBackupContract func(ctx context.Context, app *store.App, spec *AppSpec) error
 	// Notify sends an operator notification (title, message, ok).
 	Notify func(title, msg string, ok bool)
+	// Unreachable, when set, reports that a registry cannot be reached
+	// because the Internet is down (connectivity.Monitor.Unreachable).
+	Unreachable func(target string) bool
 	// EnsureMounts makes sure the NAS shares behind the given host paths are
 	// mounted before containers touch them (wired to the nas manager) —
 	// otherwise a deploy against an unmounted share would bind an empty

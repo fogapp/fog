@@ -27,6 +27,7 @@ import (
 	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/notify"
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 	"gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/supervise"
 	"gitea.lan/matthew/fog/internal/vault"
@@ -52,7 +53,7 @@ type Manifest struct {
 	Artifacts map[string]ManifestArtifact `json:"artifacts"` // key: "linux-amd64"
 	// IssuedAt is when release.sh signed the manifest (Unix seconds). It is
 	// inside the signed bytes, so a mirror can't refresh it; a manifest
-	// older than MaxManifestAge is refused (sign.go).
+	// older than release.MaxManifestAge is refused.
 	IssuedAt int64 `json:"issued_at"`
 	// Notes is release-body text discovered via the git host's API (not part
 	// of latest.json itself).
@@ -83,6 +84,11 @@ type ManifestArtifact struct {
 type Updater struct {
 	Store *store.Store
 	Vault *vault.Vault
+	// Unreachable, when set, reports that the update source cannot be
+	// reached because the Internet is down
+	// (connectivity.Monitor.Unreachable): the loop then skips its check
+	// instead of failing it.
+	Unreachable func(target string) bool
 
 	mu          sync.Mutex
 	cached      CheckResult
@@ -94,11 +100,24 @@ type Updater struct {
 	// the whole download.
 	applyMu sync.Mutex
 
+	// The queued update's loop state (queue.go): its wake-up channel, and
+	// the failures it has met while retrying. Guarded by mu.
+	queueKick   chan struct{}
+	queueErr    string
+	queueFails  int
+	queueGaveUp string
+	queueTick   time.Duration // test seam: QueueLoop's poll interval
+
 	// Busy names the apps with a deploy or update in flight. Apply refuses
 	// while any are listed: fogd's restart would kill the run halfway, leaving
 	// the app half-deployed. Nil means nothing is ever busy.
 	Busy func() []string
 
+	// LocalChanges, when set, says why a release can't simply replace the
+	// running fogd ("" when it can): fog runs local patches, which an
+	// upstream binary would silently drop (Maintenance rebuilds them onto
+	// the release instead).
+	LocalChanges func() string
 	// exePath overrides os.Executable in tests, so Apply swaps a scratch
 	// file instead of the test binary. Empty in production.
 	exePath string
@@ -219,6 +238,12 @@ type CheckResult struct {
 	Notes           string `json:"notes,omitempty"`
 	CheckedAt       string `json:"checkedAt,omitempty"`
 	Error           string `json:"error,omitempty"`
+	// Offline means the source was not asked because the Internet is
+	// down: the rest is the last result fog has.
+	Offline bool `json:"offline,omitempty"`
+	// Queued is an update asked for while apps were busy, waiting for them
+	// to finish (queue.go); nil when none is.
+	Queued *QueueStatus `json:"queued,omitempty"`
 }
 
 // tokenHost reports whether host is one the access token may be sent to.
@@ -288,7 +313,15 @@ func (u *Updater) fetchManifest(ctx context.Context) (*Manifest, error) {
 }
 
 func (u *Updater) Check(ctx context.Context) CheckResult {
+	// Asked by a person, answered at once: the last result, marked as
+	// such, instead of a wait that ends in a network error.
+	if u.Unreachable != nil && u.Unreachable(u.baseURL()) {
+		res := u.Cached()
+		res.Offline, res.Error = true, ""
+		return res
+	}
 	res, _ := u.check(ctx)
+	res.Queued = u.Queued()
 	return res
 }
 
@@ -303,7 +336,7 @@ func (u *Updater) check(ctx context.Context) (CheckResult, error) {
 		res.Notes = m.Notes
 		// Forward only: an older manifest (a stale mirror, or a replayed
 		// one) is reported, never offered.
-		res.UpdateAvailable = isNewer(m.Version, u.current())
+		res.UpdateAvailable = release.IsNewer(m.Version, u.current())
 	}
 	u.mu.Lock()
 	u.cached = res
@@ -316,11 +349,13 @@ func (u *Updater) check(ctx context.Context) (CheckResult, error) {
 // what the header banner polls.
 func (u *Updater) Cached() CheckResult {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.cached.CurrentVersion == "" {
-		return CheckResult{CurrentVersion: u.current()}
+	res := u.cached
+	u.mu.Unlock()
+	if res.CurrentVersion == "" {
+		res = CheckResult{CurrentVersion: u.current()}
 	}
-	return u.cached
+	res.Queued = u.Queued()
+	return res
 }
 
 // Loop checks periodically (and shortly after boot), notifies once per
@@ -333,7 +368,7 @@ func (u *Updater) Loop(ctx context.Context, interval time.Duration, send func(ti
 	const failThreshold = 3
 	// One instance-wide streak (key ""); FailStreak owns the raise/re-raise/
 	// dismiss cadence, the wording here stays selfupdate's own.
-	streak := &notify.FailStreak{Store: u.Store, Kind: "selfupdate-unreachable", Threshold: failThreshold}
+	streak := &notify.FailStreak{Store: u.Store, Kind: "selfupdate-unreachable", Threshold: failThreshold, ClearLeftover: true}
 	// First the last update's outcome: a rollback the guard performed is
 	// posted, and an update still on trial confirms itself once healthy.
 	u.settle(ctx, send)
@@ -348,15 +383,30 @@ const staleNotifiedKey = "update_stale_notified"
 
 // checkOnce is one pass of Loop.
 func (u *Updater) checkOnce(ctx context.Context, streak *notify.FailStreak, send func(title, msg string, ok bool)) {
+	// With the Internet down and the source on it, there is nothing to
+	// learn and nothing wrong with the source: no check, no streak.
+	if u.Unreachable != nil && u.Unreachable(u.baseURL()) {
+		return
+	}
 	res, err := u.check(ctx)
 	// A source that answers with nothing newer than MaxManifestAge is
 	// reachable but withholding: a freeze, whether by neglect or on
 	// purpose. Said at once, and apart from "unreachable".
-	var stale *StaleError
+	var stale *release.StaleError
+	if errors.As(err, &stale) && stale.ClockAhead(u.now()) {
+		// Not an old release: a clock that has run ahead of it. The source
+		// is fine and so is the release, and saying otherwise would send
+		// someone to look in the wrong place.
+		streak.Success("")
+		u.Store.DismissNoticeByKind(staleNoticeKind, "")
+		u.Store.CreateNotice(clockNoticeKind, "", "This server's clock is wrong", clockNotice(stale, u.now(), u.baseURL()))
+		return
+	}
+	u.Store.DismissNoticeByKind(clockNoticeKind, "")
 	if errors.As(err, &stale) {
 		streak.Success("")
 		const title = "Fog's update source offers only an old release"
-		if u.Store.CreateNotice(staleNoticeKind, "", title, stale.notice(u.baseURL())) == nil {
+		if u.Store.CreateNotice(staleNoticeKind, "", title, staleNotice(stale, u.baseURL())) == nil {
 			key := stale.URL + "@" + strconv.FormatInt(stale.Issued.Unix(), 10)
 			if last, _ := u.Store.GetSetting(staleNotifiedKey); last != key {
 				send(title, stale.Error(), false)
@@ -526,17 +576,14 @@ func (u *Updater) checkIdle() error {
 	if u.Busy == nil {
 		return nil
 	}
-	names := u.Busy()
-	if len(names) == 0 {
-		return nil
+	if names := u.Busy(); len(names) > 0 {
+		return &BusyError{Apps: names}
 	}
-	what, it, finishes := "an app is", "it", "it finishes"
-	if len(names) > 1 {
-		what, it, finishes = "apps are", "them", "they finish"
-	}
-	return fmt.Errorf("Fog can't update while %s deploying or updating (%s) — restarting fog now would interrupt %s partway through. Try again once %s",
-		what, strings.Join(names, ", "), it, finishes)
+	return nil
 }
+
+// errApplyRunning is Apply's refusal while another Apply is in flight.
+var errApplyRunning = errors.New("an update is already in progress")
 
 // Apply downloads, verifies, and swaps the binary, then exits(0) so systemd
 // restarts into the new version. Never call without operator intent. One
@@ -545,28 +592,72 @@ func (u *Updater) checkIdle() error {
 // swaps of the same executable can't both be what the operator meant.
 func (u *Updater) Apply(ctx context.Context, exitFn func(int)) error {
 	if !u.applyMu.TryLock() {
-		return fmt.Errorf("an update is already in progress")
+		return errApplyRunning
 	}
 	defer u.applyMu.Unlock()
 
 	if err := u.checkIdle(); err != nil {
 		return err
 	}
+	if u.LocalChanges != nil {
+		if why := u.LocalChanges(); why != "" {
+			return errors.New(why)
+		}
+	}
 	m, err := u.fetchManifest(ctx)
 	if err != nil {
 		return err
 	}
-	if !ValidVersion(u.current()) && os.Getenv(EnvFromUnversioned) != "1" {
+	if !release.ValidVersion(u.current()) && os.Getenv(release.EnvFromUnversioned) != "1" {
 		return fmt.Errorf("this fogd's own version, %q, isn't a release version, so fog can't tell %s from a downgrade and won't install it. "+
-			"To take it anyway, set %s=1 on fogd's unit (a drop-in) and restart fog", u.current(), m.Version, EnvFromUnversioned)
+			"To take it anyway, set %s=1 on fogd's unit (a drop-in) and restart fog", u.current(), m.Version, release.EnvFromUnversioned)
 	}
-	if !isNewer(m.Version, u.current()) {
+	if !release.IsNewer(m.Version, u.current()) {
 		return fmt.Errorf("the release at the update source is %s, which isn't newer than the running %s — fog never installs an older or equal version", m.Version, u.current())
 	}
-	art, ok := m.Artifacts[u.platformKey()]
-	if !ok {
+	if _, ok := m.Artifacts[u.platformKey()]; !ok {
 		return fmt.Errorf("no artifact for %s", u.platformKey())
 	}
+	// The file as written is what is checked, not the download stream —
+	// the checksum guards exactly the bytes the rename below installs.
+	return u.swap(ctx, exitFn, m.Version, func(tmp string) (string, error) {
+		return u.fetchArtifact(ctx, m, u.platformKey(), tmp)
+	})
+}
+
+// ApplyLocal installs a fogd this server built itself (Maintenance, with
+// the operator's local patches to fog), through the same swap as a release:
+// the previous binary kept, the trial marker, the guard that puts it back
+// if the new one doesn't come up healthy. Never call without operator
+// intent. It takes no manifest: the caller built and checked the binary.
+func (u *Updater) ApplyLocal(ctx context.Context, binary, version string, exitFn func(int)) error {
+	if !u.applyMu.TryLock() {
+		return errApplyRunning
+	}
+	defer u.applyMu.Unlock()
+	if err := u.checkIdle(); err != nil {
+		return err
+	}
+	return u.swap(ctx, exitFn, version, func(tmp string) (string, error) {
+		src, err := os.Open(binary)
+		if err != nil {
+			return "", err
+		}
+		defer src.Close()
+		if err := fsx.WriteAtomic(tmp, 0o755, func(w io.Writer) error {
+			_, err := io.Copy(w, src)
+			return err
+		}); err != nil {
+			return "", err
+		}
+		return fsx.FileSHA256(tmp)
+	})
+}
+
+// swap puts the binary stage writes at tmp in place of the running one and
+// exits so systemd starts it, leaving the way back armed. Caller holds
+// applyMu and has checked fog is idle.
+func (u *Updater) swap(ctx context.Context, exitFn func(int), toVersion string, stage func(tmp string) (string, error)) error {
 	exe, err := u.executable()
 	if err != nil {
 		return err
@@ -595,9 +686,7 @@ func (u *Updater) Apply(ctx context.Context, exitFn func(int)) error {
 		os.Remove(tmp)
 		return err
 	}
-	// The file as written is what is checked, not the download stream —
-	// the checksum guards exactly the bytes the rename below installs.
-	got, err := u.downloadArtifact(ctx, m, art, tmp)
+	got, err := stage(tmp)
 	if err != nil {
 		return fail(err)
 	}
@@ -631,7 +720,7 @@ func (u *Updater) Apply(ctx context.Context, exitFn func(int)) error {
 	delay := u.guardDelay()
 	marker := exe + pendingSuffix
 	p := pending{
-		ToVersion: m.Version, FromVersion: u.current(),
+		ToVersion: toVersion, FromVersion: u.current(),
 		ToSHA: strings.ToLower(got), FromSHA: fromSHA,
 		Deadline: time.Now().Add(delay), Unit: unitName,
 	}
@@ -654,36 +743,10 @@ func (u *Updater) Apply(ctx context.Context, exitFn func(int)) error {
 		d.Sync()
 		d.Close()
 	}
-	u.Store.Audit("system", "fogd.self-update", m.Version, "")
+	u.Store.Audit("system", "fogd.self-update", toVersion, "")
 	go func() {
 		time.Sleep(500 * time.Millisecond) // let the HTTP response flush
 		exitFn(0)
 	}()
 	return nil
-}
-
-// DownloadArtifact saves another artifact of the current release — a
-// fog-node build, say — to dst, checked against the manifest's digest. It
-// answers the release's version and the digest.
-func (u *Updater) DownloadArtifact(ctx context.Context, key, dst string) (version, sha string, err error) {
-	m, err := u.fetchManifest(ctx)
-	if err != nil {
-		return "", "", err
-	}
-	art, ok := m.Artifacts[key]
-	if !ok {
-		return "", "", fmt.Errorf("release %s has no %s", m.Version, key)
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return "", "", err
-	}
-	tmp := dst + ".part"
-	got, err := u.downloadArtifact(ctx, m, art, tmp)
-	if err != nil {
-		return "", "", err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		return "", "", err
-	}
-	return m.Version, got, nil
 }

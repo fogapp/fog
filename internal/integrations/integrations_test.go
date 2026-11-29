@@ -205,6 +205,47 @@ func TestServiceConnectListDisconnect(t *testing.T) {
 
 // The tab lists what the consumer wants, one entry per app: never the app
 // itself, and never another app's offer it doesn't want.
+// What an offer sets only at deploy — {{public_url}}, where people open the
+// provider — is never written into the consumer's spec, nor recorded among
+// the names disconnecting removes: an operator's own value for it is not
+// "replaced" by connecting, and outlives disconnecting.
+func TestConnectLeavesDeployTimeEnvOutOfTheSpec(t *testing.T) {
+	f := newFixture(t)
+	spec, _ := apps.LatestSpec(f.st, f.glassID)
+	spec.Connection.Offers[0].Env["GLASS_PUBLIC_URL"] = apps.PublicURLTemplate
+	raw, _ := json.Marshal(spec)
+	if _, err := f.st.CreateRevision(f.glassID, string(raw), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	mine, _ := apps.LatestSpec(f.st, f.consumer.ID)
+	mine.Env = map[string]string{"GLASS_PUBLIC_URL": "https://glass.example.org"}
+	raw, _ = json.Marshal(mine)
+	if _, err := f.st.CreateRevision(f.consumer.ID, string(raw), "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if e := f.list(t).Available[0]; e.Replaces {
+		t.Error("a deploy-time variable can't replace what the operator set")
+	}
+	if _, err := f.connect(t, "glass"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := apps.LatestSpec(f.st, f.consumer.ID)
+	if got.Env["GLASS_URL"] != "http://glass" || got.Env["GLASS_PUBLIC_URL"] != "https://glass.example.org" {
+		t.Errorf("spec env after connect: %+v", got.Env)
+	}
+	rows, _ := f.st.ListIntegrations(f.consumer.ID)
+	if len(rows) != 1 || !slices.Equal(rows[0].Env, []string{"GLASS_URL"}) {
+		t.Errorf("recorded env names: %+v", rows)
+	}
+	if _, err := f.svc.Disconnect(context.Background(), f.consumer, "glass", false, "op"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = apps.LatestSpec(f.st, f.consumer.ID)
+	if _, ok := got.Env["GLASS_URL"]; ok || got.Env["GLASS_PUBLIC_URL"] != "https://glass.example.org" {
+		t.Errorf("spec env after disconnect: %+v", got.Env)
+	}
+}
+
 func TestServiceListsWhatTheAppWants(t *testing.T) {
 	f := newFixture(t)
 	hub := f.mk("hub", apps.AppSpec{Source: apps.Source{Type: "image", Image: "hub"},
@@ -500,5 +541,34 @@ func TestApplyRefusesFogsOwnAndInjectableNames(t *testing.T) {
 				t.Fatalf("%s was written: %q", name, v)
 			}
 		})
+	}
+}
+
+// Fog mints an offer for itself (its mechanic asks think) without a spec to
+// write or a row to keep, and only an offer that needs nobody's approval.
+func TestMintForAConsumerThatIsNotAnApp(t *testing.T) {
+	f := newFixture(t)
+	glass, _ := f.st.AppByName("glass")
+	id, secrets, err := f.svc.MintFor(context.Background(), "fog", glass, "telemetry")
+	if err != nil || id != "telemetry_fog" || secrets["GLASS_API_KEY"] != "key" {
+		t.Fatalf("%q %v %v", id, secrets, err)
+	}
+	if rows, _ := f.st.ListIntegrations(f.consumer.ID); len(rows) != 0 || len(f.specs.secrets) != 0 {
+		t.Fatal("nothing is recorded against an app, and no spec is written")
+	}
+	if port := f.svc.OfferPort(glass); port != 80 {
+		t.Fatalf("the offer is reached on port %d", port)
+	}
+	if _, _, err := f.svc.MintFor(context.Background(), "fog", glass, "read"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("an offer a person approves isn't fog's to take: %v", err)
+	}
+	if _, _, err := f.svc.MintFor(context.Background(), "fog", glass, "nothing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("%v", err)
+	}
+	if err := f.svc.RevokeFor(context.Background(), glass, id); err != nil {
+		t.Fatal(err)
+	}
+	if last := f.caller.calls[len(f.caller.calls)-1]; last != "DELETE glass/fog/integrations/telemetry_fog" {
+		t.Fatalf("revoked with %q", last)
 	}
 }

@@ -1,6 +1,8 @@
 import { useState } from "react";
 import Button from "../../src/components/Button";
 import Field from "../../src/components/Field";
+import { ErrorLine } from "../../src/components/Async";
+import { useErrorLine } from "../../src/lib/useErrorLine";
 
 export function IdentityScreen(props: {
   serverName: string;
@@ -13,27 +15,27 @@ export function IdentityScreen(props: {
   onDone: () => void;
 }) {
   const [confirm, setConfirm] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   const submit = () => {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(props.serverName)) {
-      setError("Server name: lowercase letters, digits, and hyphens only.");
+      err.set("Server name: lowercase letters, digits, and hyphens only.");
       return;
     }
     if (!props.username.trim()) {
-      setError("Pick a username.");
+      err.set("Pick a username.");
       return;
     }
     if (props.password.length < 10) {
-      setError("Password must be at least 10 characters.");
+      err.set("Password must be at least 10 characters.");
       return;
     }
     if (props.password !== confirm) {
-      setError("Passwords don't match.");
+      err.set("Passwords don't match.");
       return;
     }
-    setError("");
+    err.clear();
     props.onDone();
   };
 
@@ -74,7 +76,7 @@ export function IdentityScreen(props: {
         onChange={(e) => setConfirm(e.target.value)}
       />
       <p className="text-xs text-ink-muted">Time zone: {tz} (from this browser)</p>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
       <div className="flex gap-3">
         <Button className="flex-1" onClick={props.onBack}>
           Back

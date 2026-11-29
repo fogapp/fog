@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"gitea.lan/matthew/fog/internal/chunkstore"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gitea.lan/matthew/fog/internal/chunkstore"
 
 	"gitea.lan/matthew/fog/internal/jobs"
 	"gitea.lan/matthew/fog/internal/notify"
@@ -31,6 +32,10 @@ type Manager struct {
 	Log   *slog.Logger
 	// Notify is ntfy; nil is quiet.
 	Notify func(title, msg string, ok bool)
+	// Unreachable, when set, reports that an endpoint cannot be reached
+	// because the Internet is down (connectivity.Monitor.Unreachable).
+	// Sync and verification of such a target wait.
+	Unreachable func(target string) bool
 	// Passphrase returns the recovery-kit passphrase — the one secret that
 	// opens a locker on a fresh machine — or "" when unset.
 	Passphrase func() string
@@ -395,6 +400,10 @@ func (m *Manager) putLocker(ctx context.Context, c *objstore.Client, layout Layo
 	return nil
 }
 
+// SettingRewrapPending is "1" while a passphrase change is owed to a
+// locker that was out of reach when it was made.
+const SettingRewrapPending = "offsite_rewrap_pending"
+
 // NoticeRewrapFailed is up while some locker still answers only to the
 // previous passphrase.
 const NoticeRewrapFailed = "offsite-rewrap-failed"
@@ -414,10 +423,27 @@ func (m *Manager) PassphraseChanged(ctx context.Context) error {
 		return err
 	}
 	var errs []error
+	var waiting []string
 	for i := range targets {
+		// A locker out of reach because the Internet is down is owed its
+		// rewrap, not failed: the catch-up run does it (CatchUp).
+		if m.away(targets[i].Endpoint) {
+			waiting = append(waiting, targets[i].Name)
+			continue
+		}
 		if err := m.rewrapTarget(ctx, &targets[i], pass); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", targets[i].Name, err))
 		}
+	}
+	if len(waiting) > 0 {
+		m.Store.SetSetting(SettingRewrapPending, "1")
+		if len(errs) == 0 {
+			m.Store.CreateNotice(NoticeRewrapFailed, "", "The new passphrase has not reached every offsite locker yet",
+				"The Internet is unreachable, so "+strings.Join(waiting, ", ")+" still opens only with the previous recovery-kit passphrase. Fog rewraps it as soon as the Internet is back and takes this notice down; until then a recovery from that locker needs the old passphrase.")
+			return nil
+		}
+	} else {
+		m.Store.SetSetting(SettingRewrapPending, "")
 	}
 	if err := errors.Join(errs...); err != nil {
 		m.Store.CreateNotice(NoticeRewrapFailed, "", "An offsite locker still opens only with the old passphrase",
@@ -669,4 +695,43 @@ func ParseProbe(raw string) *ProbeResult {
 		return nil
 	}
 	return &p
+}
+
+// away reports whether a target's endpoint is out of reach because the
+// Internet is down.
+func (m *Manager) away(endpoint string) bool {
+	return m.Unreachable != nil && m.Unreachable(endpoint)
+}
+
+// CatchUp is the offsite part of the run that follows an outage, in the
+// order that restores protection soonest: a passphrase change owed to a
+// locker, a fresh probe of each target, the sync that uploads the backlog
+// (which also extends the locks on what is already there), and only then
+// verification — never alongside the uploads, which own the link.
+func (m *Manager) CatchUp(ctx context.Context) {
+	if v, _ := m.Store.GetSetting(SettingRewrapPending); v != "" {
+		if err := m.PassphraseChanged(ctx); err != nil {
+			m.Log.Warn("offsite: rewrapping after the outage", "err", err)
+		}
+	}
+	targets, err := m.Store.ListOffsiteTargets()
+	if err != nil {
+		return
+	}
+	for _, t := range targets {
+		if t.Role != "active" || ctx.Err() != nil {
+			continue
+		}
+		if _, _, err := m.Reprobe(ctx, t.Name); err != nil {
+			m.Log.Warn("offsite: probing after the outage", "target", t.Name, "err", err)
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	m.syncAll(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	m.verifyDue(ctx)
 }

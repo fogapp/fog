@@ -5,13 +5,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, get, post, type SshAccessStatus, type SshKey } from "../../api";
-import { LoadError, Loading, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import CopyButton from "../../components/CopyButton";
 import Field, { TextArea } from "../../components/Field";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 const KEY = ["system", "ssh"] as const;
 
@@ -21,13 +22,14 @@ export default function Ssh() {
   const [adding, setAdding] = useState(false);
   const [pub, setPub] = useState("");
   const [name, setName] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [wireError, setWireError] = useState("");
   const status = useQuery({ queryKey: KEY, queryFn: () => get<SshAccessStatus>("/api/system/ssh") });
 
   const add = useMutation({
     mutationFn: () =>
       post<{ status: SshAccessStatus; key: SshKey; wireError?: string }>("/api/system/ssh/keys", { key: pub.trim(), name: name.trim() }),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       qc.setQueryData(KEY, res.status);
       await qc.invalidateQueries({ queryKey: KEY });
@@ -35,14 +37,14 @@ export default function Ssh() {
       setPub("");
       setName("");
       setAdding(false);
-      setError("");
     },
-    onError: (e) => setError(errorText(e, "Could not add the key")),
+    onError: err.fail("Could not add the key"),
   });
   const remove = useMutation({
     mutationFn: (fp: string) => del(`/api/system/ssh/keys?fingerprint=${encodeURIComponent(fp)}`),
-    onSuccess: () => { setError(""); return qc.invalidateQueries({ queryKey: KEY }); },
-    onError: (e) => setError(errorText(e, "Could not remove the key")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
+    onError: err.fail("Could not remove the key"),
   });
 
   const st = status.data;
@@ -56,7 +58,7 @@ export default function Ssh() {
       description={<>Public keys listed here can log in to this server as <span className="font-mono">root</span>. Add a key to let someone you trust look at the machine directly; remove it when they're done.</>}
       actions={
         !adding && st?.supported && (
-          <Button onClick={() => { setAdding(true); setError(""); }}>Add key</Button>
+          <Button onClick={() => { setAdding(true); err.clear(); }}>Add key</Button>
         )
       }
     >
@@ -109,12 +111,12 @@ export default function Ssh() {
             <Button type="submit" variant="primary" disabled={add.isPending || !pub.trim()}>
               {add.isPending ? "Adding…" : "Add key"}
             </Button>
-            <Button type="button" onClick={() => { setAdding(false); setPub(""); setName(""); setError(""); }}>Cancel</Button>
+            <Button type="button" onClick={() => { setAdding(false); setPub(""); setName(""); err.clear(); }}>Cancel</Button>
           </div>
         </form>
       )}
 
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
 
       {st?.supported && keys.length > 0 && (
         <p className="flex items-center gap-2 text-xs text-ink-muted">

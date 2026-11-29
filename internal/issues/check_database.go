@@ -151,7 +151,7 @@ func (sc *Scanner) checkPGServerMismatch(ctx context.Context, sn *snapshot) repo
 			continue
 		}
 		rep.evaluated = append(rep.evaluated, a.app.ID)
-		d, err := sc.FetchDescriptor(ctx, &a.app, a.spec)
+		d, err := sc.descriptor(ctx, sn, &a)
 		if err != nil {
 			rep.findings = append(rep.findings, store.IssueFinding{
 				Kind: "pg-server-mismatch", AppID: a.app.ID, AppName: a.app.Name, Subject: "descriptor", Severity: "warning",

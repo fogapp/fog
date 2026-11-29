@@ -7,6 +7,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -588,5 +589,126 @@ func TestGuardSpaceBetweenCollectsWhenABackupIsStarved(t *testing.T) {
 	}
 	if left, _ := st.ListBackups(app.ID, 10); len(left) != 1 {
 		t.Fatalf("collecting thins nothing: %d left", len(left))
+	}
+}
+
+// diskScaledByStore is a 100 GiB disk holding other bytes besides the
+// store, each byte the store holds counted scale times — so a store of a
+// few megabytes in a test weighs gigabytes against the free floor.
+func diskScaledByStore(t *testing.T, cs *chunkstore.Store, other, scale uint64) {
+	t.Helper()
+	swapVar(t, &diskUseSeam, func(string) (uint64, uint64, bool) {
+		st, err := cs.Stats()
+		if err != nil {
+			return 0, 0, false
+		}
+		return other + uint64(st.Bytes)*scale, 100 << 30, true
+	})
+}
+
+// A write short of room on a disk still under the line (the 9 Nov night:
+// 86% used) has the store collect what is let go before it starts, and
+// goes ahead once that makes room; one that still cannot fit is refused
+// up front with what it needed, rather than filling the disk part way.
+func TestEnsureRoomCollectsFirstThenRefuses(t *testing.T) {
+	m, st := legacyBackupManager(t)
+	t.Cleanup(m.CloseChunkStore)
+	app, _ := st.AppByName("demo")
+	cs, _ := m.ChunkStore()
+	var ids []int64
+	for i := 0; i < 6; i++ {
+		ids = append(ids, storeBackupOf(t, m, st, cs, app, fmt.Sprintf("2026110%d-030000", i+1), s0.AddDate(0, 0, i), 256<<10))
+	}
+	for _, id := range ids[:5] {
+		b, _ := st.BackupByID(id)
+		m.dropFromStore(b)
+		st.DeleteBackup(id)
+	}
+	// About 6 GiB held by the store on an 88%-full disk: 12 GiB free, and
+	// an 8 GiB write would leave less than the 5 GiB floor.
+	diskScaledByStore(t, cs, 82<<30, 4096)
+	if err := m.ensureRoom(context.Background(), "a backup of demo", 8<<30); err != nil {
+		t.Fatalf("collecting made room, yet the write was refused: %v", err)
+	}
+	if left, _ := st.ListBackups(app.ID, 10); len(left) != 1 {
+		t.Fatalf("collecting was enough; nothing is thinned: %d left", len(left))
+	}
+
+	// Nothing left to let go and nothing thinnable: refused, saying why.
+	err := m.ensureRoom(context.Background(), "a backup of demo", 20<<30)
+	if !errors.Is(err, ErrBackupDiskFull) || !strings.Contains(err.Error(), "must stay free") {
+		t.Fatalf("a write that cannot fit must be refused up front: %v", err)
+	}
+}
+
+// A backup the disk has no room for is refused before the app is touched
+// or a snapshot directory made.
+func TestBackupAppRefusedWithoutRoom(t *testing.T) {
+	m, st := legacyBackupManager(t)
+	t.Cleanup(m.CloseChunkStore)
+	swapVar(t, &diskUseSeam, func(string) (uint64, uint64, bool) { return 99 << 30, 100 << 30, true })
+	if _, err := m.BackupApp(context.Background(), "demo", "manual"); !errors.Is(err, ErrBackupDiskFull) {
+		t.Fatalf("want the backup refused for room: %v", err)
+	}
+	app, _ := st.AppByName("demo")
+	if list, _ := st.ListBackups(app.ID, 10); len(list) != 0 {
+		t.Fatalf("a refused backup left %d rows", len(list))
+	}
+	if ents, _ := os.ReadDir(filepath.Join(m.baseDir(), "demo")); len(ents) != 0 {
+		t.Fatalf("a refused backup left %d snapshot directories", len(ents))
+	}
+}
+
+// The need is the last backup's directory plus what its store copy added,
+// not the directory twice over: the store keeps only what changed.
+func TestBackupNeedFollowsLastBackup(t *testing.T) {
+	m, st := legacyBackupManager(t)
+	t.Cleanup(m.CloseChunkStore)
+	if got := m.backupNeed("demo"); got != defaultBackupNeed+packScratch {
+		t.Fatalf("first backup needs %d", got)
+	}
+	app, _ := st.AppByName("demo")
+	cs, _ := m.ChunkStore()
+	storeBackupOf(t, m, st, cs, app, "20261101-030000", s0, 64<<10)
+	first := m.backupNeed("demo")
+	// The same bytes again add next to nothing to the store.
+	w, _ := cs.Begin(Series("demo"))
+	w.AddBytes("artifact.tar", 0o600, []byte("x"))
+	snap, _ := w.Commit("20261102-030000", s0.AddDate(0, 0, 1), nil)
+	id, _ := st.CreateArtifactBackupAt(app.ID, "scheduled", filepath.Join(m.baseDir(), "demo", "20261102-030000"), 64<<10, "", "", "", s0.AddDate(0, 0, 1).Format(time.RFC3339))
+	st.SetBackupStore(id, snap.ID, "", "")
+	second := m.backupNeed("demo")
+	if first <= 64<<10+packScratch || second >= first {
+		t.Fatalf("need after a full copy %d, after a small one %d", first, second)
+	}
+}
+
+// A run of scheduled backups starting on a disk past the line brings it
+// back under first; one under the line is left alone.
+func TestGuardBeforeRun(t *testing.T) {
+	m, st := legacyBackupManager(t)
+	t.Cleanup(m.CloseChunkStore)
+	app, _ := st.AppByName("demo")
+	cs, _ := m.ChunkStore()
+	var ids []int64
+	for i := 0; i < 6; i++ {
+		ids = append(ids, storeBackupOf(t, m, st, cs, app, fmt.Sprintf("2026110%d-030000", i+1), s0.AddDate(0, 0, i), 256<<10))
+	}
+	for _, id := range ids[:5] {
+		b, _ := st.BackupByID(id)
+		m.dropFromStore(b)
+		st.DeleteBackup(id)
+	}
+	held, _ := cs.Stats()
+	// 89%: under the line, nothing is collected.
+	diskFollowingStore(t, cs, uint64(held.Bytes)/3, uint64(held.Bytes)*1333/1000*100/89)
+	m.guardBeforeRun(context.Background())
+	if now, _ := cs.Stats(); now.Bytes != held.Bytes {
+		t.Fatal("collected under the line")
+	}
+	diskFollowingStore(t, cs, uint64(held.Bytes)/3, uint64(held.Bytes)*14/10)
+	m.guardBeforeRun(context.Background())
+	if after, _ := cs.Stats(); after.Bytes*3 > held.Bytes {
+		t.Fatalf("past the line the deleted backups' space must come back before the run: %d of %d still held", after.Bytes, held.Bytes)
 	}
 }

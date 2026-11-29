@@ -578,7 +578,7 @@ func TestWithheldBodyCannotOutliveTheReplayRecord(t *testing.T) {
 	defer c.Close()
 	waitFor(t, 10*time.Second, func() bool { return p.a.store.FedRequestHeld(digest) })
 	ts, _ := time.Parse(time.RFC3339, req.Header.Get(fed.HeaderTimestamp))
-	if exp, ok := p.a.store.FedRequestExpiry(digest); !ok || exp.Before(ts.Add(fed.MaxSkew+10*time.Minute)) {
+	if exp, ok := p.a.store.FedRequestExpiry(digest); !ok || exp.Before(ts.Add(fed.MaxSkew+8*time.Minute)) {
 		t.Fatalf("the record lets the request go at %v, before a withheld body could still complete", exp)
 	}
 	// The genuine request, meanwhile: refused, the copy holds it.

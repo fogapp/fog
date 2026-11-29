@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"gitea.lan/matthew/fog/internal/chunkstore"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -18,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"gitea.lan/matthew/fog/internal/chunkstore"
 
 	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/jobs"
@@ -326,12 +327,9 @@ func (m *Manager) validateDir(root, what string) error {
 	// The unit's ProtectSystem/ProtectHome make whole trees read-only to
 	// fogd without any error at path-checking time; only a write proves
 	// the directory is usable.
-	probe, err := os.CreateTemp(root, ".fog-probe-*")
-	if err != nil {
+	if err := fsx.CanWrite(root); err != nil {
 		return fmt.Errorf("%s is not writable by fog: %w", root, err)
 	}
-	probe.Close()
-	os.Remove(probe.Name())
 	return nil
 }
 

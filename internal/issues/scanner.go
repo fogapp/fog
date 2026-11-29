@@ -8,14 +8,15 @@ package issues
 
 import (
 	"context"
-	"gitea.lan/matthew/fog/internal/compute"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/appcall"
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
+	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/nas"
@@ -42,6 +43,9 @@ type Scanner struct {
 	PG              *pg.Manager
 	Nas             *nas.Manager
 	DataDir         string
+	// CertExpiry answers when the certificate the proxy serves for a host
+	// expires; nil asks the proxy on this machine.
+	CertExpiry func(ctx context.Context, host string) (time.Time, error)
 
 	// Function fields for cross-subsystem reach (the janitor's BackupsRoot
 	// idiom): each is exactly what a check needs, and each is fakeable.
@@ -60,9 +64,6 @@ type Scanner struct {
 	// ownership alone, and there is then nothing to verify.
 	FilesOwner  func() (uid, gid int, ok bool)
 	SecretValue func(appID int64, key string) (string, error)
-	// ComputeStuck is each machine online but stuck behind fog's release
-	// of fog-node. nil skips the check.
-	ComputeStuck func() []compute.Machine
 	// FogdPort is the port fogd listens on (0 = unknown), which no app may
 	// publish (check_fogports.go).
 	FogdPort func() int
@@ -76,11 +77,27 @@ type Scanner struct {
 	// (check_fogports.go).
 	Waiting func() map[string]string
 
+	// RepoFile reads a file from the root of an app's checkout, as its last
+	// build fetched it (check_manifest.go); nil reads none. A missing file
+	// or checkout is an fs.ErrNotExist.
+	RepoFile func(app, name string) ([]byte, error)
+
+	// Apps asks the apps that report their own issues (check_reported.go);
+	// nil asks none.
+	Apps *appcall.Caller
+
 	// checksOverride replaces the registry in tests.
 	checksOverride []check
 
-	mu       sync.Mutex   // one sweep at a time; a manual scan can't stack
-	lastScan atomic.Value // RFC3339 of the last completed sweep
+	mu sync.Mutex // one sweep at a time; a manual scan can't stack
+	// reportedMu is the same for the apps' own issues, which have a loop
+	// of their own.
+	reportedMu sync.Mutex
+	lastScan   atomic.Value // RFC3339 of the last completed sweep
+	// buildSteps keeps each deploy's parsed build steps between sweeps
+	// (checkBuildStepSlow): a finished deploy's log never changes. Only
+	// that check, inside a sweep, touches it.
+	buildSteps map[int64][]build.Step
 }
 
 // Loop runs sweeps forever. The first fires a few minutes after boot —
@@ -123,6 +140,9 @@ func (sc *Scanner) Sweep(ctx context.Context) {
 	var resMu sync.Mutex
 	var total store.IssueSyncResult
 	for _, ck := range registry {
+		if ck.own {
+			continue
+		}
 		wg.Add(1)
 		go func(ck check) {
 			defer wg.Done()
@@ -167,6 +187,9 @@ func (sc *Scanner) Sweep(ctx context.Context) {
 	wg.Wait()
 
 	sc.report(&total)
+	// What the apps say is wrong keeps its own, quicker loop; a sweep
+	// someone asked for reads it too.
+	sc.SweepReported(ctx)
 	// Resolved rows age out in internal/retention, on the scan's hourly
 	// cadence.
 	sc.lastScan.Store(time.Now().UTC().Format(time.RFC3339))

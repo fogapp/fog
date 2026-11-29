@@ -2,20 +2,12 @@ package store
 
 import "testing"
 
-func TestFedPeersByInstanceIDsAndFanoutEnqueue(t *testing.T) {
+func TestFanoutEnqueue(t *testing.T) {
 	t.Parallel()
 
 	s := testStore(t)
 	a, _ := s.CreatePairedPeer("inst-a", "a", "", "pk-a")
 	b, _ := s.CreatePairedPeer("inst-b", "b", "", "pk-b")
-
-	peers, err := s.FedPeersByInstanceIDs([]string{"inst-a", "inst-b", "inst-gone"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(peers) != 2 {
-		t.Fatalf("peers: %+v", peers)
-	}
 
 	if err := s.EnqueueFedOutboxAll([]int64{a.ID, b.ID}, "chat", "room", `{"x":1}`); err != nil {
 		t.Fatal(err)

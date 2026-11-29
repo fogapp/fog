@@ -139,6 +139,42 @@ func TestChangeInvalidatesOnlyAffectedManifests(t *testing.T) {
 	}
 }
 
+// The sweep drops a cached manifest once it is past its TTL, whether or not
+// anyone asks for it again, and keeps a fresh one.
+func TestSweepDropsExpiredManifests(t *testing.T) {
+	t.Parallel()
+
+	s, peer, root := manifestFixture(t)
+	for _, d := range []string{"A", "B"} {
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+		os.WriteFile(filepath.Join(root, d, "f.txt"), []byte(d), 0o644)
+	}
+	indexed(s, "A", "B")
+	a, b := share(t, s, peer, "A"), share(t, s, peer, "B")
+	for _, sh := range []*store.FileFedShare{a, b} {
+		if _, err := s.Manifest(sh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.manifestMu.Lock()
+	s.manifests[a.ID].builtAt = time.Now().Add(-manifestTTL - time.Second)
+	s.manifestMu.Unlock()
+	s.sweepManifests(time.Now())
+	s.manifestMu.Lock()
+	_, aCached := s.manifests[a.ID]
+	_, bCached := s.manifests[b.ID]
+	s.manifestMu.Unlock()
+	if aCached {
+		t.Error("an expired manifest outlived the sweep")
+	}
+	if !bCached {
+		t.Error("a fresh manifest was swept")
+	}
+	if m, err := s.Manifest(a); err != nil || entry(m, "f.txt").Kind != "file" {
+		t.Fatalf("a swept share's manifest is rebuilt on demand: %v", err)
+	}
+}
+
 // A share stays dirty until the next nudge goes out; its manifest must not
 // be rebuilt on every request in the meantime, and must still reflect the
 // changes that dirtied it.

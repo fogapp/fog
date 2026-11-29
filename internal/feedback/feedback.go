@@ -137,6 +137,9 @@ func (f *Forwarder) Loop(ctx context.Context, interval time.Duration) {
 	f.outbox().Loop(ctx, interval)
 }
 
+// Flush tries every delivery due now, without waiting for the loop's tick.
+func (f *Forwarder) Flush(ctx context.Context) { f.outbox().Flush(ctx) }
+
 // SendNow tries one report's deliveries immediately, so the person who just
 // pressed Send can be told whether it arrived. Bounded by ctx: a peer that
 // is away leaves the report queued, which is then the true answer.

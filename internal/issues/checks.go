@@ -15,8 +15,11 @@ type check struct {
 	// also lists further kinds the same run files, for a check that sees
 	// several problems in one pass. Each kind syncs on its own.
 	also     []string
-	category string // database | backups | network | storage | runtime | host
+	category string // database | backups | network | storage | runtime | host | app
 	run      func(ctx context.Context, sn *snapshot) report
+	// own marks a check that runs on a loop of its own (SweepReported): the
+	// hourly sweep leaves it out, and it is here to be listed.
+	own bool
 }
 
 // kinds is every kind the check files.
@@ -60,9 +63,12 @@ func (sc *Scanner) checks() []check {
 		{kind: "mdns-collision", category: "network", run: checkMdnsCollision},
 		{kind: "docker-subnet-overlap", category: "network", run: checkDockerSubnetOverlap},
 		{kind: "tunnel-service", category: "network", run: sc.checkTunnelService},
+		{kind: "certificate-expiring", category: "network", run: sc.checkCertificateExpiring},
+		{kind: "names-need-internet", category: "network", run: sc.checkNamesNeedInternet},
 		{kind: "backup-unscheduled", category: "backups", run: checkBackupUnscheduled},
 		{kind: "backup-unverified-mode", category: "backups", run: checkBackupUnverifiedMode},
 		{kind: "backup-secrets-drift", category: "backups", run: sc.checkBackupSecretsDrift},
+		{kind: "backup-external-uncovered", category: "backups", run: sc.checkBackupExternalUncovered},
 		{kind: "offsite-unconfigured", category: "backups", run: checkOffsiteUnconfigured},
 		{kind: "offsite-grade", category: "backups", run: checkOffsiteGrade},
 		{kind: "volume-off-share", category: "storage", run: checkVolumeOffShare},
@@ -73,14 +79,15 @@ func (sc *Scanner) checks() []check {
 		{kind: "app-mount-stale", category: "storage", run: sc.checkMountStale},
 		{kind: "container-drift", category: "runtime", run: sc.checkContainerDrift},
 		{kind: "stale-domain-env", category: "runtime", run: sc.checkStaleDomainEnv},
+		{kind: "build-step-slow", category: "runtime", run: sc.checkBuildStepSlow},
+		{kind: "manifest-additions", category: "runtime", run: sc.checkManifestNews},
 		{kind: "host-env", category: "host", run: sc.checkHostEnv},
 		{kind: "docker-missing", category: "host", run: sc.checkDockerMissing},
-		{kind: "compute-never-connected", category: "host", run: sc.checkComputeNeverConnected},
-		{kind: "compute-out-of-date", category: "host", run: sc.checkComputeOutOfDate},
 		{kind: "pg-dump-skew", category: "database", run: sc.checkPGDumpSkew},
 		{kind: "pg-server-mismatch", category: "database", run: sc.checkPGServerMismatch},
 		{kind: "pg-extension-missing", category: "database", run: sc.checkPGExtensionMissing},
 		{kind: "postgres-upgrade-available", category: "database", run: sc.checkPGUpgradeAvailable},
+		{kind: KindAppReported, category: "app", own: true, run: func(ctx context.Context, _ *snapshot) report { return sc.reported(ctx) }},
 	}
 }
 

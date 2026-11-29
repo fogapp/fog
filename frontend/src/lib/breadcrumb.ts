@@ -28,9 +28,6 @@ export function crumbsFor(pathname: string, search: string, opts: { basic: boole
 
   if (pathname === paths.federation) return [{ label: "Connect" }];
 
-  // Chat names the room in its own header, the way Drive names the folder.
-  if (pathname === "/chat" || pathname.startsWith("/chat/")) return [{ label: "Chat" }];
-
   if (pathname === paths.trash) return [{ label: "Drive", to: paths.files() }, { label: "Trash" }];
 
   // Drive is the exception: the folder path is spelled by the page's own

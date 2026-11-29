@@ -74,6 +74,10 @@ func (s *Server) handleConnectIntegration(w http.ResponseWriter, r *http.Request
 		return
 	}
 	actor := s.actor(r)
+	if len(req.Providers) > 0 {
+		s.connectIntegrations(w, r, consumer, req, actor)
+		return
+	}
 	consent, err := s.integrations().Connect(r.Context(), consumer, req, returnBase(r), actor)
 	if err != nil {
 		writeIntegrationError(w, err)
@@ -84,6 +88,59 @@ func (s *Server) handleConnectIntegration(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"deploying": s.deployAfterIntegration(consumer, req.Deploy, actor)})
+}
+
+// connectIntegrations connects each provider in turn and redeploys once
+// after them all, so connecting several doesn't queue a redeploy per
+// provider behind the app's lock. Each connect stands alone: one refused
+// leaves the others connected, and the answer says how each went.
+func (s *Server) connectIntegrations(w http.ResponseWriter, r *http.Request, consumer *store.App, req integrations.ConnectRequest, actor string) {
+	svc := s.integrations()
+	list, err := svc.List(r.Context(), consumer)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	consent := map[string]bool{}
+	for _, e := range append(list.Connected, list.Available...) {
+		if e.Consent {
+			consent[e.Provider] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range req.Providers {
+		if consent[p] {
+			writeErr(w, http.StatusConflict, p+" asks for approval in "+p+" first — connect it on its own")
+			return
+		}
+		if seen[p] {
+			writeErr(w, http.StatusBadRequest, p+" is named twice")
+			return
+		}
+		seen[p] = true
+	}
+	results := make([]integrations.ConnectResult, 0, len(req.Providers))
+	connected := false
+	for _, p := range req.Providers {
+		res := integrations.ConnectResult{Provider: p}
+		// No consent offer was asked of, so no consent URL comes back.
+		if _, err := svc.Connect(r.Context(), consumer, integrations.ConnectRequest{Provider: p}, returnBase(r), actor); err != nil {
+			var ie *integrations.Error
+			if errors.As(err, &ie) {
+				res.Error = ie.Msg
+			} else {
+				s.log.Error("integration: connect", "app", consumer.Name, "provider", p, "err", err)
+				res.Error = "Couldn't connect to " + p
+			}
+		} else {
+			connected = true
+		}
+		results = append(results, res)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"results":   results,
+		"deploying": s.deployAfterIntegration(consumer, req.Deploy && connected, actor),
+	})
 }
 
 // returnBase is fog's own address as the browser reaches it: the request's

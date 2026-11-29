@@ -15,6 +15,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/appevents"
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/glass"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -87,6 +88,12 @@ func (s *Server) handleAppEventsRead(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	waitSec, _ := strconv.Atoi(q.Get("wait"))
 	wait := min(time.Duration(max(waitSec, 0))*time.Second, maxEventWait)
+	if wait > 0 {
+		// A long poll's duration is how long the stream stayed quiet, not
+		// how slow fog was: left in, HUD's always-open read would top
+		// Glass's slowest endpoints. Like a log stream, it isn't reported.
+		glass.FromContext(r.Context()).Discard()
+	}
 	page, err := s.events.Read(r.Context(), after, limit, wait)
 	if err != nil {
 		writeError(w, err)

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/nas"
 )
 
@@ -114,7 +115,7 @@ func (s *Server) handleFsList(w http.ResponseWriter, r *http.Request) {
 	if path != "/" {
 		resp.Parent = filepath.Dir(path)
 	}
-	if total, free, err := diskUsage(path); err == nil {
+	if total, free, err := fsx.DiskSpace(path); err == nil {
 		resp.TotalBytes, resp.FreeBytes = total, free
 	}
 

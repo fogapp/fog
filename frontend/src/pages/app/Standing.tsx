@@ -1,6 +1,6 @@
 // The standing column: what needs you, when anything does, then the facts
 // about the app that are always true, beside whatever the Overview tab is
-// showing. Where the code lives, version and the update
+// showing. Where the code lives with the version and the update
 // waiting on it, the address it answers on, the container as Docker describes it, the volumes as
 // Drive holds them, who else holds a copy, and what the app depends on. Stop and Uninstall live under the
 // subheader's More…. Rendered on Overview only; every other tab takes the
@@ -15,10 +15,11 @@ import { paths } from "../../lib/paths";
 import { useAppOffsite, useCatalogEntry, type AppVolume } from "../../lib/useAppData";
 import { federationQuery } from "../../queries";
 import { placementLabel } from "../../lib/volumePlacement";
+import { toneClass } from "../../lib/updates";
 import type { AppActions, AppModal } from "./Actions";
 import { AddressGroup } from "./Address";
 import { NeedsGroup, useNeeds } from "./Overview";
-import { SourceGroup, useSourceLink } from "./Source";
+import { SourceLine } from "./Source";
 import { Bar, Dot, Group, Key, Pill, SlotLink, whenShort } from "./cockpit";
 
 // The column's groups breathe more than the left column's: each is a few
@@ -49,10 +50,8 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
   });
   return (
     <aside className="border-t border-hair px-4 py-[26px] pb-10 sm:px-6 lg:border-l lg:border-t-0 lg:px-[26px]">
-      <NeedsGroup needs={needs} gap={GAP} />
-      <SourceGroup name={name} detail={detail} gap={GAP} first={needs.length === 0} />
-      <Version name={name} detail={detail} status={status} statusKnown={statusKnown} container={container} actions={actions} onOpen={onOpen}
-        first={needs.length === 0} />
+      <Version name={name} detail={detail} status={status} statusKnown={statusKnown} container={container} actions={actions} onOpen={onOpen} />
+      <NeedsGroup needs={needs} gap={GAP} first={false} />
       <AddressGroup name={name} detail={detail} status={status} gap={GAP} onSaved={onSaved} />
       <ContainerGroup detail={detail} status={status} container={container} containerError={containerError} />
       <DriveGroup volumes={volumes} filesStatus={filesStatus} onGoDrive={onGoDrive} />
@@ -62,11 +61,13 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
   );
 }
 
-// first: whether Version may open the column — only when nothing above it
-// (Needs you, Source) is showing.
-function Version({ name, detail, status, statusKnown, container, actions, onOpen, first }: {
+// Version opens the column: where the code comes from, then what is
+// running and what is newer. The last update check's verdict heads it —
+// it is about this app's version, and kept out of the subheader, whose
+// one row it used to wrap.
+function Version({ name, detail, status, statusKnown, container, actions, onOpen }: {
   name: string; detail: AppDetailT; status?: AppStatus; statusKnown: boolean; container?: AppContainer;
-  actions: AppActions; onOpen: (m: AppModal) => void; first: boolean;
+  actions: AppActions; onOpen: (m: AppModal) => void;
 }) {
   const isGit = detail.spec.source.type === "git";
   const ref = isGit
@@ -74,9 +75,12 @@ function Version({ name, detail, status, statusKnown, container, actions, onOpen
     : tagOf(container?.image || status?.image || detail.spec.source.image || "");
   const policy = detail.spec.updatePolicy || "manual";
   const available = statusKnown && !!status?.updateAvailable;
-  const { shown: sourceShown } = useSourceLink(name, detail);
   return (
-    <Group title="Version" first={first && !sourceShown} gap={GAP} right={available ? <Pill tone="ok">Update</Pill> : undefined}>
+    <Group title="Version" first gap={GAP} right={available ? <Pill tone="ok">Update</Pill> : undefined}>
+      {actions.verdict && (
+        <div role="status" className={`mb-2 text-hint ${toneClass[actions.verdict.tone]}`}>{actions.verdict.text}</div>
+      )}
+      <SourceLine name={name} detail={detail} />
       <div className="font-mono text-cell text-ink">{ref}</div>
       <div className={`mt-1 text-hint ${available ? "text-accent" : "text-ink-muted"}`}>
         {!statusKnown

@@ -20,7 +20,7 @@ import { useAction } from "../lib/useAction";
 import { control } from "./Field";
 import { buttonClass } from "./Button";
 
-const dirsKey = (path: string) => ["files", "app-folders", path] as const;
+const dirsKey = (path: string) => [...filesKey, "app-folders", path] as const;
 
 function useDirs(path: string, enabled: boolean) {
   return useQuery({

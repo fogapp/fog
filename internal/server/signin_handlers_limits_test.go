@@ -200,7 +200,7 @@ func TestCredentialsChangeOnlyWithAFreshProof(t *testing.T) {
 		t.Fatalf("after confirming: %d %s", w.Code, w.Body)
 	}
 
-	// The same token as a bearer — a chat device's way in — manages nothing
+	// The same token as a bearer manages nothing
 	// (a web sign-in isn't even a session as a bearer: resolvePerson).
 	bearer := func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+op.Value) }
 	for path, body := range map[string]string{
@@ -211,17 +211,14 @@ func TestCredentialsChangeOnlyWithAFreshProof(t *testing.T) {
 			t.Errorf("%s with a bearer token: %d %s", path, w.Code, w.Body)
 		}
 	}
-	// Nor does a chat device's own session, even from a cookie.
+	// Nor does a session fog once minted for a chat device, even from a
+	// cookie: it is no one at all (signin_handlers_browser.go).
 	p, _ := srv.store.PersonByHandle("admin")
-	dev, err := srv.store.CreatePersonDevice(p.ID, "phone", "ios", []byte("device-key-0123456789abcdef0123456"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	execSQL(t, srv.store, fmt.Sprintf(`INSERT INTO people_devices (id, person_id, name, kind, device_key, created_at, last_seen_at) VALUES (7, %d, 'phone', 'ios', x'00', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, p.ID))
 	tok, digest := auth.NewToken()
-	if _, err := srv.store.CreatePersonSession(p.ID, dev, digest, "chat", time.Hour, "", "", []string{"pop"}); err != nil {
+	if _, err := srv.store.CreatePersonSession(p.ID, 7, digest, "chat", time.Hour, "", "", []string{"pop"}); err != nil {
 		t.Fatal(err)
 	}
-	// (Outside chat it is no one at all: signin_handlers_device.go.)
 	if w := do(t, h, "POST", "/api/people/me/passkeys/begin", "", withCookie(&http.Cookie{Name: auth.CookieName, Value: tok})); w.Code != http.StatusForbidden && w.Code != http.StatusUnauthorized {
 		t.Fatalf("a chat device's session added a passkey: %d", w.Code)
 	}

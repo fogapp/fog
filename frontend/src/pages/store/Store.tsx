@@ -1,42 +1,57 @@
 // The store's front page, and the switch to one app's listing. Browsing is
-// a search box, the categories as pills, a featured row of the apps with
-// pictures, and every category as a section of cards — each card the
-// icon, the name, one line, and what pressing it will get you: an
-// install, an app that is already here, or the reason it can't run.
+// a search box, the categories as pills — Certified among them, for the
+// apps built for Fog — a featured row, and every category as a section of
+// cards: each card the icon, the name, one line, and what pressing it
+// will get you: an install, an app that is already here, or the reason it
+// can't run.
 //
-// Only enabled entries appear; which ones is decided in Settings ›
-// Preferences › App store. ?app=<id> opens a listing, so a card, a companion, or a link from
-// anywhere else lands on the same page.
+// Only enabled entries appear; which ones is decided in the store's own
+// settings (StoreSettings.tsx), behind the cog at the end of the search
+// row: ?settings=1. ?app=<id> opens a listing, so a card, a companion, or
+// a link from anywhere else lands on the same page.
 
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
+import { BadgeCheck, Settings } from "lucide-react";
 import type { Capacity, CatalogEntry, CatalogResponse } from "../../api";
 import AppIcon from "../../components/AppIcon";
-import CapacityBar from "../../components/CapacityBar";
+import CertifiedBadge from "../../components/CertifiedBadge";
 import { LoadError, Loading } from "../../components/Async";
 import { SectionHead } from "../../components/Section";
-import Tabs from "../../components/Tabs";
+import { FilterPills } from "../../components/Tabs";
 import { useApps } from "../../lib/useApps";
-import { TONE_TEXT, approx, cardLine, useCapacity } from "../../lib/useCapacity";
+import { TONE_TEXT, cardLine, useCapacity } from "../../lib/useCapacity";
 import { paths } from "../../lib/paths";
 import Listing from "./Listing";
-import SettingsLink from "../../components/SettingsLink";
+import StoreSettings from "./StoreSettings";
 import { catalogQuery } from "../../queries";
 import { control } from "../../components/Field";
 import { buttonClass } from "../../components/Button";
+import { Hint } from "@/fog-ui/fog/hint";
 
-const ALL = "all";
+// Two pills that aren't categories of the catalog's: everything, and the
+// apps built for Fog. Spelled so no catalog's category can collide.
+const ALL = "\u0000all";
+const CERTIFIED = "\u0000certified";
+
+// How many apps the featured row adds beyond the certified ones.
+const FEATURED_PICKS = 3;
 
 export default function Store() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const appId = params.get("app");
+  const settings = params.has("settings");
   const catalog = useQuery({
     ...catalogQuery,
   });
   const apps = useApps();
   const installed = useMemo(() => new Set((apps.data ?? []).map((a) => a.name)), [apps.data]);
+
+  // The settings draw their own loading and failure: the way out of a
+  // catalog that won't load is on that page.
+  if (settings && !appId) return <StoreSettings />;
 
   if (!catalog.data) {
     return catalog.isError
@@ -82,10 +97,19 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
   // Categories in catalog order — the order the sections appear in.
   const categories = useMemo(() => [...new Set(enabled.map((e) => e.category))], [enabled]);
 
+  const anyCertified = enabled.some((e) => e.certified);
+  const pills = [
+    { id: ALL, label: "All" },
+    ...(anyCertified ? [{ id: CERTIFIED, label: "Certified", icon: BadgeCheck }] : []),
+    ...categories.map((c) => ({ id: c, label: c })),
+  ];
+  // A pill that has gone — its last app switched off — falls back to All.
+  const active = pills.some((p) => p.id === category) ? category : ALL;
+
   const q = search.trim().toLowerCase();
   const shown = enabled.filter(
     (e) =>
-      (category === ALL || e.category === category) &&
+      (active === ALL || (active === CERTIFIED ? !!e.certified : e.category === active)) &&
       (!q ||
         e.title.toLowerCase().includes(q) ||
         e.description.toLowerCase().includes(q) ||
@@ -94,10 +118,18 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
   const grouped = new Map<string, CatalogEntry[]>();
   for (const e of shown) grouped.set(e.category, [...(grouped.get(e.category) ?? []), e]);
 
-  // The featured row: the first few apps with pictures, when nothing has
-  // narrowed the page. A search or a category is the operator's own
-  // shortlist, and a row of unrelated apps above it is in the way.
-  const featured = !q && category === ALL ? enabled.filter((e) => e.screenshots?.length).slice(0, 3) : [];
+  // The featured row: every app built for Fog, then the first few others
+  // with pictures — when nothing has narrowed the page. A search or a
+  // category is the operator's own shortlist, and a row of unrelated apps
+  // above it is in the way. An app already here isn't featured: the row
+  // is for what the household might add next.
+  const fresh = enabled.filter((e) => !installed.has(e.id));
+  const featured = !q && active === ALL
+    ? [
+        ...fresh.filter((e) => e.certified),
+        ...fresh.filter((e) => !e.certified && e.screenshots?.length).slice(0, FEATURED_PICKS),
+      ]
+    : [];
 
   return (
     <div className="space-y-10">
@@ -109,29 +141,30 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
           aria-label="Search the app store"
           className={`${control} w-full max-w-xs`}
         />
-        {categories.length > 1 && (
-          <Tabs
-            variant="pills"
-            label="Category"
-            active={category}
-            onChange={setCategory}
-            items={[{ id: ALL, label: "All" }, ...categories.map((c) => ({ id: c, label: c }))]}
-          />
+        {pills.length > 2 && (
+          <FilterPills label="Category" active={active} onChange={setCategory} items={pills} />
         )}
+        <Hint text="App store settings">
+          <Link
+            to={paths.storeSettings}
+            aria-label="App store settings"
+            className={`${buttonClass("ghost")} ml-auto !px-2`}
+          >
+            <Settings aria-hidden />
+          </Link>
+        </Hint>
       </div>
-
-      {capacity.data && <Machine cap={capacity.data} />}
 
       {enabled.length === 0 && (
         <p className="text-sm text-ink-muted">
-          No apps are enabled yet. Choose which ones appear in{" "}
-          <SettingsLink to="preferences/app-store" className="text-accent hover:underline" />.
+          No apps are enabled yet. Choose which ones appear in the{" "}
+          <Link to={paths.storeSettings} className="text-accent hover:underline">app store's settings</Link>.
         </p>
       )}
       {enabled.length > 0 && shown.length === 0 && (
         <p className="text-sm text-ink-muted">
-          No apps match “{search.trim()}”{category !== ALL ? ` under ${category}` : ""}.
-          {hidden > 0 && <> {hidden} more {hidden === 1 ? "is" : "are"} hidden — see <SettingsLink to="preferences/app-store" />.</>}
+          No apps match “{search.trim()}”{active !== ALL ? ` under ${active === CERTIFIED ? "Certified" : active}` : ""}.
+          {hidden > 0 && <> {hidden} more {hidden === 1 ? "is" : "are"} hidden — see the <Link to={paths.storeSettings} className="underline">app store's settings</Link>.</>}
         </p>
       )}
 
@@ -145,21 +178,27 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
                 to={paths.storeApp(e.id)}
                 className="group overflow-hidden rounded-lg border border-veil-edge bg-veil transition-colors hover:border-edge-hover"
               >
-                <div className="aspect-[16/9] overflow-hidden border-b border-hair bg-code">
-                  <img
-                    src={e.screenshots![0].src}
-                    alt={e.screenshots![0].alt}
-                    loading="lazy"
-                    className="h-full w-full object-cover object-top"
-                  />
+                {/* No picture yet: the app's own icon stands in, so the row
+                    keeps one shape. */}
+                <div className="flex aspect-[16/9] items-center justify-center overflow-hidden border-b border-hair bg-code">
+                  {e.screenshots?.length ? (
+                    <img
+                      src={e.screenshots[0].src}
+                      alt={e.screenshots[0].alt}
+                      loading="lazy"
+                      className="h-full w-full object-cover object-top"
+                    />
+                  ) : (
+                    <AppIcon entry={e} size={88} />
+                  )}
                 </div>
                 <div className="flex items-center gap-3 p-3.5">
                   <AppIcon entry={e} size={44} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-ink">{e.title}</span>
+                    <Title entry={e} />
                     <span className="block truncate text-hint text-ink-muted">{e.description}</span>
                   </span>
-                  <Chip entry={e} installed={installed.has(e.id)} />
+                  <Chip entry={e} installed={false} />
                 </div>
               </Link>
             ))}
@@ -179,7 +218,7 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
               >
                 <AppIcon entry={e} size={56} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium text-ink">{e.title}</span>
+                  <Title entry={e} />
                   <span className="mt-0.5 line-clamp-2 text-hint leading-snug text-ink-muted">{e.description}</span>
                   {/* Already here: what it would add is moot, so no verdict. */}
                   <Cost entry={e} fit={installed.has(e.id) ? undefined : fits[e.id]} />
@@ -193,51 +232,22 @@ function Browse({ catalog, installed }: { catalog: CatalogResponse; installed: S
 
       {hidden > 0 && shown.length > 0 && (
         <p className="text-hint text-ink-muted">
-          {hidden} more {hidden === 1 ? "app is" : "apps are"} not shown. Choose which appear in{" "}
-          <SettingsLink to="preferences/app-store" className="text-ink-muted hover:text-ink hover:underline" />.
+          {hidden} more {hidden === 1 ? "app is" : "apps are"} not shown. Choose which appear in the{" "}
+          <Link to={paths.storeSettings} className="underline hover:text-ink">app store's settings</Link>.
         </p>
       )}
     </div>
   );
 }
 
-// What the machine has and is carrying, at the top of the store: the
-// memory bar with the installed apps on it, the cores, the free disk. The
-// number a person needs while browsing is "how much room is left", and
-// it is here rather than on every card.
-function Machine({ cap }: { cap: Capacity }) {
-  const { host, apps } = cap;
-  const appsMem = apps.reduce((n, a) => n + a.memUsage, 0);
-  const other = Math.max(0, host.memUsed - appsMem);
-  const running = apps.filter((a) => a.running).length;
-  const facts = [
-    host.memTotal > 0 ? `${approx(host.memUsed)} of ${approx(host.memTotal)} memory in use` : "memory not measured yet",
-    host.cores > 0 ? `${host.cores} ${host.cores === 1 ? "core" : "cores"}` : "",
-    host.diskTotal > 0 ? `${approx(host.diskFree)} free of ${approx(host.diskTotal)} on the data disk` : "",
-  ].filter(Boolean);
+// A card's name, with the checkmark beside it when the app is built for
+// Fog. The name truncates; the mark never does.
+function Title({ entry }: { entry: CatalogEntry }) {
   return (
-    <section>
-      <SectionHead
-        title="This machine"
-        right={
-          <span className="text-hint text-ink-muted">
-            {apps.length === 0 ? "nothing installed yet" : `${running} of ${apps.length} ${apps.length === 1 ? "app" : "apps"} running`}
-          </span>
-        }
-      />
-      <div className="mt-4 grid gap-x-10 gap-y-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-        <p className="text-sm text-ink-muted">{facts.join(" · ")}</p>
-        {host.memTotal > 0 && (
-          <CapacityBar
-            total={host.memTotal}
-            bands={[
-              { label: apps.length === 1 ? "1 app" : `${apps.length} apps`, bytes: appsMem, kind: "apps" },
-              { label: "System", bytes: other, kind: "other" },
-            ]}
-          />
-        )}
-      </div>
-    </section>
+    <span className="flex items-center gap-1.5">
+      <span className="truncate text-sm font-medium text-ink">{entry.title}</span>
+      {entry.certified && <CertifiedBadge />}
+    </span>
   );
 }
 

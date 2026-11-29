@@ -289,28 +289,54 @@ func TestFitKeepsItsBoundary(t *testing.T) {
 	}
 }
 
-// think-fleet holds a household's model records and files and answers its
+// Fleet holds a household's model records and files and answers its
 // local AI: it stays on the LAN, its console stays behind fog's gate, and
 // its model files stay out of backups, where tens of GiB each would crowd
 // out everything else.
-func TestThinkFleetStaysInTheHouse(t *testing.T) {
-	fleet := ownByID(t, "think-fleet")
+func TestFleetStaysInTheHouse(t *testing.T) {
+	fleet := ownByID(t, "fleet")
 	gated := false
 	for _, r := range fleet.Spec.Routes {
 		if !r.LanOnly {
-			t.Errorf("think-fleet route on port %d is not lanOnly", r.Port)
+			t.Errorf("fleet route on port %d is not lanOnly", r.Port)
 		}
 		gated = gated || (r.Auth && r.Host == "")
 	}
 	if !gated {
-		t.Error("think-fleet's console is not behind fog's gate")
+		t.Error("fleet's console is not behind fog's gate")
 	}
 	for _, v := range fleet.Spec.Volumes {
 		if v.Managed() {
-			t.Errorf("think-fleet volume %s is managed, so its model files would be backed up", v.Name)
+			t.Errorf("fleet volume %s is managed, so its model files would be backed up", v.Name)
 		}
 	}
 	if fleet.Spec.Needs == nil || fleet.Spec.Needs.Postgres == nil {
-		t.Error("think-fleet's ledger needs Postgres")
+		t.Error("fleet's ledger needs Postgres")
+	}
+}
+
+// An entry may say the oldest fog it works on. A release older than that is
+// told to update first; a development build, which has no release version,
+// is never held to it; and a spec built from the entry's repository
+// inherits the requirement.
+func TestPreflightHoldsAFogThatIsTooOld(t *testing.T) {
+	was := FogVersion
+	t.Cleanup(func() { FogVersion = was })
+	e := Entry{ID: "chat", Title: "Chat", Requires: &Requires{Fog: "v0.15.0"},
+		Spec: apps.AppSpec{Source: apps.Source{Type: "git", Repo: "https://example.com/chat.git"}}}
+	host := hostcpu.Info{Arch: "arm64", Known: true}
+	for have, blocked := range map[string]bool{"v0.14.45": true, "v0.15.0": false, "v0.15.1-rc.1": false, "v1.0.0": false, "dev": false, "": false} {
+		FogVersion = func() string { return have }
+		if got := e.Preflight(host) != ""; got != blocked {
+			t.Errorf("fog %q: blocked = %v, want %v (%s)", have, got, blocked, e.Preflight(host))
+		}
+		spec := apps.AppSpec{Source: apps.Source{Type: "git", Repo: "https://example.com/chat.git"}}
+		if got := PreflightSpec([]Entry{e}, spec, host) != ""; got != blocked {
+			t.Errorf("fog %q: a spec from the entry's repository blocked = %v, want %v", have, got, blocked)
+		}
+	}
+	FogVersion = func() string { return "v0.14.45" }
+	if why := e.Preflight(host); !strings.Contains(why, "v0.15.0") || !strings.Contains(why, "v0.14.45") {
+		t.Errorf("the refusal doesn't say which versions: %s", why)
 	}
 }

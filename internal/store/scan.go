@@ -105,3 +105,8 @@ func ptr[T any](v T, err error) (*T, error) {
 	}
 	return &v, nil
 }
+
+// execer is what both *sql.DB and *sql.Tx offer for writes.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}

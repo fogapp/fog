@@ -111,12 +111,14 @@ func TestMiddlewareNamesRequestsByPattern(t *testing.T) {
 	mux.HandleFunc("GET /api/apps/{name}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /api/boom", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) })
 	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) { w.(http.Flusher).Flush() })
+	mux.HandleFunc("GET /api/poll", func(w http.ResponseWriter, r *http.Request) { FromContext(r.Context()).Discard() })
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {})
 	h := Middleware(mux)
 	for _, req := range []*http.Request{
 		httptest.NewRequest("GET", "/api/apps/manor", nil),
 		httptest.NewRequest("POST", "/api/boom", nil),
 		httptest.NewRequest("GET", "/api/stream", nil),
+		httptest.NewRequest("GET", "/api/poll", nil),
 		httptest.NewRequest("GET", "/apps/manor", nil),
 	} {
 		req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
@@ -126,7 +128,7 @@ func TestMiddlewareNamesRequestsByPattern(t *testing.T) {
 
 	txns := f.ofType("txn")
 	if len(txns) != 3 {
-		t.Fatalf("want 3 transactions (the stream is not one), got %d: %v", len(txns), txns)
+		t.Fatalf("want 3 transactions (the stream and the discarded poll are not), got %d: %v", len(txns), txns)
 	}
 	got := txns[0]
 	// The path is the route, never the request's own: its segments may be
@@ -259,46 +261,5 @@ func TestRepliesSteerTheClient(t *testing.T) {
 	c.Set(f.URL, "glass_ing_new")
 	if c.Halted() {
 		t.Fatal("a new key did not lift the stop")
-	}
-}
-
-func TestModelCallIsAnLLMRecordInItsTransactionsTrace(t *testing.T) {
-	f := newFakeGlass(t)
-	c := New("v1")
-	c.Set(f.URL, "key")
-	ctx, txn := c.Start(context.Background(), "compute", "inference chat/completions")
-	start := txn.start
-	c.ModelCall(ctx, start, LLM{Provider: "fog", Model: "qwen3:0.6b", Tier: "local", In: 5, Out: 3, Stream: true,
-		Attrs: map[string]any{"machine": "Studio"}})
-	txn.End(nil)
-	c.flush(true)
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var llm, tx map[string]any
-	for _, r := range f.records {
-		switch r["t"] {
-		case "llm":
-			llm = r
-		case "txn":
-			tx = r
-		}
-	}
-	if llm == nil || tx == nil {
-		t.Fatalf("records: %v", f.records)
-	}
-	if llm["model"] != "qwen3:0.6b" || llm["in"] != 5.0 || llm["out"] != 3.0 || llm["stream"] != true || llm["tier"] != "local" ||
-		llm["attrs"].(map[string]any)["machine"] != "Studio" {
-		t.Fatalf("llm: %v", llm)
-	}
-	if llm["trace"] != tx["trace"] || llm["span"] != tx["span"] {
-		t.Fatalf("not in its transaction's trace: %v / %v", llm, tx)
-	}
-
-	// Outside Glass, nothing is queued.
-	off := New("v1")
-	off.ModelCall(context.Background(), start, LLM{Provider: "fog", Model: "m"})
-	if off.Body(true) != nil {
-		t.Fatal("an inert client queued a model call")
 	}
 }

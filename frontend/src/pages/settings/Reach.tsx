@@ -13,9 +13,9 @@ import Button from "../../components/Button";
 import CopyButton from "../../components/CopyButton";
 import SettingsLink from "../../components/SettingsLink";
 import Toggle from "../../components/Toggle";
-import { Loading, errorText } from "../../components/Async";
+import { ErrorLine, Loading } from "../../components/Async";
 import { timeAgo, timeUntil } from "../../lib/format";
-import { useState } from "react";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { domainStatusKey, reachQuery } from "../../queries";
 
 export function useReach(enabled: boolean) {
@@ -32,7 +32,7 @@ export default function ReachStep({ ready, domain }: { ready: boolean; domain: s
   const qc = useQueryClient();
   const reach = useReach(true);
   const st = reach.data?.status;
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: domainStatusKey });
@@ -40,21 +40,21 @@ export default function ReachStep({ ready, domain }: { ready: boolean; domain: s
   };
   const update = useMutation({
     mutationFn: (body: { target: "lan" | "wan"; portMap?: boolean }) => put<ReachResponse>("/api/domain/reach", body),
+    onMutate: err.clear,
     onSuccess: (r) => {
-      setError("");
       qc.setQueryData(reachQuery.queryKey, r);
       return refreshAll();
     },
-    onError: (e) => setError(errorText(e, "Couldn't change where DNS points")),
+    onError: err.fail("Couldn't change where DNS points"),
   });
   const refresh = useMutation({
     mutationFn: () => post<ReachResponse>("/api/domain/refresh"),
+    onMutate: err.clear,
     onSuccess: (r) => {
-      setError("");
       qc.setQueryData(reachQuery.queryKey, r);
       return refreshAll();
     },
-    onError: (e) => setError(errorText(e, "Refresh failed")),
+    onError: err.fail("Refresh failed"),
   });
 
   const busy = update.isPending || refresh.isPending;
@@ -101,7 +101,7 @@ export default function ReachStep({ ready, domain }: { ready: boolean; domain: s
           {st.failing && st.lastError && <span className="text-warn"> · failing: {st.lastError}</span>}
         </span>
       </div>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
     </div>
   );
 }

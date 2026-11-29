@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gitea.lan/matthew/fog/internal/fsx"
 )
 
 // A reserved directory fog can still take back is taken back, silently: the
@@ -25,13 +27,13 @@ func TestReservedDirIsRepairedInPlace(t *testing.T) {
 	if err := os.Chmod(res, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	if err := probeWrite(filepath.Join(res, "trash")); !errors.Is(err, fs.ErrPermission) {
+	if err := fsx.CanWrite(filepath.Join(res, "trash")); !errors.Is(err, fs.ErrPermission) {
 		t.Skipf("cannot stage an unenterable directory here (err = %v)", err)
 	}
 	if err := m.ensureReserved(root); err != nil {
 		t.Fatalf("fog owns this directory and should have taken it back: %v", err)
 	}
-	if err := probeWrite(filepath.Join(res, "trash")); err != nil {
+	if err := fsx.CanWrite(filepath.Join(res, "trash")); err != nil {
 		t.Errorf("trash still unusable after repair: %v", err)
 	}
 	fi, err := os.Stat(res)

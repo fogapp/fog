@@ -86,7 +86,7 @@ function InDrive({ name, detail, volumes, filesStatus, onSaved, onShare }: {
       <span className="flex items-center gap-2">
         {driveVols.length > 0 && <Button size="sm" onClick={() => onShare(driveVols[0].rel)}>Share a folder…</Button>}
         <span className="inline-flex rounded-md border border-edge">
-          <IconButton label="Add a folder" title="Add a folder…" onClick={() => setAdding(true)} align="end" edge="both">
+          <IconButton label="Add a folder" tooltip="Add a folder…" onClick={() => setAdding(true)} align="end" edge="both">
             <svg {...glyph}><path d="M12 5v14M5 12h14" /></svg>
           </IconButton>
         </span>

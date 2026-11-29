@@ -608,8 +608,12 @@ func (u *Updater) reportUnitsRollback(path string, kv map[string]string, journal
 // settle is what every fogd start does about self-update before its update
 // checks begin: post a rollback the guard performed, confirm a change on
 // trial once healthy, then — with nothing on trial — bring the unit files
-// to the ones this fogd shipped with.
+// to the ones this fogd shipped with. And the downloads an update that died
+// partway left beside the binary go.
 func (u *Updater) settle(ctx context.Context, send func(title, msg string, ok bool)) {
+	if exe, err := u.executable(); err == nil {
+		sweepStaging(filepath.Dir(exe), u.now())
+	}
 	u.reportRollback(send)
 	u.confirmUpdate(ctx)
 	if err := u.syncUnits(ctx); err != nil {

@@ -121,7 +121,7 @@ const (
 // when none was ever set.
 func (s *Store) SigninPolicyFor(appID int64) (*SigninPolicy, error) {
 	p := &SigninPolicy{AppID: appID, Audience: AudienceOperator, People: map[int64]string{}}
-	aud, err := queryOne(s.db, scanValue[string], `SELECT audience FROM signin_policies WHERE app_id = ?`, appID)
+	aud, err := queryOne(s.rdb, scanValue[string], `SELECT audience FROM signin_policies WHERE app_id = ?`, appID)
 	switch {
 	case err == nil:
 		p.Audience = aud
@@ -132,7 +132,7 @@ func (s *Store) SigninPolicyFor(appID int64) (*SigninPolicy, error) {
 		id   int64
 		role string
 	}
-	rows, err := queryAll(s.db, func(sc scanner) (row, error) {
+	rows, err := queryAll(s.rdb, func(sc scanner) (row, error) {
 		var r row
 		return r, sc.Scan(&r.id, &r.role)
 	}, `SELECT person_id, role FROM signin_policy_people WHERE app_id = ?`, appID)
@@ -219,7 +219,7 @@ func (s *Store) CreateGateSession(digest, host string, sessionID int64) error {
 // person behind it. A cookie presented on a host it was not minted for is
 // not found.
 func (s *Store) GateSessionPerson(digest, host string) (*PersonSession, *Person, error) {
-	tokenDigest, err := queryOne(s.db, scanValue[string], `SELECT ps.token_digest FROM gate_sessions g
+	tokenDigest, err := queryOne(s.rdb, scanValue[string], `SELECT ps.token_digest FROM gate_sessions g
 		JOIN people_sessions ps ON ps.id = g.session_id
 		WHERE g.digest = ? AND g.host = ? AND g.expires_at > ?`, digest, host, now())
 	if err != nil {
@@ -292,29 +292,6 @@ func (s *Store) AllPersonPages() (map[string][]PersonPage, error) {
 		out[addr] = append(out[addr], p)
 	}
 	return out, rows.Err()
-}
-
-// SharedChatRooms lists the rooms both addresses are current participants
-// of — "your conversations with Dave" (docs/signin-contract.md). Room
-// ids and kinds only: membership is what fog already holds; what was said
-// is sealed and stays on people's devices.
-func (s *Store) SharedChatRooms(me, them string) ([]string, error) {
-	return queryAll(s.db, scanValue[string], `SELECT a.room_id FROM chat_participants a
-		JOIN chat_participants b ON b.room_id = a.room_id
-		JOIN chat_rooms r ON r.id = a.room_id
-		WHERE a.person_addr = ? AND a.left_seq IS NULL AND b.person_addr = ? AND b.left_seq IS NULL AND r.archived_at IS NULL
-		ORDER BY a.room_id`, me, them)
-}
-
-// PersonByRef finds a person by the second half of an address: a person
-// ULID (the form addresses are moving to, docs/signin-contract.md) or a
-// handle (the form chat has used). The two cannot collide — handles are
-// lowercase, ULIDs uppercase Crockford base-32 — so either resolves.
-func (s *Store) PersonByRef(ref string) (*Person, error) {
-	if isULID(ref) {
-		return s.PersonByUID(ref)
-	}
-	return s.PersonByHandle(ref)
 }
 
 func isULID(s string) bool {

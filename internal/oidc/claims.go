@@ -27,6 +27,12 @@ type Subject struct {
 	// (docs/signin-contract.md). Claimed as fog_visitor, so an app
 	// never has to infer it from addresses.
 	Visitor bool
+	// PreviousAddresses are the addresses this person had under instance
+	// IDs this fog renewed away from (federation.identity.renew), oldest
+	// first. Claimed as fog_previous_sub so an app that linked the old sub
+	// carries the person over rather than meeting a stranger. Never a
+	// visitor's.
+	PreviousAddresses []string
 }
 
 // Grant is what one authorization decided.
@@ -49,6 +55,12 @@ type Grant struct {
 // a back-channel logout then, for apps that keep sessions longer.
 const ClaimSessionExpires = "fog_session_exp"
 
+// ClaimPreviousSubjects lists, in the ID token, the subs this person had
+// before this fog renewed its identity (Subject.PreviousAddresses). The
+// issuer is unchanged, so each is a sub an app may have linked under the
+// same iss; an app matches one only when the token's own sub is unknown.
+const ClaimPreviousSubjects = "fog_previous_sub"
+
 // IDToken builds the ID token's claims (OIDC Core §2, §5.1). Claims for a
 // scope the client did not ask for are left out. sessionExp is when the fog
 // session behind the grant ends.
@@ -68,6 +80,9 @@ func IDToken(issuer string, s Subject, g Grant, accessToken string, sessionExp, 
 	}
 	if !sessionExp.IsZero() {
 		c[ClaimSessionExpires] = sessionExp.Unix()
+	}
+	if len(s.PreviousAddresses) > 0 && !s.Visitor {
+		c[ClaimPreviousSubjects] = s.PreviousAddresses
 	}
 	if g.Request.Nonce != "" {
 		c["nonce"] = g.Request.Nonce

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +45,9 @@ import (
 // it has (see renderThumb).
 
 // thumbWidths are the sizes the page asks for; anything else snaps to
-// the nearest, so the cache holds a bounded set per file.
+// the nearest, so the cache holds a bounded set per file. Each is rendered
+// the first time it is asked for, never ahead: the lists ask for 96 and the
+// detail pane for 320, and 1024 only exists for files someone opened large.
 var thumbWidths = []int{96, 320, 1024}
 
 // thumbMaxSource bounds what is decoded in-process: a 200-megapixel TIFF
@@ -59,9 +62,14 @@ const thumbMaxSource = 64 << 20
 // thumbDecodeBudget. The same budget bounds all in-process decoding at
 // once (thumbMem), and thumbFFmpeg bounds the ffmpeg runs, which get the
 // same pixel limit (-max_pixels).
+//
+// A JPEG over thumbFFmpegPixels goes to ffmpeg when the host has it, so a
+// camera's 24-megapixel photo is decoded outside fogd's heap; the decoder
+// here is what renders it otherwise, or when ffmpeg can't.
 const (
 	thumbMaxPixels    = 64_000_000 // every phone and most cameras; a gigapixel pano is an icon
-	thumbDecodeBudget = 384 << 20
+	thumbDecodeBudget = 128 << 20
+	thumbFFmpegPixels = 8_000_000
 )
 
 var (
@@ -74,9 +82,11 @@ var (
 const thumbWait = 30 * time.Second
 
 // decodeCost estimates the bytes image.Decode allocates for an image of
-// this header: the pixel buffer in the decoder's own model, and for JPEG
-// the coefficients a progressive file keeps besides.
-func decodeCost(cfg image.Config, format string) (int64, error) {
+// this header: the pixel buffer in the decoder's own model, and for a JPEG
+// that isn't plain baseline (progressive, or CMYK, which is converted
+// through a second buffer) the coefficients it keeps besides. baseline is
+// jpegBaseline of the header; it means nothing for other formats.
+func decodeCost(cfg image.Config, format string, baseline bool) (int64, error) {
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return 0, errors.New("empty image")
 	}
@@ -101,7 +111,7 @@ func decodeCost(cfg image.Config, format string) (int64, error) {
 			bpp = 8 // RGBA64, NRGBA64, or a model this table does not know
 		}
 	}
-	if format == "jpeg" {
+	if format == "jpeg" && (!baseline || cfg.ColorModel == color.CMYKModel) {
 		bpp = 8 // a progressive JPEG holds every coefficient until the end
 	}
 	cost := px * bpp
@@ -110,6 +120,37 @@ func decodeCost(cfg image.Config, format string) (int64, error) {
 	}
 	// The thumbnail itself and the decoder's working set, roughly.
 	return cost + 4<<20, nil
+}
+
+// jpegBaseline reports whether a JPEG's header (the bytes DecodeConfig
+// read, through its frame header) declares a sequential frame, which the
+// decoder renders without holding every coefficient. It walks the
+// segments rather than searching for the marker: an EXIF preview inside
+// APP1 is a JPEG of its own, usually baseline. Anything it can't read is
+// treated as progressive, the dearer guess.
+func jpegBaseline(b []byte) bool {
+	if len(b) < 2 || b[0] != 0xff || b[1] != 0xd8 {
+		return false
+	}
+	for i := 2; i+4 <= len(b); {
+		if b[i] != 0xff {
+			return false
+		}
+		switch mk := b[i+1]; {
+		case mk == 0xff: // fill byte
+			i++
+			continue
+		case mk == 0xc0 || mk == 0xc1:
+			return true
+		case mk >= 0xc0 && mk <= 0xcf && mk != 0xc4 && mk != 0xc8 && mk != 0xcc:
+			return false // progressive, lossless or arithmetic-coded
+		case mk == 0x01 || mk >= 0xd0 && mk <= 0xd9:
+			i += 2 // markers without a length
+			continue
+		}
+		i += 2 + (int(b[i+2])<<8 | int(b[i+3]))
+	}
+	return false
 }
 
 var errNoThumb = errors.New("no thumbnail for this file")
@@ -259,7 +300,7 @@ func (m *Manager) Thumbnail(ctx context.Context, rel string, w int) (io.ReadSeek
 		sha = row.SHA256
 	}
 	if sha != "" {
-		if f, err := os.Open(thumbPath(m.thumbsDir(), sha, w)); err == nil {
+		if f, err := openThumb(thumbPath(m.thumbsDir(), sha, w)); err == nil {
 			return f, sha, info.ModTime(), nil
 		}
 	}
@@ -360,7 +401,27 @@ func (m *Manager) renderImage(ctx context.Context, root *os.Root, rel string, w 
 	if err != nil {
 		return nil, "", err
 	}
-	cost, err := decodeCost(cfg, format)
+	baseline := format == "jpeg" && jpegBaseline(head.Bytes())
+	src := io.MultiReader(&head, f)
+	sum := ""
+	if format == "jpeg" && int64(cfg.Width)*int64(cfg.Height) > thumbFFmpegPixels && haveFFmpeg() != "" {
+		// Hashed in a read of its own (ffmpeg reads the file through its
+		// own descriptor), then rendered by ffmpeg; should ffmpeg fail, the
+		// decoder below has a go with the digest already taken.
+		h := sha256.New()
+		if _, err := io.Copy(h, src); err != nil {
+			return nil, "", err
+		}
+		sum = hex.EncodeToString(h.Sum(nil))
+		if out, err := m.renderFFmpeg(ctx, root, rel, w); err == nil {
+			return out, sum, nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, "", err
+		}
+		src = f
+	}
+	cost, err := decodeCost(cfg, format, baseline)
 	if err != nil {
 		return nil, "", err
 	}
@@ -370,8 +431,16 @@ func (m *Manager) renderImage(ctx context.Context, root *os.Root, rel string, w 
 		return nil, "", fmt.Errorf("busy: %w", err)
 	}
 	defer thumbMem.Release(cost)
+	if sum != "" {
+		img, _, err := image.Decode(src)
+		if err != nil {
+			return nil, "", err
+		}
+		out, err := encodeThumb(img, w)
+		return out, sum, err
+	}
 	h := sha256.New()
-	img, _, err := image.Decode(io.TeeReader(io.MultiReader(&head, f), h))
+	img, _, err := image.Decode(io.TeeReader(src, h))
 	if err != nil {
 		return nil, "", err
 	}
@@ -489,8 +558,39 @@ func (m *Manager) Dimensions(rel string) (w, h int, ok bool) {
 	return cfg.Width, cfg.Height, true
 }
 
+// The cache's disk is bounded too. A thumbnail's mtime is when it was last
+// served (openThumb touches it, at most every thumbTouchEvery, so a busy
+// grid isn't a stream of writes; atime is too often off to rely on), and
+// once the cache is over thumbDiskBudget the daily sweep removes the least
+// recently served down to nine tenths of it. An evicted thumbnail renders
+// again the next time it is asked for.
+var thumbDiskBudget int64 = 2 << 30
+
+const thumbTouchEvery = 6 * time.Hour
+
+// openThumb opens a cached thumbnail to serve it, marking it used.
+func openThumb(path string) (io.ReadSeekCloser, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err == nil && time.Since(fi.ModTime()) > thumbTouchEvery {
+		now := time.Now()
+		os.Chtimes(path, now, now)
+	}
+	return f, nil
+}
+
+// cachedThumb is one file in the cache, for the sweep's eviction.
+type cachedThumb struct {
+	path string
+	size int64
+	used time.Time
+}
+
 // sweepThumbs drops cached thumbnails whose digest no file in the index
-// has any more: the file was deleted, or rewritten. Cheap and daily.
+// has any more (the file was deleted, or rewritten), then evicts the least
+// recently served while the cache is over its budget. Cheap and daily.
 func (m *Manager) sweepThumbs() {
 	ix, err := m.Index()
 	if err != nil {
@@ -501,12 +601,13 @@ func (m *Manager) sweepThumbs() {
 	if err != nil {
 		return
 	}
+	var kept []cachedThumb
 	for _, sh := range shards {
 		if !sh.IsDir() {
 			continue
 		}
 		if sh.Name() == statThumbDir {
-			m.sweepStatThumbs(filepath.Join(dir, sh.Name()))
+			kept = append(kept, m.sweepStatThumbs(filepath.Join(dir, sh.Name()))...)
 			continue
 		}
 		ents, err := os.ReadDir(filepath.Join(dir, sh.Name()))
@@ -514,6 +615,7 @@ func (m *Manager) sweepThumbs() {
 			continue
 		}
 		for _, e := range ents {
+			path := filepath.Join(dir, sh.Name(), e.Name())
 			sha, _, ok := strings.Cut(e.Name(), "-")
 			if !ok || len(sha) != 64 {
 				continue
@@ -522,24 +624,61 @@ func (m *Manager) sweepThumbs() {
 				continue
 			}
 			if n, _ := ix.Duplicates(sha, "\x00", 1); len(n) == 0 {
-				os.Remove(filepath.Join(dir, sh.Name(), e.Name()))
+				os.Remove(path)
+				continue
+			}
+			if fi, err := e.Info(); err == nil {
+				kept = append(kept, cachedThumb{path, fi.Size(), fi.ModTime()})
 			}
 		}
 	}
+	evictThumbs(kept, thumbDiskBudget)
 }
 
 // sweepStatThumbs drops by-stat thumbnails a week after they were made:
 // by then the file has a digest (and renders once more under it), or is
-// gone.
-func (m *Manager) sweepStatThumbs(dir string) {
+// gone. It returns the ones it keeps. They are never touched when served,
+// so their mtime stays when they were made.
+func (m *Manager) sweepStatThumbs(dir string) []cachedThumb {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return nil
 	}
+	var kept []cachedThumb
 	cutoff := time.Now().Add(-statThumbMaxAge)
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if fi.ModTime().Before(cutoff) {
 			os.Remove(filepath.Join(dir, e.Name()))
+			continue
+		}
+		kept = append(kept, cachedThumb{filepath.Join(dir, e.Name()), fi.Size(), fi.ModTime()})
+	}
+	return kept
+}
+
+// evictThumbs removes the least recently used thumbnails while they total
+// more than budget, down to nine tenths of it, so the next day's few new
+// ones don't each tip it over again.
+func evictThumbs(thumbs []cachedThumb, budget int64) {
+	var total int64
+	for _, t := range thumbs {
+		total += t.size
+	}
+	if total <= budget {
+		return
+	}
+	slices.SortFunc(thumbs, func(a, b cachedThumb) int { return a.used.Compare(b.used) })
+	target := budget / 10 * 9
+	for _, t := range thumbs {
+		if total <= target {
+			return
+		}
+		if err := os.Remove(t.path); err == nil || errors.Is(err, fs.ErrNotExist) {
+			total -= t.size
 		}
 	}
 }
@@ -552,7 +691,7 @@ func (m *Manager) CachedThumb(sha string, w int) (io.ReadSeekCloser, error) {
 	if !validDigest(sha) {
 		return nil, errNoThumb
 	}
-	return os.Open(thumbPath(m.thumbsDir(), sha, snapWidth(w)))
+	return openThumb(thumbPath(m.thumbsDir(), sha, snapWidth(w)))
 }
 
 func (m *Manager) StoreThumb(sha string, w int, data []byte) error {

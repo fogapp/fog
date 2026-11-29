@@ -570,18 +570,28 @@ func (s *Server) issueTokens(w http.ResponseWriter, iss string, sc *store.OIDCCl
 	})
 }
 
-// subjectFor is the person as claims describe them.
+// subjectFor is the person as claims describe them, with the addresses
+// they had before any renewal of this fog's identity.
 func (s *Server) subjectFor(p *store.Person) (oidc.Subject, error) {
 	inst, err := s.fed.Identity()
 	if err != nil {
 		return oidc.Subject{}, err
 	}
+	retired, err := s.store.RetiredInstanceIDs()
+	if err != nil {
+		return oidc.Subject{}, err
+	}
+	var previous []string
+	for _, id := range retired {
+		previous = append(previous, identity.Address(id, p.UID))
+	}
 	return oidc.Subject{
-		Address: identity.Address(inst.InstanceID, p.UID),
-		Home:    inst.InstanceID,
-		Handle:  p.Handle,
-		Name:    displayOr(p),
-		Email:   p.Email,
+		Address:           identity.Address(inst.InstanceID, p.UID),
+		Home:              inst.InstanceID,
+		Handle:            p.Handle,
+		Name:              displayOr(p),
+		Email:             p.Email,
+		PreviousAddresses: previous,
 	}, nil
 }
 
@@ -602,15 +612,11 @@ func authorizeNavigation(r *http.Request) bool {
 // ---- userinfo ----
 
 func (s *Server) handleUserInfo(w http.ResponseWriter, r *http.Request) {
-	refuse := func() {
-		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-		writeErr(w, http.StatusUnauthorized, "invalid access token")
-	}
 	// The token is checked first (a digest lookup): a request without a
 	// live one is charged to its address, among strangers; one with a token
 	// to the token's client, in a limiter strangers never reach
 	// (signin_handlers_limits.go).
-	refuse = func() {
+	refuse := func() {
 		if !s.limitStranger(w, r, "userinfo", "too many requests; slow down") {
 			return
 		}
@@ -797,7 +803,6 @@ func (s *Server) endFogSession(w http.ResponseWriter, r *http.Request, pc *perso
 		s.store.DeletePersonSessionByDigest(auth.DigestToken(token))
 	}
 	s.clearSessionCookie(w, r)
-	s.endChatCredentials(w, r, 0)
 	s.kickLogouts()
 	s.auditAs(pc.Person.Handle, "people.logout", pc.Person.Handle, map[string]any{"via": "end_session"})
 }
@@ -885,7 +890,7 @@ func (s *Server) handleSigninAsk(w http.ResponseWriter, r *http.Request) {
 		forbidden(w, "cross-origin request rejected")
 		return
 	}
-	if !limit(w, s.chatLimiter, "ask:"+pc.Person.Handle, "too many requests; slow down") {
+	if !limit(w, s.askLimiter, "ask:"+pc.Person.Handle, "too many requests; slow down") {
 		return
 	}
 	limitForm(w, r)

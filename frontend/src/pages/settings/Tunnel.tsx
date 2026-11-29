@@ -6,12 +6,13 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { post, put } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine } from "../../components/Async";
 import Button from "../../components/Button";
 import Field from "../../components/Field";
 import { StatusLine } from "../../components/Section";
 import { useApps } from "../../lib/useApps";
 import { paths } from "../../lib/paths";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { SettingsPage } from "./Frame";
 import { settingsQuery, tunnelQuery } from "../../queries";
 
@@ -20,7 +21,7 @@ import { settingsQuery, tunnelQuery } from "../../queries";
 export default function Tunnel() {
   const qc = useQueryClient();
   const [token, setToken] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const status = useQuery({ ...tunnelQuery, refetchInterval: 5000 });
   const st = status.data;
@@ -33,17 +34,18 @@ export default function Tunnel() {
       }
       return post("/api/tunnel/start");
     },
+    onMutate: err.clear,
     onSuccess: () => {
-      setError("");
       // Awaited: "Starting…" holds until the tunnel's own status confirms it.
       return qc.invalidateQueries({ queryKey: tunnelQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "Start failed")),
+    onError: err.fail("Start failed"),
   });
   const stop = useMutation({
     mutationFn: () => post("/api/tunnel/stop"),
+    onMutate: err.clear,
     onSuccess: () => qc.invalidateQueries({ queryKey: tunnelQuery.queryKey }),
-    onError: (e) => setError(errorText(e, "Stop failed")),
+    onError: err.fail("Stop failed"),
   });
 
   // "not installed" is a conclusion; before the status arrives, say so.
@@ -51,9 +53,11 @@ export default function Tunnel() {
     ? status.isError
       ? "status unavailable"
       : "checking…"
-    : st.installing
-      ? "installing cloudflared…"
-      : st.running
+    : st.waitingForInternet
+      ? "waiting for the Internet — the tunnel carries nothing until it is back"
+      : st.installing
+        ? "installing cloudflared…"
+        : st.running
         ? `running (pid ${st.pid}${st.restarts ? `, ${st.restarts} restarts` : ""})`
         : st.installed
           ? "stopped"
@@ -64,7 +68,7 @@ export default function Tunnel() {
   return (
     <SettingsPage
       status={
-        <StatusLine tone={st?.running ? "ok" : failing ? "warn" : "idle"}>
+        <StatusLine tone={st?.waitingForInternet ? "warn" : st?.running ? "ok" : failing ? "warn" : "idle"}>
           {st?.tokenConfigured || !st ? statusText : "Not set up — no connector token saved."}
         </StatusLine>
       }
@@ -97,7 +101,7 @@ export default function Tunnel() {
         {(st?.lastError || st?.installError) && !st?.running && (
           <p className="break-words font-mono text-xs text-warn">{st.installError || st.lastError}</p>
         )}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
       </div>
       {st?.tokenConfigured && <TunnelGuide service={st.service ?? ""} />}
     </SettingsPage>

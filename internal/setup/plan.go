@@ -92,13 +92,15 @@ LABEL=fog-data  /var/lib/fog ext4  defaults                    0 2
 // RecoveryLoaderEntry is the boot menu's last resort: when every OS entry
 // has exhausted its boot-counting tries, systemd-boot lands here and the
 // machine comes up as its own repair tool. sort-key keeps it below every
-// kernel entry in normal times.
+// kernel entry in normal times. live-media pins the machine's own recovery
+// partition, not an installer stick left plugged in, which carries a live
+// system too.
 func RecoveryLoaderEntry() string {
 	return `title Fog Recovery
 sort-key zzz-recovery
 linux /fog-recovery/vmlinuz
 initrd /fog-recovery/initrd.img
-options boot=live fog.repair=1 quiet loglevel=3
+options boot=live live-media=/dev/disk/by-label/fog-recovery fog.repair=1 quiet loglevel=3
 `
 }
 

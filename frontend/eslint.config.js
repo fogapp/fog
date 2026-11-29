@@ -9,7 +9,7 @@ import tseslint from "typescript-eslint";
 import reactHooks from "eslint-plugin-react-hooks";
 
 export default tseslint.config(
-  { ignores: ["dist/**", ".ds-types/**", "node_modules/**"] },
+  { ignores: ["dist/**", ".ds-types/**", "node_modules/**", "src/fog-ui/**"] },
   {
     files: ["src/**/*.{ts,tsx}", "setup/**/*.{ts,tsx}"],
     languageOptions: { parser: tseslint.parser },

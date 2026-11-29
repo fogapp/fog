@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/backup"
+	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/ipguard"
 	"gitea.lan/matthew/fog/internal/jobs"
 	"gitea.lan/matthew/fog/internal/objstore"
@@ -588,6 +589,12 @@ func (s *Server) handleOffsiteProbe(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := offsiteCtx(r)
 	defer cancel()
 	name := r.PathValue("name")
+	if t, err := s.store.OffsiteTargetByName(name); err == nil && s.conn.Unreachable(t.Endpoint) {
+		// The catch-up run re-probes every active target when the
+		// Internet returns, so nothing is lost by not waiting here.
+		writeErr(w, http.StatusServiceUnavailable, connectivity.Waiting)
+		return
+	}
 	t, probe, err := s.offsite.Reprobe(ctx, name)
 	if err != nil {
 		offsiteError(w, err, probe)

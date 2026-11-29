@@ -10,6 +10,7 @@ import { filesKey } from "../../lib/useFiles";
 import { filesJobsKey } from "../../lib/useFilesActions";
 import { useEffect, useRef, useState } from "react";
 import { displayName } from "../../lib/displayName";
+import { Hint } from "@/fog-ui/fog/hint";
 
 const SHOW_KINDS = new Set(["copy", "root-move", "restore", "zip"]);
 
@@ -51,7 +52,7 @@ export default function JobsTray() {
               {j.state === "running" ? (
                 <button onClick={() => post(`/api/files/jobs/${j.id}/cancel`)} className="text-ink-muted hover:text-ink">Cancel</button>
               ) : (
-                <button onClick={() => setDismissed((d) => new Set(d).add(j.id))} className="text-ink-muted hover:text-ink" title="Dismiss">✕</button>
+                <Hint text="Dismiss"><button onClick={() => setDismissed((d) => new Set(d).add(j.id))} className="text-ink-muted hover:text-ink" aria-label="Dismiss">✕</button></Hint>
               )}
             </div>
             {j.state === "running" && (

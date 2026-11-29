@@ -4,7 +4,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 
@@ -56,21 +55,8 @@ type signinView struct {
 	Linked    []store.OIDCLink        `json:"linked"`
 }
 
-func (s *Server) appByPath(w http.ResponseWriter, r *http.Request) (*store.App, bool) {
-	a, err := s.store.AppByName(r.PathValue("name"))
-	if errors.Is(err, store.ErrNotFound) {
-		notFound(w, "no such app")
-		return nil, false
-	}
-	if err != nil {
-		writeError(w, err)
-		return nil, false
-	}
-	return a, true
-}
-
 func (s *Server) handleGetSigninPolicy(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.appByPath(w, r)
+	a, ok := s.appFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -116,7 +102,7 @@ func (s *Server) handleGetSigninPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutSigninPolicy(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.appByPath(w, r)
+	a, ok := s.appFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -173,7 +159,7 @@ func (s *Server) handlePutSigninPolicy(w http.ResponseWriter, r *http.Request) {
 // redeployed with the new one, and it cannot sign anyone in until that
 // deploy is done.
 func (s *Server) handleRotateSigninSecret(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.appByPath(w, r)
+	a, ok := s.appFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -231,7 +217,7 @@ func (s *Server) kickProvisioning() {
 // handleSignEveryoneOut tells an app that every person it has seen through
 // fog is signed out — the Sign-in tab's "Sign everyone out of Fin".
 func (s *Server) handleSignEveryoneOut(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.appByPath(w, r)
+	a, ok := s.appFromPath(w, r)
 	if !ok {
 		return
 	}

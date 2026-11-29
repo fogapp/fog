@@ -4,14 +4,12 @@
 /bin/
 /fogd
 /fog-locker
-/fog-node
 /fog-setup
 /fog-console
 /signtool
 # a `go build` inside a cmd/ directory drops the binary there
 /cmd/*/fogd
 /cmd/*/fog-locker
-/cmd/*/fog-node
 /cmd/*/fog-setup
 /cmd/*/fog-console
 
@@ -22,8 +20,6 @@
 # frontend
 frontend/node_modules/
 frontend/dist/
-# the chat SDK borrows the frontend's node_modules through a symlink
-clients/chat-sdk/node_modules
 
 # built UI embedded into the binary lands in dist/app (wiped by every
 # build); only the placeholder dist/index.html is tracked, and no build

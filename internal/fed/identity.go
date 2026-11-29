@@ -346,20 +346,6 @@ func CheckPeerRow(p *store.FedPeer) error {
 	return CheckInstanceID(p.InstanceID, p.PublicKey)
 }
 
-// PeerForHousehold is the peer row that stands for the household named by
-// instanceID — a person address's home, a room's hub — when there is one
-// and its ID checks out against its key; store.ErrNotFound otherwise.
-func PeerForHousehold(st *store.Store, instanceID string) (*store.FedPeer, error) {
-	p, err := st.FedPeerByInstanceID(instanceID)
-	if err != nil {
-		return nil, err
-	}
-	if CheckPeerRow(p) != nil {
-		return nil, store.ErrNotFound
-	}
-	return p, nil
-}
-
 // ---- renewing a legacy identity ----
 
 // The renewal's new seeds wait under these names until the identity row
@@ -376,7 +362,7 @@ var ErrNotLegacy = errors.New("this fog's identity is already key-bound; there i
 // identity and encryption keys, and the instance ID derived from them. It
 // is the operator's explicit act — every household paired with this fog
 // knows it by the old ID and key and will not recognise the new one, and
-// whatever named this household by its old ID (chat addresses among them)
+// whatever named this household by its old ID (person addresses among them)
 // names nobody here afterwards. The caller says so first. Peer rows are
 // kept, so pairing again with a household refreshes its row in place.
 func (s *Service) RenewIdentity() (oldID, newID string, err error) {

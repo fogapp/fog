@@ -34,13 +34,9 @@ own git-repo apps and third-party container apps alike.
 - **People** — household accounts with passkeys, and Fog as the
   [OpenID provider](docs/signin-contract.md) for the apps, so one person signs
   in everywhere.
-- **Chat** — [end-to-end encrypted rooms](docs/chat-contract.md) that the server
-  can't read, within a household and across paired ones.
 - **Connect** — [federation](docs/federation-contract.md) between paired Fogs:
-  shared folders, chat, visitors, and error forwarding, plus
+  shared folders, visitors, and error forwarding, plus
   [credentials between sibling apps](docs/connect-contract.md).
-- **Compute** — [other machines lend their hardware](docs/compute-contract.md) to
-  apps, as transcoders and inference endpoints that Fog provides.
 - **Operations** — one Inbox for errors, issues, and notices, Sentry-compatible
   [error tracking](clients/flare/README.md), notifications, an activity log,
   checksum-verified self-update, and an [MCP server](internal/mcpserver) so an AI
@@ -48,13 +44,15 @@ own git-repo apps and third-party container apps alike.
 
 ## Install
 
-The commands below fetch from this project's own Gitea, which is only reachable
-on its home network. To install from anywhere else, host the release files
-yourself and set `FOG_SOURCE`, the one value every install path and self-update
-takes: a repo URL, a directory of release files, or a `latest.json`. See
+Every install path below fetches Fog's signed release files from
+[GitHub releases](https://github.com/fogapp/fog/releases), and installed servers
+update from there too. To install from a mirror instead, set `FOG_SOURCE`, the
+one value every install path and self-update takes: a repo URL, a directory of
+release files, or a `latest.json`. See
 [docs/hosting-the-source.md](docs/hosting-the-source.md).
 
-**Bootable USB (recommended).** Flash `fog-installer-x86_64.img` to a USB stick,
+**Bootable USB (recommended).** Flash `fog-installer-x86_64.img` (attached to
+every [release](https://github.com/fogapp/fog/releases/latest)) to a USB stick,
 boot the machine from it, and follow the wizard, on the attached display or from
 any browser at `http://fog.local`. See [docs/installer.md](docs/installer.md), or
 [docs/from-repo-to-server.md](docs/from-repo-to-server.md) for the complete
@@ -90,7 +88,7 @@ make dev-backend    # run fogd against ./.devdata on :8080
 make dev-frontend   # vite dev server on :5173, proxies /api → :8080
 make build          # full production build (frontend + static binary)
 make test           # go tests
-make check          # everything CI runs; releases gate on this
+make check          # gofmt, tidy, vet, tests, typecheck, deadcode; releases gate on this
 make gen-types      # regenerate TypeScript types from the Go structs
 ```
 
@@ -99,14 +97,12 @@ make gen-types      # regenerate TypeScript types from the Go structs
 | `fogd` | The server: API, embedded React UI, and everything it manages |
 | `fog-setup` | The bootable installer's agent and wizard |
 | `fog-console` | Keeps the machine's own display useful |
-| `fog-node` | Lends another machine's hardware to Fog |
 | `fog-locker` | Reads an offsite locker from any machine, without Fog |
 
 The `clients/` directory holds what apps use to integrate:
 [fog-client](clients/fog-client/README.md) (Ruby),
-[flare](clients/flare/README.md) (error reporting),
-[fogfed](clients/fogfed/README.md) (the consent lens), and
-[chat-sdk](clients/chat-sdk/README.md) (TypeScript).
+[flare](clients/flare/README.md) (error reporting), and
+[fogfed](clients/fogfed/README.md) (the consent lens).
 
 ## Documentation
 
@@ -117,20 +113,25 @@ a problem — [SECURITY.md](SECURITY.md).
 
 - [Disaster recovery](docs/disaster-recovery.md)
 - [Remote access](docs/remote-access.md) and [away access](docs/vpn.md)
+- [When the Internet is down](docs/offline.md)
 - [Moving to another network](docs/moving-house.md)
 - [Upgrading the shared Postgres](docs/postgres-upgrade.md)
 - [Hosting the source elsewhere](docs/hosting-the-source.md)
+- [Maintenance](docs/maintenance.md): keeping your own fixes to an app across
+  upstream releases
 - [Testing the installer on Proxmox](docs/proxmox-testing.md)
 
 **Building an app for Fog** — the contracts an app can implement:
 
-- [fog-backup/1](docs/backup-contract.md): delegated backups
+- [fog-backup/2](docs/backup-contract.md): delegated backups
 - [fog-signin/1](docs/signin-contract.md): household sign-in
 - [fog-files/1](docs/files-contract.md): folders from Files
 - [fog-connect/1](docs/connect-contract.md): sibling apps across households
 - [fog-integration/1](docs/integrations-contract.md): apps on the same box
-- [fog-compute/1](docs/compute-contract.md): borrowed hardware
 - [fog-widgets/1](docs/widgets-contract.md): start page widgets and search
+- [fog-shell/1](docs/shell-contract.md): an app's place in Fog's own pages
+- [Notifying a person](docs/notify-contract.md): Web Push and ntfy, for apps
+- [fog-issues/1](docs/issues-contract.md): an app's own issues, in the Inbox
 - [fog-catalog/1](docs/catalog-contract.md): publishing apps to the store
 - [The event stream](docs/events-contract.md) and
   [the home view](docs/home-view.md)
@@ -139,8 +140,8 @@ a problem — [SECURITY.md](SECURITY.md).
 **Protocols and formats**
 
 - [fog-federation/1](docs/federation-contract.md): Fog to Fog
-- [fog-chat/1](docs/chat-contract.md): rooms across households
 - [fog-locker/1](docs/locker-contract.md): the offsite layout
+- [fog-store/1](docs/store-contract.md): the incremental backup store
 - [The consent grammar](docs/consent-grammar.md): what a share promises
 - [Fog identity](docs/design/fog-identity.md): the visual design spec
 
@@ -154,11 +155,11 @@ Fog is free software: you can redistribute it and/or modify it under the
 terms of the GNU Affero General Public License as published by the Free
 Software Foundation, version 3. See [LICENSE](LICENSE) for the full text.
 
-The client libraries under `clients/` (`fog-client`, `flare`, `fogfed`,
-`chat-sdk`) are under the MIT License instead, each with its own `LICENSE`,
+The client libraries under `clients/` (`fog-client`, `flare`, `fogfed`)
+are under the MIT License instead, each with its own `LICENSE`,
 so an app of any license can build them in to integrate with Fog. The
 bundled Plus Jakarta Sans font is under the SIL Open Font License
-(`frontend/public/fonts/PlusJakartaSans-OFL.txt`).
+(`frontend/src/fonts/PlusJakartaSans-OFL.txt`).
 
 The names and logos (Fog, fogapp, Fin, Stream and Glass) are trademarks,
 which the licenses don't cover. You may use them to refer to the software,

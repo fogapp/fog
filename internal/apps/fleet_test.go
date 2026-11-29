@@ -97,6 +97,45 @@ func TestFilesAppsAreTheRunningFilesMounters(t *testing.T) {
 	}
 }
 
+// What is stopped or redeployed is decided by the revision an app runs,
+// not the newest one saved: a saved, undeployed revision that drops a
+// volume leaves the container holding it, and one that adds a volume
+// hasn't given the container anything yet.
+func TestFleetSelectorsReadTheRunningRevision(t *testing.T) {
+	e := versionEngine(t)
+	mkFleetApp(t, e, "dropped", "running", `{"needs":{"postgres":{}},"volumes":[{"files":"Apps/Dropped","mount":"/data"}]}`)
+	mkFleetApp(t, e, "added", "running", `{}`)
+	save := func(name, spec string) {
+		t.Helper()
+		a, err := e.Store.AppByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Store.CreateRevision(a.ID, spec, "", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("dropped", `{}`)
+	save("added", `{"volumes":[{"files":"Apps/Added","mount":"/data"}]}`)
+
+	got, err := e.filesApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"dropped"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("filesApps = %v, want %v", got, want)
+	}
+	list, err := WithRunningSpecs(e.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if pg := a.Spec != nil && a.Spec.Needs != nil && a.Spec.Needs.Postgres != nil; pg != (a.Name == "dropped") {
+			t.Errorf("%s: running spec uses postgres = %v", a.Name, pg)
+		}
+	}
+}
+
 // A NAS share that mounts late restarts exactly the running apps with a
 // volume on it — not one on a sibling path that merely shares a prefix,
 // not a stopped one, and not one on the local disk.

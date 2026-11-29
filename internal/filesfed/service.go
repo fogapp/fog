@@ -87,10 +87,19 @@ type Service struct {
 	Log   *slog.Logger
 	// Notify raises an operator notification (ntfy); optional.
 	Notify func(title, msg string, ok bool)
+	// Offline, when set, reports that the Internet is down
+	// (connectivity.Monitor.Offline): pulls from peers then wait.
+	Offline func() bool
 	// AppNotify tells apps mounting a folder that it changed under them
 	// (docs/files-contract.md); wired by the server. reason is one of
 	// changed | synced | hydrated | revoked | adopted.
 	AppNotify func(rel, reason string)
+
+	// thumbHold is, per peer, until when its thumbnails are not asked for:
+	// a folder of files held there is one request per file, and a peer that
+	// just failed to answer would have each of them wait out a dial.
+	thumbMu   sync.Mutex
+	thumbHold map[int64]time.Time
 
 	nudgeMu    sync.Mutex
 	nudgeDue   bool
@@ -107,6 +116,10 @@ type Service struct {
 	// when it has stopped (stopSync).
 	syncing map[int64]*runningSync
 	soon    map[int64]time.Time
+	// stopping is the subscriptions whose copy is being removed: no new
+	// pull starts for one between stopSync and its row being deleted, or
+	// it would place files after they were removed (stoppedSync clears it).
+	stopping map[int64]bool
 
 	// hydrateMu guards the single-flight table for on-demand fetches and
 	// the per-peer bandwidth buckets.
@@ -922,6 +935,11 @@ func (s *Service) originFor(rel string) (*store.FileFedOrigin, error) {
 	if s.Files == nil {
 		return nil, store.ErrNotFound // no drive: no file to be the same as
 	}
+	// Every write to Drive asks this, and on most fogs no peer has
+	// contributed anything: there is then no other spelling to look for.
+	if any, err := s.Store.HasFileFedOrigins(); err == nil && !any {
+		return nil, store.ErrNotFound
+	}
 	here, err := s.Files.Lstat(rel)
 	if err != nil {
 		return nil, store.ErrNotFound
@@ -1085,7 +1103,11 @@ func (s *Service) annotate(nodes []files.Node) {
 	kept, _ := s.Store.ListFileShareExcludes()
 	shares, _ := s.Store.ListFileFedShares(0)
 	subs, _ := s.subscriptions()
-	origins, _ := s.Store.ListFileFedOrigins()
+	originList, _ := s.Store.ListFileFedOrigins()
+	origins := make(map[string]*store.FileFedOrigin, len(originList))
+	for i := range originList {
+		origins[originList[i].Path] = &originList[i]
+	}
 	peerLabel := map[int64]string{}
 	peerInstance := map[int64]string{}
 	// Replica rows for just the files on this page, one query per
@@ -1182,19 +1204,33 @@ func (s *Service) annotate(nodes []files.Node) {
 			}
 		}
 		if n.Peer == nil {
-			for _, o := range origins {
-				if o.Path == n.Path {
-					n.Peer = &files.PeerMark{Peer: label(o.PeerID), Instance: o.InstanceID, Kind: "contribution", ReadOnly: true, Stub: o.Withdrawn}
-					break
-				}
+			if o := origins[n.Path]; o != nil {
+				n.Peer = &files.PeerMark{Peer: label(o.PeerID), Instance: o.InstanceID, Kind: "contribution", ReadOnly: true, Stub: o.Withdrawn}
 			}
 		}
 	}
 }
 
-// Loop flushes nudges on the debounce cadence.
+// Loop flushes nudges on the debounce cadence, and drops expired cached
+// manifests on the same beat.
 func (s *Service) Loop(ctx context.Context) {
-	loop.Every(ctx, nudgeDebounce, nudgeDebounce, s.FlushNudges)
+	loop.Every(ctx, nudgeDebounce, nudgeDebounce, func(ctx context.Context) {
+		s.FlushNudges(ctx)
+		s.sweepManifests(time.Now())
+	})
+}
+
+// sweepManifests drops every cached manifest past manifestTTL. Reading
+// only checks the TTL of the one it wants, so without this a share asked
+// for once kept its listing — a whole folder's entries — for good.
+func (s *Service) sweepManifests(now time.Time) {
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
+	for id, c := range s.manifests {
+		if now.Sub(c.builtAt) >= manifestTTL {
+			delete(s.manifests, id)
+		}
+	}
 }
 
 // SetKept marks or unmarks an entry as keep on this box; a marked entry
@@ -1290,8 +1326,10 @@ func (s *Service) StampSubscriptionViews(subs []store.FileFedSubscription) {
 	names := map[int64]string{}
 	// The mounts once for the whole list: reading them parses every spec.
 	mounts := s.Files.Mounts()
+	held, _ := s.Store.FileFedHydration()
 	for i := range subs {
 		sub := &subs[i]
+		sub.HydratedFiles, sub.HydratedBytes = held[sub.ID].Files, held[sub.ID].Bytes
 		if _, ok := names[sub.PeerID]; !ok {
 			names[sub.PeerID] = s.peerName(sub.PeerID, "")
 		}

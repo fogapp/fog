@@ -11,7 +11,7 @@ import (
 
 // Retention in the locker is tiered and counted in backups, not days, so
 // the same numbers scale with whatever cadence the schedule runs at:
-// nightly, 30 recent is a month; weekly, it is seven months.
+// nightly, 14 recent is two weeks; weekly, it is over three months.
 //
 //   - recent:  the newest N of a series
 //   - monthly: beyond those, the first backup of each of the last M months
@@ -32,8 +32,11 @@ type Policy struct {
 	Yearly  int `json:"yearly"`
 }
 
-// DefaultPolicy is 30 / 6 / 3.
-var DefaultPolicy = Policy{Recent: 30, Monthly: 6, Yearly: 3}
+// DefaultPolicy is 14 / 3 / 1: two weeks of nights, a quarter of months
+// and this year's first. Every copy is billed and object-locked for
+// Recent+7 days, and the incremental store already keeps a longer local
+// history, so the locker holds what a disaster needs, not an archive.
+var DefaultPolicy = Policy{Recent: 14, Monthly: 3, Yearly: 1}
 
 // ReadPolicy loads the settings, defaulting anything unset or unparsable.
 func ReadPolicy(st *store.Store) Policy {

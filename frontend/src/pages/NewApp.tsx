@@ -6,12 +6,14 @@ import { appsKey } from "../lib/useApps";
 import Field, { controlArea } from "../components/Field";
 import SpecEditor, { draftFromSpec, draftToPayload, emptyDraft, type SpecDraft } from "../components/SpecEditor";
 import PageHeader from "../components/PageHeader";
-import Tabs, { useTabParam } from "../components/Tabs";
-import { errorText } from "../components/Async";
+import { TabList, TabPanel, Tabs, useTabParam } from "../components/Tabs";
+import { ErrorLine, errorText } from "../components/Async";
 import { validateGitRepo } from "../lib/gitUrl";
 import { paths } from "../lib/paths";
+import MachineSummary from "./store/MachineSummary";
 import Store from "./store/Store";
 import { useAction } from "../lib/useAction";
+import { useErrorLine } from "../lib/useErrorLine";
 
 interface ImportedService {
   name: string;
@@ -30,32 +32,38 @@ const DOORS = ["store", "git", "image"] as const;
 export default function NewApp() {
   const [door, setDoor] = useTabParam(DOORS, { key: "from" });
   return (
-    <div className="space-y-6">
+    <Tabs value={door} onChange={setDoor} className="space-y-6">
       <PageHeader
         title="Add app"
         description="Pick an app and Fog handles the rest — storage, updates, backups, and a hostname."
       >
-        <Tabs
-          variant="underline"
-          label="Where the app comes from"
-          active={door}
-          onChange={setDoor}
-          items={[
-            { id: "store", label: "App store" },
-            { id: "git", label: "Your repository" },
-            { id: "image", label: "Image or compose" },
-          ]}
-        />
+        {/* The tabs, and at the far end of their line what this machine has
+            room for — it bears on an app from any of the three doors. */}
+        <div className="flex flex-wrap items-end justify-between gap-x-8 border-b border-hair">
+          <TabList
+            variant="underline"
+            inline
+            label="Where the app comes from"
+            items={[
+              { id: "store", label: "App store" },
+              { id: "git", label: "Your repository" },
+              { id: "image", label: "Image or compose" },
+            ]}
+          />
+          <MachineSummary />
+        </div>
       </PageHeader>
-      {door === "store" && <Store />}
-      {door === "git" && <RepositoryDoor />}
-      {door === "image" && (
-        <>
-          <ImageDoor />
-          <ManifestImport />
-        </>
-      )}
-    </div>
+      <TabPanel value={door} className={door === "image" ? "space-y-6" : undefined}>
+        {door === "store" && <Store />}
+        {door === "git" && <RepositoryDoor />}
+        {door === "image" && (
+          <>
+            <ImageDoor />
+            <ManifestImport />
+          </>
+        )}
+      </TabPanel>
+    </Tabs>
   );
 }
 
@@ -146,18 +154,18 @@ function ImageDoor() {
   const [composeText, setComposeText] = useState("");
   const [imported, setImported] = useState<ImportedService[] | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [importError, setImportError] = useState("");
+  const importErr = useErrorLine();
   // A spec that came from a pasted compose file is created held for review.
   const [fromCompose, setFromCompose] = useState(false);
 
   async function importCompose() {
-    setImportError("");
+    importErr.clear();
     try {
       const res = await post<{ services: ImportedService[] }>("/api/apps/import-compose", { yaml: composeText });
       if (res.services.length === 1) applyImport(res.services[0]);
       else setImported(res.services);
     } catch (err) {
-      setImportError(errorText(err, "Import failed"));
+      importErr.set(errorText(err, "Import failed"));
     }
   }
 
@@ -201,7 +209,7 @@ function ImageDoor() {
               className="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-on hover:bg-accent-hover disabled:opacity-50">
               Convert to app
             </button>
-            {importError && <p className="text-sm text-warn">{importError}</p>}
+            <ErrorLine error={importErr.error} />
             {imported && (
               <div className="space-y-1 text-sm">
                 <p className="text-ink-muted">Multiple services found — pick one to import:</p>

@@ -159,9 +159,17 @@ func (sw *SealWriter) Close() error {
 	return sw.record(true)
 }
 
+// sealedSize is the sealed length of n bytes of plaintext: the header,
+// then a record per full SealChunk plus the final one (empty when n fills
+// its last chunk exactly), each a length and a tag around its bytes.
+func sealedSize(n int) int {
+	return 1 + sealEncLen + n + (n/SealChunk+1)*(4+16)
+}
+
 // Seal seals one whole body.
 func Seal(pub hpke.PublicKey, info, plaintext []byte) ([]byte, error) {
 	var out bytes.Buffer
+	out.Grow(sealedSize(len(plaintext)))
 	sw, err := NewSealWriter(&out, pub, info)
 	if err != nil {
 		return nil, err

@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -20,6 +21,13 @@ func storeManager(t *testing.T) (*Manager, *chunkstore.Store, string) {
 	t.Helper()
 	m := newManager(t)
 	backups := t.TempDir()
+	return m, attachStore(t, m, backups), backups
+}
+
+// attachStore points a manager's backups at a directory and gives it the
+// store under it, as fogd wires one: for a test that builds its own manager.
+func attachStore(t *testing.T, m *Manager, backups string) *chunkstore.Store {
+	t.Helper()
 	m.BackupRoot = func() string { return backups }
 	cs, err := chunkstore.Open(filepath.Join(backups, "fog-store"), chunkstore.Options{
 		IndexPath: filepath.Join(t.TempDir(), "ix.db"), Create: true,
@@ -29,7 +37,20 @@ func storeManager(t *testing.T) (*Manager, *chunkstore.Store, string) {
 	}
 	t.Cleanup(func() { cs.Close() })
 	m.ChunkStore = func() (*chunkstore.Store, error) { return cs, nil }
-	return m, cs, backups
+	return cs
+}
+
+// snapshotFile reads one file of a snapshot back the way Drive's clock menu
+// does.
+func snapshotFile(t *testing.T, m *Manager, id int64, rel string) (string, error) {
+	t.Helper()
+	f, _, err := m.SnapshotOpenFile(id, rel)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	return string(b), err
 }
 
 func bigContent(seed byte, n int) string {
@@ -174,29 +195,23 @@ func TestStoreSnapshotVerify(t *testing.T) {
 }
 
 // Hardlink snapshots from before the store are brought into it and their
-// trees removed; history carries over.
+// trees removed; history carries over, and so does what a night said it
+// could not read whole.
 func TestImportClassicSnapshots(t *testing.T) {
 	t.Parallel()
 
 	m, cs, backups := storeManager(t)
 	ctx := context.Background()
-	// Two classic nights, the way the old code wrote them.
-	store := m.ChunkStore
-	m.ChunkStore = nil
-	write(t, m, "a.txt", "night one")
-	write(t, m, "keep.txt", "unchanged")
-	one, err := m.RunSnapshot(ctx, jobs.NewProgress())
-	if err != nil {
+	// Two nights from before the store, the unchanged file one inode in
+	// both, and a file the second night's run reported torn.
+	one := classicSnapshot(t, m, backups, "20260101-011500", map[string]string{"a.txt": "night one", "keep.txt": "unchanged"})
+	two := classicSnapshot(t, m, backups, "20260102-011500", map[string]string{"a.txt": "night two", "keep.txt": "unchanged"}, "a.txt")
+	os.Remove(filepath.Join(two.Path, "keep.txt"))
+	if err := os.Link(filepath.Join(one.Path, "keep.txt"), filepath.Join(two.Path, "keep.txt")); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond)
-	write(t, m, "a.txt", "night two")
-	two, err := m.RunSnapshot(ctx, jobs.NewProgress())
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.ChunkStore = store
 	// Tonight's snapshot goes to the store and imports the old ones.
+	write(t, m, "a.txt", "night three")
 	if _, err := m.RunSnapshot(ctx, jobs.NewProgress()); err != nil {
 		t.Fatal(err)
 	}
@@ -209,14 +224,10 @@ func TestImportClassicSnapshots(t *testing.T) {
 			t.Fatalf("imported tree %s still on disk", r.Path)
 		}
 	}
-	f, _, err := m.SnapshotOpenFile(one.ID, "a.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, _ := io.ReadAll(f)
-	f.Close()
-	if string(got) != "night one" {
-		t.Fatalf("imported night one reads %q", got)
+	for id, want := range map[int64]string{one.ID: "night one", two.ID: "night two"} {
+		if got, err := snapshotFile(t, m, id, "a.txt"); err != nil || got != want {
+			t.Fatalf("imported a.txt reads %q (%v), want %q", got, err, want)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(backups, "files")); err == nil {
 		t.Fatal("the old snapshots folder is still there")
@@ -224,6 +235,17 @@ func TestImportClassicSnapshots(t *testing.T) {
 	_, se, _ := m.storeEntries(cs, mustRow(t, m, two.ID))
 	if kids := se.sortedKids(""); len(kids) != 2 {
 		t.Fatalf("night two holds %v", kids)
+	}
+	for id, want := range map[int64]int{one.ID: 0, two.ID: 1} {
+		snap, err := cs.Snapshot(mustRow(t, m, id).StoreSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta driveMeta
+		json.Unmarshal(snap.Meta, &meta)
+		if len(meta.Torn) != want || (want == 1 && meta.Torn[0] != "a.txt") {
+			t.Fatalf("imported snapshot %d records torn files %q", id, meta.Torn)
+		}
 	}
 }
 
@@ -245,10 +267,9 @@ func TestMirrorImportKeepsDeletions(t *testing.T) {
 	ctx := context.Background()
 	mirror := filepath.Join(backups, "files", "mirror")
 	stamp := time.Now().UTC().Format("20060102-150405")
-	os.MkdirAll(filepath.Join(mirror, ".deleted", stamp), 0o755)
-	os.WriteFile(filepath.Join(mirror, ".deleted", stamp, "oops.txt"), []byte("deleted yesterday"), 0o644)
-	os.WriteFile(filepath.Join(mirror, "here.txt"), []byte("still here"), 0o644)
-	os.WriteFile(filepath.Join(mirror, ".fog-snapshot.json"), []byte(`{"format":"fog-files-snapshot/1","files":[]}`), 0o644)
+	put(t, filepath.Join(mirror, mirrorDeleted, stamp, "oops.txt"), "deleted yesterday")
+	put(t, filepath.Join(mirror, "here.txt"), "still here")
+	put(t, filepath.Join(mirror, snapshotManifest), `{"format":"fog-files-snapshot/1","files":[]}`)
 	if _, err := m.Store.CreateFileSnapshot(mirror, "mirror", 1, 10, 10, 0); err != nil {
 		t.Fatal(err)
 	}

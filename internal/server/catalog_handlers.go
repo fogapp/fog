@@ -33,6 +33,9 @@ func newCatalogRegistry(s *Server) *catalog.Registry {
 		Log: s.log,
 		Key: func() (string, error) { return s.catalogKey() },
 	}
+	if s.conn != nil {
+		reg.Unreachable = s.conn.Unreachable
+	}
 	raw, _ := s.store.GetSetting(catalog.SettingRemotes)
 	remotes, err := catalog.ParseRemotes(raw)
 	if err != nil {
@@ -75,6 +78,10 @@ func (s *Server) catalogPublicKey() string {
 func (s *Server) CatalogLoop(ctx context.Context) {
 	s.catalogs.Loop(ctx, catalogSyncInterval, s.catalogWake)
 }
+
+// WakeCatalogs is wakeCatalogs for the daemon: the catch-up run after an
+// outage refreshes the store without waiting for the next sync.
+func (s *Server) WakeCatalogs() { s.wakeCatalogs() }
 
 // wakeCatalogs asks the loop to fetch now; a wake already pending covers
 // this one.

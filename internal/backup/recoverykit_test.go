@@ -377,3 +377,23 @@ func TestSealKitToWritesAtomically(t *testing.T) {
 		t.Fatalf("written kit does not round-trip: %v", err)
 	}
 }
+
+// The backup directory keeps the newest three kits and nothing else that
+// is not a kit is touched.
+func TestPruneKitsKeepsNewestThree(t *testing.T) {
+	dir := t.TempDir()
+	for d := 1; d <= 6; d++ {
+		os.WriteFile(filepath.Join(dir, "fog-recovery-kit-2026110"+string(rune('0'+d))+"-010000.enc"), []byte("k"), 0o600)
+	}
+	os.WriteFile(filepath.Join(dir, "README.txt"), []byte("r"), 0o600)
+	(&Manager{}).pruneKits(dir)
+	ents, _ := os.ReadDir(dir)
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	want := []string{"README.txt", "fog-recovery-kit-20261104-010000.enc", "fog-recovery-kit-20261105-010000.enc", "fog-recovery-kit-20261106-010000.enc"}
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Fatalf("left %v", names)
+	}
+}

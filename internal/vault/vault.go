@@ -48,9 +48,20 @@ func Open(dataDir string) (*Vault, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	key, err := hex.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(key) != 32 {
+	v, err := FromHex(string(raw))
+	if err != nil {
 		return nil, fmt.Errorf("master.key is corrupt: expected 64 hex chars")
+	}
+	return v, nil
+}
+
+// FromHex is a vault over a key handed in — 64 hex characters, as an app's
+// own master-key secret carries it — rather than fog's own. It seals what
+// fog hands that app in the form the app's vault opens.
+func FromHex(raw string) (*Vault, error) {
+	key, err := hex.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("the key is corrupt: expected 64 hex chars")
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {

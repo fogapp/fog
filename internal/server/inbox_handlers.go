@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/selfupdate"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -22,6 +23,15 @@ type inboxSummary struct {
 	FogUpdate fogUpdateView   `json:"fogUpdate"`
 	Issues    issueSeverities `json:"issues"`
 	Notices   int64           `json:"notices"`
+	// Unviewed is what the bell counts: the open errors, issues and
+	// notices nobody has opened since they last came back.
+	Unviewed inboxUnviewed `json:"unviewed"`
+}
+
+type inboxUnviewed struct {
+	Errors  int64 `json:"errors"`
+	Issues  int64 `json:"issues"`
+	Notices int64 `json:"notices"`
 }
 
 type inboxFeedback struct {
@@ -47,6 +57,8 @@ type fogUpdateView struct {
 	Ignored       *bool   `json:"ignored,omitempty"`
 	LatestVersion *string `json:"latestVersion,omitempty"`
 	Notes         *string `json:"notes,omitempty"`
+	// Queued: an update asked for while apps were busy, still waiting.
+	Queued *selfupdate.QueueStatus `json:"queued,omitempty"`
 }
 
 // inboxSummary reads what the badge, the bell and the home view all show.
@@ -67,8 +79,33 @@ func (s *Server) inboxSummary() (inboxSummary, error) {
 	if sum.Feedback.Open, sum.Feedback.FromPeers, err = s.store.CountOpenFeedback(); err != nil {
 		return sum, err
 	}
+	if sum.Unviewed.Errors, err = s.store.CountUnviewedErrorGroupsAll(); err != nil {
+		return sum, err
+	}
+	if sum.Unviewed.Issues, err = s.store.CountUnviewedIssues(); err != nil {
+		return sum, err
+	}
+	if sum.Unviewed.Notices, err = s.store.CountUnviewedNotices(); err != nil {
+		return sum, err
+	}
 	sum.FogUpdate = s.fogUpdateSummary()
 	return sum, nil
+}
+
+// handleViewed records that someone opened an error, issue or notice, so
+// the bell stops counting it. Not audited: reading is not a change.
+func (s *Server) handleViewed(mark func(int64) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathInt64(w, r, "id")
+		if !ok {
+			return
+		}
+		if err := mark(id); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeOK(w)
+	}
 }
 
 func (s *Server) handleInboxSummary(w http.ResponseWriter, r *http.Request) {
@@ -97,5 +134,6 @@ func (s *Server) fogUpdateSummary() fogUpdateView {
 		Ignored:        &isIgnored,
 		LatestVersion:  &res.LatestVersion,
 		Notes:          &res.Notes,
+		Queued:         res.Queued,
 	}
 }

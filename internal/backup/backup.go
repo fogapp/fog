@@ -10,6 +10,7 @@ package backup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -78,6 +79,10 @@ type Manager struct {
 	// replaces them wholesale, so both must take the same exclusion a deploy
 	// does rather than racing it.
 	Engine *apps.Engine
+	// Hold, when it answers true, holds back scheduled backups: fog's own
+	// update is queued behind busy apps, and a snapshot marks its app busy.
+	// The apps stay due, so the first pass after fog restarts takes them.
+	Hold func() bool
 	// startSeam stands in for the engine's bring-up in tests of what a
 	// restore does around it (restore_legacy_test.go).
 	startSeam func(ctx context.Context, name string) error
@@ -85,11 +90,23 @@ type Manager struct {
 	attempts    notify.Throttle // scheduler retries of a failing app, per app
 	staleAlerts notify.Throttle // staleness ntfy pushes, per app
 	spaceAlerts notify.Throttle // "backup disk nearly full" pushes
+	healRetryAt time.Time       // no store upkeep before this: a repair is waiting on the offsite copy
+	roomOnce    sync.Once
+	room        *notify.Latch // the "backup disk is nearly full" Inbox notice
 	// spaceGuardedAt is when runDue last looked at the backup disk between
 	// nightly upkeeps; only ScheduleLoop's goroutine touches it.
 	spaceGuardedAt time.Time
 
 	restores sync.Map // app name -> *restoreOp, for CancelRestore
+
+	// storing counts the store copies still running behind a snapshot
+	// that something else was waiting on (storeCopy).
+	storing sync.WaitGroup
+	// pendingStore holds, per backup id, a channel closed once that
+	// backup's background store copy is over. A reader of the backup's
+	// files waits for it, because the copy's last step can retire the
+	// directory the reader would otherwise be opening (settled).
+	pendingStore sync.Map
 
 	// verifyMu runs one test-restore at a time. The scheduled verifier and
 	// the offsite verifier both restore into fog_verify_<app>, and each
@@ -121,6 +138,21 @@ type Manager struct {
 	// check). Between upkeeps that alone is reason to collect what is
 	// already let go, however full the disk reads.
 	SpaceStarved func() bool
+	// OffsiteCover, when set, says what the bucket holds of an app's local
+	// backups (list, newest first), for a shorter local history
+	// (localKeep). ok is false while the app has no recent, verified copy
+	// offsite; nil keeps the full history.
+	OffsiteCover func(app string, list []store.Backup) (cover OffsiteCover, ok bool)
+}
+
+// OffsiteCover is what the bucket holds of one app's backups.
+type OffsiteCover struct {
+	// Held names the local backups (by ID) the bucket stores now and its
+	// retention keeps now.
+	Held map[int64]bool
+	// Recent and Monthly are the bucket's retention: how many of the
+	// newest backups of a series it keeps, and how many months' first.
+	Recent, Monthly int
 }
 
 // composeTimeout bounds the stop/up bracketing a restore.
@@ -312,25 +344,43 @@ func (m *Manager) BackupApp(ctx context.Context, appName, kind string) (_ int64,
 		return 0, err
 	}
 	defer release()
+	// Room first, before the app is frozen or anything is written: on the
+	// night the disk filled, the app backups ran out of it part way through
+	// writing the store and only then was space cleared.
+	rctx, roomed := step(ctx, "ensure-room")
+	err = m.ensureRoom(rctx, "a backup of "+appName, m.backupNeed(appName))
+	roomed(err)
+	if err != nil {
+		return 0, err
+	}
 	if m.Engine == nil {
 		id, err := m.backupApp(ctx, appName, kind)
 		if err == nil {
-			m.storeBackup(ctx, appName, id)
+			m.storeCopy(ctx, appName, kind, id)
 		}
 		return id, err
 	}
-	done := m.Engine.JoinOp(appName, "taking a snapshot")
+	// Cancellable when it stands alone: a snapshot waits on the app for as
+	// long as its timeout allows, and an app whose producer died keeps fog
+	// waiting (and fog's own update refused) until then.
+	ctx, done := m.Engine.JoinCancellableOp(ctx, appName, "taking a snapshot")
 	defer done()
 	var id int64
+	_, locked := step(ctx, "lock-wait")
 	err = m.Engine.WithLock(appName, func() error {
+		locked(nil)
 		var err error
 		id, err = m.backupApp(ctx, appName, kind)
 		return err
 	})
+	if by := m.Engine.CancelledBy(appName); err != nil && by != "" && errors.Is(ctx.Err(), context.Canceled) {
+		// Whatever the interrupted step said, the reason is the operator.
+		return 0, &apps.CancelledError{By: by}
+	}
 	if err == nil {
 		// The store reads the finished snapshot directory, not the app, so
 		// the app's lock is not needed for it.
-		m.storeBackup(ctx, appName, id)
+		m.storeCopy(ctx, appName, kind, id)
 	}
 	return id, err
 }
@@ -432,7 +482,10 @@ func (m *Manager) backupApp(ctx context.Context, appName, kind string) (int64, e
 		// archive compressed as a whole changes end to end when one file
 		// in it does, so nothing could be shared with the night before.
 		tarPath := filepath.Join(dir, "volume-"+v.Name+".tar")
-		if _, err := execx.Output(ctx, "tar", "-cf", tarPath, "-C", filepath.Dir(src), filepath.Base(src)); err != nil {
+		tctx, tarred := step(ctx, "tar "+v.Name)
+		_, err := execx.Output(tctx, "tar", "-cf", tarPath, "-C", filepath.Dir(src), filepath.Base(src))
+		tarred(err)
+		if err != nil {
 			return 0, fmt.Errorf("tar %s: %w", v.Name, err)
 		}
 		meta.Volumes = append(meta.Volumes, v.Name)
@@ -445,7 +498,9 @@ func (m *Manager) backupApp(ctx context.Context, appName, kind string) (int64, e
 			if err != nil {
 				return 0, err
 			}
-			err = m.PG.DumpDatabase(ctx, db, f)
+			dctx, dumped := step(ctx, "pg_dump "+db)
+			err = m.PG.DumpDatabase(dctx, db, f)
+			dumped(err)
 			f.Close()
 			if err != nil {
 				return 0, err
@@ -471,7 +526,9 @@ func (m *Manager) backupApp(ctx context.Context, appName, kind string) (int64, e
 	}
 	snap.commit()
 	m.Store.Audit("system", "backup.create", appName, fmt.Sprintf(`{"kind":%q}`, kind))
+	_, pruned := step(ctx, "prune")
 	m.prune(app.ID)
+	pruned(nil)
 	return id, nil
 }
 
@@ -741,6 +798,10 @@ func (m *Manager) prune(appID int64) {
 	if err != nil || len(list) <= 1 {
 		return
 	}
+	appName := ""
+	if app, err := m.Store.AppByID(appID); err == nil {
+		appName = app.Name
+	}
 	const (
 		preUpdateAge  = 21 * 24 * time.Hour
 		preUpdateKeep = 3
@@ -758,7 +819,7 @@ func (m *Manager) prune(appID int64) {
 		}
 		regular = append(regular, b)
 	}
-	keep := keepByHistory(regular, policy)
+	keep := m.localKeep(appName, regular, policy)
 	for _, b := range regular {
 		if !keep[b.ID] {
 			doomed = append(doomed, b)
@@ -835,6 +896,7 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 		return last != "" && err == nil && !t.Before(due)
 	}
 	var ran, failed []string
+	guarded := false
 	for _, a := range list {
 		spec := specs[a.ID]
 		if !spec.BackupsEnabled() {
@@ -862,10 +924,17 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 		if m.Moving() {
 			break
 		}
+		if m.Hold != nil && m.Hold() {
+			break
+		}
 		// A failing app stays due until it succeeds; retry hourly rather
 		// than every tick so a broken producer can't spam notifications.
 		if !m.attempts.Allow(a.Name, time.Hour, now) {
 			continue
+		}
+		if !guarded {
+			guarded = true
+			m.guardBeforeRun(ctx)
 		}
 		// Each app's turn gets its own deadline. runDue is synchronous from
 		// ScheduleLoop, whose ctx lives as long as fogd — without a bound
@@ -878,8 +947,13 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 		if err != nil {
 			m.Log.Error("scheduled backup", "app", a.Name, "err", err)
 			failed = append(failed, a.Name+": "+err.Error())
+			// The push below may never arrive (no ntfy, or no Internet);
+			// the Inbox is where a failed backup is certain to be seen.
+			m.Store.CreateNotice(NoticeBackupFailed, a.Name, a.Name+"'s scheduled backup failed",
+				"Fog will try again within the hour. The error was: "+err.Error())
 		} else {
 			ran = append(ran, a.Name)
+			m.Store.DismissNoticeByKind(NoticeBackupFailed, a.Name)
 		}
 	}
 	if len(failed) > 0 {
@@ -893,6 +967,31 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 			m.maintainStore(ctx, now, hour)
 		}
 	}
+	// Last, so the night's work above counts as use: the store gives back
+	// its index and codecs only once it has sat idle.
+	m.releaseIdleStore()
+}
+
+// guardBeforeRun makes room on a nearly full backup disk before a run of
+// scheduled backups starts, rather than leaving it to the upkeep after
+// them: those backups are what the room is for. Each backup still checks
+// its own room (ensureRoom); this brings a disk past the line back under
+// it first, as the nightly upkeep would.
+func (m *Manager) guardBeforeRun(ctx context.Context) {
+	used, total, ok := diskUseSeam(m.baseDir())
+	if !ok || float64(used) < spaceHigh*float64(total) {
+		return
+	}
+	release, err := m.HoldDir()
+	if err != nil {
+		return
+	}
+	defer release()
+	cs, err := m.ChunkStore()
+	if err != nil {
+		return
+	}
+	m.guardSpace(ctx, cs)
 }
 
 // maybeWriteKit keeps the encrypted recovery kit at most a day old whenever
@@ -914,8 +1013,12 @@ func (m *Manager) maybeWriteKit(ctx context.Context) {
 	}
 	if err := m.WriteRecoveryKit(ctx); err != nil {
 		m.Log.Error("recovery kit", "err", err)
+		m.Store.CreateNotice(NoticeKitFailed, "", "The recovery kit could not be written",
+			"Without a fresh kit, the newest backups can't be restored onto a new machine. Fog tries again with the next scheduled backups. The error was: "+err.Error())
 		m.Notify("Recovery kit failed", err.Error(), false)
+		return
 	}
+	m.Store.DismissNoticeByKind(NoticeKitFailed, "")
 }
 
 // volumePath is where one of an app's volumes actually sits on the host, or

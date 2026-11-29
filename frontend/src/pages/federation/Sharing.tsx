@@ -7,15 +7,16 @@ import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { del, post, type FedPeer, type FileFedDetail, type FileFedShare, type FileFedSubscription } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine } from "../../components/Async";
 import Button from "../../components/Button";
 import { formatBytes, peerLabel, plural } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { filesKey } from "../../lib/useFiles";
 import { Dot, Group, Head, Row, Table, Veil } from "../app/cockpit";
-import { DETAIL_LABEL, MODE_LABEL, peerState, peerTone, subState, type Offer } from "./data";
+import { DETAIL_LABEL, MODE_LABEL, peerState, peerTone, subState, type PeerOffer } from "./data";
 import { federationQuery, subscriptionsQuery } from "../../queries";
 import { peerSharesRootKey } from "../../lib/filesFed";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 const OUT = "minmax(160px,1.5fr) 1.1fr 130px 120px 140px";
 const IN = "minmax(150px,1.2fr) 1.5fr 110px 1fr";
@@ -24,7 +25,7 @@ export function SharingTab({ peers, shares, subs, offers, offersPending, onShare
   peers: FedPeer[];
   shares: FileFedShare[];
   subs: FileFedSubscription[];
-  offers: Offer[];
+  offers: PeerOffer[];
   offersPending: boolean;
   onShare: () => void;
   onEditShare: (share: FileFedShare) => void;
@@ -32,7 +33,7 @@ export function SharingTab({ peers, shares, subs, offers, offersPending, onShare
 }) {
   const qc = useQueryClient();
   const [revoking, setRevoking] = useState<FileFedShare | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const refresh = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: peerSharesRootKey }),
@@ -42,14 +43,16 @@ export function SharingTab({ peers, shares, subs, offers, offersPending, onShare
     ]);
   const revoke = useMutation({
     mutationFn: (id: number) => del(`/api/files/peer-shares/${id}`),
-    onSuccess: async () => { setRevoking(null); setError(""); await refresh(); },
-    onError: (e) => setError(errorText(e, "Couldn't stop sharing")),
+    onMutate: err.clear,
+    onSuccess: async () => { setRevoking(null); await refresh(); },
+    onError: err.fail("Couldn't stop sharing"),
   });
   const subscribe = useMutation({
     mutationFn: (o: { peerId: number; remoteShareId: number; detail: FileFedDetail }) =>
       post<FileFedSubscription>("/api/files/subscriptions", o),
-    onSuccess: async () => { setError(""); await refresh(); },
-    onError: (e) => setError(errorText(e, "Couldn't subscribe")),
+    onMutate: err.clear,
+    onSuccess: async () => { await refresh(); },
+    onError: err.fail("Couldn't subscribe"),
   });
   const peerOf = (id: number) => peers.find((p) => p.id === id);
   const live = subs.filter((s) => s.status !== "revoked" || true);
@@ -168,7 +171,7 @@ export function SharingTab({ peers, shares, subs, offers, offersPending, onShare
           </div>
         )}
       </Group>
-      {error && <p className="mt-4 text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="mt-4 text-hint text-warn" />
     </div>
   );
 }

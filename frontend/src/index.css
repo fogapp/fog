@@ -1,4 +1,7 @@
 @import "tailwindcss";
+/* fog-ui components (managed copies) and this app\'s mapping onto their colours. */
+@import "./fog-ui/theme.css";
+@import "./fog-ui.adapter.css";
 @import "./fonts.css";
 @import "./themes.css";
 
@@ -73,6 +76,12 @@
   /* Amber: "needs you". Nothing in a house is an emergency, so there is no
      red — a destructive action is amber-outlined. */
   --color-warn: #e6a23c;
+  /* A starred app's star — yellow, apart from amber so a star never reads
+     as a warning. */
+  --color-star: #f5c518;
+  /* The certified checkmark on an app built for Fog — the blue such a mark
+     is everywhere, and nothing else. */
+  --color-certified: #3987e5;
 
   /* The screen-within-a-page surface: code, logs, keys, anything quoted
      verbatim. Not part of the positional scale — it recedes in both modes. */
@@ -202,6 +211,15 @@ body {
   outline: 1px solid var(--color-accent);
   outline-offset: 0;
   box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+/* A field that is itself the focused state — the sidebar's app filter, which
+   only exists while you are typing in it, the ⌘K palette's search — shows its
+   caret, not a ring. */
+.field-bare:focus-visible,
+[data-slot="command-input"]:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,6 +1,8 @@
 // Command signtool holds the release side of manifest signing: it makes the
 // release key, signs latest.json with it, and prints the public half that
-// fogd and install.sh pin (internal/selfupdate/sign.go).
+// fogd and install.sh pin (internal/selfupdate/release/sign.go). It also
+// makes the compressed artifacts release.sh publishes beside the binaries,
+// with the encoder fogd's updater decodes (internal/selfupdate/compressed.go).
 //
 //	go run ./internal/selfupdate/signtool keygen <key.pem>    new key, 0600; prints the public key
 //	go run ./internal/selfupdate/signtool pubkey <key.pem>    the public key, base64
@@ -8,6 +10,7 @@
 //	go run ./internal/selfupdate/signtool verify <file>       checks <file>.sig against the pinned keys
 //	go run ./internal/selfupdate/signtool version <v>         is <v> a release version fog orders
 //	go run ./internal/selfupdate/signtool compare <a> <b>     -1, 0 or 1 by semver precedence
+//	go run ./internal/selfupdate/signtool zstd <file>         writes <file>.zst, its compressed artifact
 //
 // The key is PKCS#8 PEM, the same file openssl reads, so a release can be
 // signed without Go too: openssl pkeyutl -sign -rawin -inkey key.pem -in
@@ -25,6 +28,7 @@ import (
 	"os"
 
 	"gitea.lan/matthew/fog/internal/selfupdate"
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 func main() {
@@ -36,7 +40,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: signtool keygen|pubkey|sign|verify|version|compare ...")
+		return errors.New("usage: signtool keygen|pubkey|sign|verify|version|compare|zstd ...")
 	}
 	switch args[0] {
 	case "keygen":
@@ -73,7 +77,7 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return errors.New("usage: signtool version <vX.Y.Z>")
 		}
-		if !selfupdate.ValidVersion(args[1]) {
+		if !release.ValidVersion(args[1]) {
 			return fmt.Errorf("%q isn't a release version (vMAJOR.MINOR.PATCH[-prerelease], semver, no leading zeros)", args[1])
 		}
 		return nil
@@ -82,7 +86,7 @@ func run(args []string) error {
 		if len(args) != 3 {
 			return errors.New("usage: signtool compare <a> <b>")
 		}
-		c, err := selfupdate.CompareVersions(args[1], args[2])
+		c, err := release.CompareVersions(args[1], args[2])
 		if err != nil {
 			return err
 		}
@@ -100,9 +104,37 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return selfupdate.VerifyManifestSignature(body, sig)
+		return release.VerifyManifestSignature(body, sig)
+	case "zstd":
+		if len(args) != 2 {
+			return errors.New("usage: signtool zstd <file>")
+		}
+		return compress(args[1], args[1]+selfupdate.CompressedSuffix)
 	}
 	return fmt.Errorf("unknown command %q", args[0])
+}
+
+// compress writes src's compressed artifact to dst, whole or not at all.
+func compress(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	err = selfupdate.CompressArtifact(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
 }
 
 func keygen(path string) error {

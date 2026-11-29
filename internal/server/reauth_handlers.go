@@ -14,7 +14,6 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
-	"gitea.lan/matthew/fog/internal/auth"
 	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -36,30 +35,22 @@ func (s *Server) handleReauthPassword(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	creds, _ := s.store.PersonCredentials(pc.Person.ID)
-	for _, c := range creds {
-		if c.Kind != store.CredentialPassword {
-			continue
-		}
-		caller := s.hashCaller(r, true)
-		caller.Account = reauthKey(pc.Person)
-		good, err := auth.CheckPasswordAs(req.Password, c.Data, caller)
-		if busyHashing(w, err, limits...) {
-			return
-		}
-		if good {
-			if err := s.store.UpdateSessionAssurance(pc.Session.ID, []string{"pwd"}); err != nil {
-				writeError(w, err)
-				return
-			}
-			refund(limits...)
-			s.clearAccount(reauthKey(pc.Person))
-			s.audit(r, "people.reauth", pc.Person.Handle, map[string]any{"via": "password"})
-			writeOK(w)
-			return
-		}
+	cred, _, answered := s.matchPassword(w, r, pc.Person.ID, req.Password, reauthKey(pc.Person), limits)
+	if answered {
+		return
 	}
-	writeErr(w, http.StatusUnauthorized, "that isn't your password")
+	if cred == nil {
+		writeErr(w, http.StatusUnauthorized, "that isn't your password")
+		return
+	}
+	if err := s.store.UpdateSessionAssurance(pc.Session.ID, []string{"pwd"}); err != nil {
+		writeError(w, err)
+		return
+	}
+	refund(limits...)
+	s.clearAccount(reauthKey(pc.Person))
+	s.audit(r, "people.reauth", pc.Person.Handle, map[string]any{"via": "password"})
+	writeOK(w)
 }
 
 // handleReauthPasskeyBegin asks for one of this person's own passkeys, with

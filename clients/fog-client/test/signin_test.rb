@@ -38,6 +38,7 @@ class SigninVectorsTest < Minitest::Test
         assert_equal v["sub"], identity.subject, v["name"]
         assert_equal v["roles"], identity.roles, v["name"]
         assert_equal v["visitor"] == true, identity.visitor?, v["name"]
+        assert_equal v["previous_subs"] || [], identity.previous_subs, v["name"]
         # The app's session never outlives fog's: the stated expiry, else
         # the cap counted from now.
         cap = NOW.to_i + (identity.visitor? ? FogClient::Signin::VISITOR_CAP : FogClient::Signin::SESSION_CAP)
@@ -203,6 +204,34 @@ class LinkerTest < Minitest::Test
 
   class Hosts < Adapter
     def visitor_account?(account) = account == :visitor_acct
+  end
+
+  # fog renewed its identity: the person's sub changed, and the token names
+  # the one they had. The account linked by it is carried; nothing else is.
+  class Renewed
+    def initialize(linked, visitors: [], count: 1) = (@linked, @visitors, @count = linked, visitors, count)
+    def find_by_identity(_iss, sub) = @linked[sub]
+    def find_by_external_id(_sub) = nil
+    def account_count = @count
+    def visitor_account?(account) = @visitors.include?(account)
+  end
+
+  def test_a_renewal_carries_the_account_linked_by_the_previous_sub
+    renewed = ID.dup.tap { |i| i.subject = "person:NEW/kim"; i.previous_subjects = ["person:OLDEST/kim", "person:OLD/kim"] }
+    resolve = ->(identity, adapter) { FogClient::Signin::Linker.resolve(identity, adapter, admin_role: "admin") }
+
+    d = resolve.(renewed, Renewed.new({ "person:OLD/kim" => :kim }))
+    assert_equal [:carry, :kim, "person:OLD/kim"], [d.action, d.account, d.from]
+    d = resolve.(renewed, Renewed.new({ "person:OLDEST/kim" => :kim_then, "person:OLD/kim" => :kim }))
+    assert_equal [:carry, :kim, "person:OLD/kim"], [d.action, d.account, d.from], "the latest previous sub wins"
+    assert_equal :sign_in, resolve.(renewed, Renewed.new({ "person:NEW/kim" => :kim, "person:OLD/kim" => :other })).action,
+                 "the sub itself always wins"
+    assert_equal :link, resolve.(renewed, Renewed.new({ "person:OLD/kim" => :dave }, visitors: [:dave])).action,
+                 "never carried onto a visitor's account"
+    assert_equal :link, resolve.(ID, Renewed.new({ "person:OLD/kim" => :kim })).action, "no previous sub, nothing carried"
+
+    visitor = renewed.dup.tap { |i| i.visitor = true }
+    assert_equal :visit, resolve.(visitor, Renewed.new({ "person:OLD/kim" => :kim })).action, "a visitor is never carried"
   end
 
   def test_visitor_and_account_must_agree

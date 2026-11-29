@@ -312,50 +312,66 @@ func errSparse(name string) error {
 	return fmt.Errorf("artifact entry %q is stored sparse, which fog does not accept", name)
 }
 
-func scanTar(r io.Reader) ([]byte, map[string]entryDigest, error) {
-	var manifest []byte
-	digests := map[string]entryDigest{}
+// walkArtifact reads an artifact tar, handing fn each entry that is not a
+// directory, under the one set of rules every reader of an artifact holds
+// it to: no more than maxArtifactEntries headers, no sparse entry, no name
+// past the limit, and no two entries under one name. Names are cleaned
+// first, so "./x" and "x" (or a trailing slash) are one name: two entries
+// that name the same thing make "which copy is authoritative" undecidable
+// — the checksum pass would read one and a restore the other. Taking a
+// backup, preflighting a restore and extracting a dump all walk through
+// here, so none of them can accept what another refuses.
+func walkArtifact(r io.Reader, fn func(name string, hdr *tar.Header, body io.Reader) error) error {
 	guard := newEntryGuard()
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return manifest, digests, nil
+			return nil
 		}
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		if err := guard.count(); err != nil {
-			return nil, nil, err
+			return err
 		}
 		if hdr.Typeflag == tar.TypeDir {
 			continue
 		}
 		if SparseEntry(hdr) {
-			return nil, nil, errSparse(hdr.Name)
+			return errSparse(hdr.Name)
 		}
 		name := strings.TrimPrefix(filepath.Clean(hdr.Name), "./")
-		// Two entries that name the same thing (a literal duplicate, or an
-		// ambiguity like "./x" vs "x" or a trailing slash, all of which clean
-		// to one name) make "which copy is authoritative" undecidable: the
-		// checksum pass would read one and a restore the other. Refuse it.
 		if err := guard.name(name); err != nil {
-			return nil, nil, err
+			return err
 		}
+		if err := fn(name, hdr, tr); err != nil {
+			return err
+		}
+	}
+}
+
+func scanTar(r io.Reader) ([]byte, map[string]entryDigest, error) {
+	var manifest []byte
+	digests := map[string]entryDigest{}
+	err := walkArtifact(r, func(name string, _ *tar.Header, body io.Reader) error {
 		if name == "manifest.json" {
-			manifest, err = io.ReadAll(io.LimitReader(tr, manifestLimit))
-			if err != nil {
-				return nil, nil, err
-			}
-			continue
+			var err error
+			manifest, err = io.ReadAll(io.LimitReader(body, manifestLimit))
+			return err
 		}
 		h := sha256.New()
-		n, err := io.Copy(h, tr)
+		n, err := io.Copy(h, body)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		digests[name] = entryDigest{sha256: hex.EncodeToString(h.Sum(nil)), bytes: n}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
+	return manifest, digests, nil
 }
 
 // checkIdentity compares the software an artifact declares against the

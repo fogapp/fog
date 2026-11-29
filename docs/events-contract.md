@@ -2,7 +2,7 @@
 
 *An app-facing surface on `/app/v1`, alongside fog-connect/1
 (docs/connect-contract.md), fog-files/1 (docs/files-contract.md) and
-fog-backup/1 (docs/backup-contract.md).*
+fog-backup/2 (docs/backup-contract.md).*
 
 Several apps on a household server each grew their own way of saying
 "something happened": Glass pushes to ntfy when a monitor trips, Hook when
@@ -11,7 +11,7 @@ separately, and none of them can be told apart, filtered or routed
 differently once it is on the phone.
 
 The event stream gives them one place to say it. Apps **publish** what
-happened; a consumer such as HUD **reads** the stream and decides what each
+happened; a consumer such as a desk-display app **reads** the stream and decides what each
 event deserves: a push, a glance at the desk display, nothing. Fog only
 carries events. It never interprets them and never pushes them anywhere.
 
@@ -60,6 +60,19 @@ overdue, updates) as `fog.notice` with source `fog`. The data is
 `{title, body, level: "ok" | "alert"}`. These go out whether or not ntfy is
 configured, so a consumer can take over routing them. Clearing fog's ntfy
 topic then stops the duplicate push.
+
+Each notice posted to fog's Inbox goes out as `fog.inbox.notice`, with data
+`{key, kind, app, title, body}`. The Inbox keeps one notice per kind and
+app, and `key` says which: a later event with the same key replaces what an
+earlier one said.
+
+Each change in whether fog can reach the Internet goes out as
+`fog.connectivity`, with data `{key, state, from, since?, until?}`. `state`
+is `online`, `offline`, `dns-failing` (addresses answer, names do not) or
+`catching-up` (the Internet is back and fog is working through what the
+outage held up). `since` is when the outage began and `until` when it
+ended. An app can hold its own Internet-bound work while the state is
+`offline`.
 
 ## Reading: `GET /app/v1/events`
 
@@ -112,17 +125,17 @@ Both halves live in the app spec, so the operator sees them on the app page
 and every change is a revision:
 
 ```yaml
-# the consumer (hud.fog.yaml)
+# the consumer (desk.fog.yaml)
 uses: [events, sabnzbd, homeassistant]
 
 # a provider (fog's catalog entry for SABnzbd)
 connection: { port: 8080, secret: SABNZBD_API_KEY, shares: [media] }
 ```
 
-Besides app names, `uses` takes three grants on fog's own surface: `events`
-(above), `home` ([widgets-contract.md](widgets-contract.md)) and `chat`,
-which lets the app post into the rooms fog's bot is in, each post shown as
-the app's ([chat-contract.md](chat-contract.md#bots)).
+Besides app names, `uses` takes grants on fog's own surface: `events`
+(above), `home` ([widgets-contract.md](widgets-contract.md)), `drive`
+([files-contract.md](files-contract.md)), and `notify`, which lets the app
+notify the household's people ([notify-contract.md](notify-contract.md)).
 
 `connection.secret` names one of the provider's vault secrets. It need not
 be in `secrets`: Home Assistant mints its own tokens, so its `HASS_TOKEN` is

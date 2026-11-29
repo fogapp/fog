@@ -8,7 +8,9 @@
 // fresh initdb. Not pg_upgrade — at home-server data sizes the simplicity
 // wins, a fresh cluster carries no catalog cruft across, and the round trip
 // is checked by exact row counts rather than trusted. The old data
-// directory is renamed, never deleted; the janitor offers it for reclaim.
+// directory is renamed, never deleted here; the janitor removes it once a
+// verified backup has the migrated data, or two weeks on, and offers it for
+// reclaim before then.
 package pg
 
 import (
@@ -215,12 +217,12 @@ func (u *Upgrader) run(ctx context.Context) (err error) {
 		return err
 	}
 	size := fsx.DirSize(ctx, m.dataDir())
-	if free, err := diskFree(m.dir()); err == nil && free < uint64(size)*2+512<<20 {
+	if _, free, err := fsx.DiskSpace(m.dir()); err == nil && free < uint64(size)*2+512<<20 {
 		return fmt.Errorf("not enough free space: the data directory is %s and the upgrade needs roughly twice that plus the dump; %s free", fsx.HumanBytes(size), fsx.HumanBytes(int64(free)))
 	}
 	// The trial restore's cluster lives in Docker's own storage.
 	if root, err := execx.Output(ctx, "docker", "info", "--format", "{{.DockerRootDir}}"); err == nil {
-		if free, err := diskFree(strings.TrimSpace(root)); err == nil && free < uint64(size)+512<<20 {
+		if _, free, err := fsx.DiskSpace(strings.TrimSpace(root)); err == nil && free < uint64(size)+512<<20 {
 			return fmt.Errorf("not enough free space for the trial restore in Docker's storage (%s): it needs about %s; %s free", strings.TrimSpace(root), fsx.HumanBytes(size+512<<20), fsx.HumanBytes(int64(free)))
 		}
 	}
@@ -443,7 +445,15 @@ func (u *Upgrader) run(ctx context.Context) (err error) {
 		u.stage("statistics rebuild failed (autovacuum will catch up): " + err.Error())
 	}
 	u.restart(ctx, stopped)
-	u.stage(fmt.Sprintf("done: Postgres %d. The Postgres %d data stays at %s until you reclaim it", to, from, retired))
+	// Only now is the set-aside cluster a leftover rather than the data:
+	// the marker is what lets the janitor reclaim it on its own. An upgrade
+	// cut short after the rename (a power loss, a kill) never writes it, so
+	// that cluster stays until the operator decides — it may be the only
+	// copy. Postgres ignores a file of its own name in a data directory.
+	if err := markUpgradeComplete(retired, time.Now()); err != nil {
+		u.stage("could not mark the upgrade complete (the old data stays until you reclaim it): " + err.Error())
+	}
+	u.stage(fmt.Sprintf("done: Postgres %d. The Postgres %d data stays at %s until a verified backup has the new cluster's data, or for two weeks; reclaim it sooner from Settings → Storage → Orphaned data", to, from, retired))
 	if u.Hooks.AfterUpgrade != nil {
 		u.Hooks.AfterUpgrade()
 	}
@@ -632,7 +642,7 @@ func (u *Upgrader) trialRestore(ctx context.Context, image string, from, to int,
 		return err
 	}
 	defer os.Remove(envFile)
-	if err := u.docker(ctx, upgradeComposeTimeout, "run", "-d", "--name", trialContainer, "--network", "none", "--env-file", envFile, image); err != nil {
+	if err := u.docker(ctx, upgradeComposeTimeout, "run", "-d", "--name", trialContainer, "--network", "none", "--shm-size", ShmSize, "--env-file", envFile, image); err != nil {
 		removeTrial()
 		return fmt.Errorf("starting a scratch Postgres %d for the trial restore: %w", to, err)
 	}
@@ -1044,7 +1054,7 @@ type RetiredData struct {
 type ClusterStatus struct {
 	Major            int           `json:"major"`
 	TargetMajor      int           `json:"targetMajor"`
-	Layout           Layout        `json:"layout"`
+	Layout           Layout        `json:"layout" ts:"\"legacy\" | \"nested\" | \"\""`
 	Fresh            bool          `json:"fresh"`
 	UpgradeAvailable bool          `json:"upgradeAvailable"`
 	DataBytes        int64         `json:"dataBytes"`

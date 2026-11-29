@@ -10,6 +10,7 @@ import { Link } from "react-router-dom";
 import { Check } from "lucide-react";
 import type { CatalogEntry } from "../../api";
 import AppIcon from "../../components/AppIcon";
+import CertifiedBadge from "../../components/CertifiedBadge";
 import CapacityBar from "../../components/CapacityBar";
 import { SectionHead } from "../../components/Section";
 import { paths } from "../../lib/paths";
@@ -50,10 +51,13 @@ export default function Listing({
         <header className="flex flex-wrap items-start gap-5 lg:col-start-1 lg:row-start-1">
           <AppIcon entry={entry} size={96} />
           <div className="min-w-0 flex-1 space-y-1.5">
-            <h1 className="text-2xl font-bold tracking-[-.015em] text-ink">{entry.title}</h1>
+            <h1 className="flex items-center gap-2 text-2xl font-bold tracking-[-.015em] text-ink">
+              <span className="min-w-0 break-words">{entry.title}</span>
+              {entry.certified && <CertifiedBadge className="size-6" />}
+            </h1>
             <p className="max-w-2xl text-base text-ink-muted">{entry.description}</p>
             <p className="text-hint text-ink-muted">
-              {[entry.developer, entry.category, entry.license,
+              {[entry.certified && "Built for Fog", entry.developer, entry.category, entry.license,
                 // Somebody else's catalog says so up front; fog's own go unremarked.
                 !entry.trusted && entry.catalog && `from the ${entry.catalog} catalog`,
               ].filter(Boolean).join(" · ")}

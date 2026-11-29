@@ -1,6 +1,6 @@
 # fog-files/1 — the app-side Files contract
 
-*Sibling of fog-connect/1 (docs/connect-contract.md) and fog-backup/1
+*Sibling of fog-connect/1 (docs/connect-contract.md) and fog-backup/2
 (docs/backup-contract.md).*
 
 An app gets a folder as a volume in its spec. A volume that lives in
@@ -87,10 +87,11 @@ backup manager simply writes there. It is changed only through the same
 move-or-adopt job (`backup_dir` is no longer a writable setting), because
 app backups and Drive snapshots are recorded by absolute path:
 
-- *Move* copies the tree (hard links kept, so Drive snapshots stay one copy
-  plus changes), verifies it, re-points every record and the setting in one
-  transaction, and only then removes the old copy. On one filesystem it is
-  a rename.
+- *Move* copies the tree — the store that holds Drive's snapshots beside
+  the apps' backups, and any snapshot tree from before the store with its
+  hard links kept, so it stays one copy plus changes — verifies it,
+  re-points every record and the setting in one transaction, and only then
+  removes the old copy. On one filesystem it is a rename.
 - *Adopt* uses what is already at the new place and leaves the old one
   alone; only records whose snapshot is found there are re-pointed.
   Backups it doesn't hold a record for are not imported.
@@ -129,7 +130,7 @@ the notice below; `GET /app/v1/files/mounts` answers any app.
 
 Served by the app inside its existing `scope "fog"` routes — bearer-
 authenticated by `FOG_API_TOKEN`, outside session auth, like
-`fog-backup/1` and `fog-connect/1`. Fog calls it whenever a folder the
+`fog-backup/2` and `fog-connect/1`. Fog calls it whenever a folder the
 app mounts changed under it:
 
 ```json
@@ -346,12 +347,12 @@ cancelled at any moment, even mid-file; a cancelled or failed copy is
 removed and the source is left as it was.
 
 The nightly snapshot never fails on one app's names, and never lets one
-entry's copy replace another's: on a backup disk that folds names together
-— case ("X" beside "x/"), Unicode normalisation (an NFC "café" beside an
-NFD one, on APFS, ZFS formD or a share), or anything else the disk does —
-the disk itself is asked (the name already leads to an entry this snapshot
-placed), the later entry is left out and named in the Inbox, and
-everything else is backed up.
+entry's copy replace another's: it goes into the backup store
+([store-contract.md](store-contract.md)), which keeps each entry by its
+path and never as a name on the backup disk. So on a backup disk that
+folds names together — case ("X" beside "x/"), Unicode normalisation (an
+NFC "café" beside an NFD one, on APFS, ZFS formD or a share), or anything
+else the disk does — both entries are backed up, each with its own bytes.
 
 Writes stage under a fixed-length random name beside their target, never
 the target's name plus a suffix, so a name at the 255-byte limit backs up,

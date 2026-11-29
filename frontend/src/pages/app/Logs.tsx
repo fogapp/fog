@@ -11,6 +11,7 @@ import Toggle from "../../components/Toggle";
 import { useAppAudit } from "../../lib/useAppData";
 import { Group, hhmmss } from "./cockpit";
 import { control } from "../../components/Field";
+import { Hint } from "@/fog-ui/fog/hint";
 
 type StreamState = "connecting" | "streaming" | "ended" | "failed";
 type Severity = "all" | "warn" | "error";
@@ -197,10 +198,12 @@ export function Logs({ name }: { name: string }) {
             className={`${control} w-full pr-7 font-mono`}
           />
           {filter && (
-            <button onClick={() => setFilter("")} aria-label="Clear filter"
-              className="absolute right-1 top-1/2 -translate-y-1/2 px-1.5 text-ink-muted hover:text-ink">
-              ✕
-            </button>
+            <Hint text="Clear filter">
+              <button onClick={() => setFilter("")} aria-label="Clear filter"
+                className="absolute right-1 top-1/2 -translate-y-1/2 px-1.5 text-ink-muted hover:text-ink">
+                ✕
+              </button>
+            </Hint>
           )}
         </div>
         {(needle || sev !== "all") && (

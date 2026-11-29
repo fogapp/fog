@@ -10,8 +10,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { put, type Settings as SettingsT } from "../../api";
-import { LoadError, errorText } from "../../components/Async";
+import { ErrorLine, LoadError } from "../../components/Async";
 import Button from "../../components/Button";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { useFlash } from "../../lib/useFlash";
 import { settingsQuery } from "../../queries";
 
@@ -20,7 +21,7 @@ export function useSettingsForm<K extends keyof SettingsT>(keys: K[]) {
   const settings = useQuery(settingsQuery);
   const [edits, setEdits] = useState<Partial<Pick<SettingsT, K>>>({});
   const [saved, flashSaved] = useFlash(2000);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const save = useMutation({
     // Only this section's touched keys: an untouched field never writes back
@@ -28,6 +29,7 @@ export function useSettingsForm<K extends keyof SettingsT>(keys: K[]) {
     mutationFn: (body: Partial<Pick<SettingsT, K>>) => put("/api/settings", body),
     // Awaited so "Saving…" covers the write *and* the re-read; the tick only
     // appears once the stored settings have actually come back.
+    onMutate: err.clear,
     onSuccess: async (_, body) => {
       await qc.invalidateQueries({ queryKey: settingsQuery.queryKey });
       // Drop what was saved, keeping anything typed while the save was out.
@@ -36,10 +38,9 @@ export function useSettingsForm<K extends keyof SettingsT>(keys: K[]) {
         for (const k of Object.keys(body) as K[]) if (next[k] === body[k]) delete next[k];
         return next;
       });
-      setError("");
       flashSaved("Saved ✓");
     },
-    onError: (e) => setError(errorText(e, "Save failed")),
+    onError: err.fail("Save failed"),
   });
 
   const submit = () => {
@@ -68,7 +69,7 @@ export function useSettingsForm<K extends keyof SettingsT>(keys: K[]) {
       {settings.isError && !settings.data && (
         <LoadError label="Couldn't load your current settings." error={settings.error} onRetry={() => settings.refetch()} />
       )}
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
       <Button variant="primary" onClick={submit} disabled={save.isPending || loading || !settings.data}>
         {saved || (save.isPending ? "Saving…" : "Save")}
       </Button>

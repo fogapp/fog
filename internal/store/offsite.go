@@ -290,13 +290,19 @@ func (s *Store) listOffsiteCopies(cols string, targetID int64, kinds []string, s
 	return orEmpty(queryAll(s.db, scanOffsiteCopy, q+` ORDER BY key DESC`, args...))
 }
 
+// SetOffsiteCopyState moves a copy row to state. Hiding a copy also drops
+// its document: every reader of Doc (the index, the pack and blob sweeps,
+// verify, copying to another target) reads stored rows only, and a legacy
+// Files manifest is one entry per Drive file — tens of MB a row, carried in
+// fog.db and so in every recovery kit until the row is pruned weeks later.
+// The object in the bucket still holds the sealed original.
 func (s *Store) SetOffsiteCopyState(id int64, state string) error {
 	col := ""
 	switch state {
 	case OffsiteStored:
 		col = ", uploaded_at = " + sqlNow() + ", upload_id = '', nonce = ''"
 	case OffsiteHidden:
-		col = ", hidden_at = " + sqlNow()
+		col = ", hidden_at = " + sqlNow() + ", doc = ''"
 	}
 	_, err := s.db.Exec(`UPDATE offsite_copies SET state = ?`+col+` WHERE id = ?`, state, id)
 	return err

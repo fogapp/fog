@@ -1,9 +1,8 @@
 // Command tsgen writes TypeScript declarations for the Go structs fog's JSON
 // APIs encode, so the clients' types come from the structs themselves
 // instead of a hand-kept mirror that drifts: frontend/src/api.gen.ts for
-// fogd's API, frontend/setup/types.gen.ts for the installer's, and
-// clients/chat-sdk/src/wire.gen.ts for the chat endpoints the SDK calls
-// (outputs, in roots.go).
+// fogd's API and frontend/setup/types.gen.ts for the installer's (outputs,
+// in roots.go).
 //
 // It reads Go source (not compiled types) so it can follow unexported view
 // structs and carry doc comments across, and it mirrors encoding/json's

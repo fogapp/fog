@@ -17,6 +17,12 @@ package build
 // can forge stays on that inner bridge, whose only other members are the
 // same app's steps.
 //
+// Each builder also gets a buildkitd.toml of fog's (builderConfig): its own
+// garbage collection keeps cache mounts — a Go build cache, npm's and
+// bundler's downloads — for a month rather than BuildKit's default two
+// days and half a gigabyte, so a Dockerfile that uses them gains from it.
+// The janitor holds every builder to its share of the disk either way.
+//
 // Where that can't be had (no buildx plugin, or its builder image can't be
 // fetched), fog falls back to the shared builder — one build at a time, and
 // every cache mount emptied before each — so a cache still can't carry
@@ -26,15 +32,23 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/execx"
+	"gitea.lan/matthew/fog/internal/fsx"
 )
 
+// BuilderPrefix starts the name of every builder fog makes, and of its
+// network: the janitor finds them by it.
+const BuilderPrefix = "fog-build-"
+
 // BuilderName is the buildx builder an app's builds run on.
-func BuilderName(app string) string { return "fog-build-" + app }
+func BuilderName(app string) string { return BuilderPrefix + app }
 
 // sharedMu serialises builds on the shared builder in the fallback.
 var sharedMu sync.Mutex
@@ -45,11 +59,20 @@ var sharedMu sync.Mutex
 func (b *Builder) isolate(ctx context.Context, app string, log io.Writer) ([]string, func()) {
 	ensure := b.ensureBuilder
 	if ensure == nil {
-		ensure = ensureBuilder
+		ensure = func(ctx context.Context, app string) error {
+			return ensureBuilder(ctx, app, filepath.Join(b.DataDir, "builds", "buildkitd.toml"))
+		}
 	}
 	err := ensure(ctx, app)
 	if err == nil {
-		return []string{"buildx", "build", "--builder", BuilderName(app), "--load"}, func() {}
+		// Stopped once the build is done: a running builder holds a few
+		// hundred megabytes, and one per git app adds up to gigabytes on a
+		// server that builds each a few times a month. Its cache is kept,
+		// and the next build on it boots it again. The deploy holds the
+		// app's lock, as the janitor does, so no other build is on it.
+		return []string{"buildx", "build", "--builder", BuilderName(app), "--load"}, func() {
+			stopBuilder(context.WithoutCancel(ctx), app)
+		}
 	}
 	fmt.Fprintf(log, "note: no builder of %s's own (%v); building on the shared one, its cache emptied first\n", app, err)
 	sharedMu.Lock()
@@ -60,43 +83,98 @@ func (b *Builder) isolate(ctx context.Context, app string, log io.Writer) ([]str
 	}
 }
 
-// builderLabel marks a builder's network as fog's, naming its app.
-const builderLabel = "fog.build"
+// BuilderLabel marks a builder's network as fog's, naming its app.
+const BuilderLabel = "fog.build"
 
 // builderFlags are buildkitd's: every RUN step in a namespace of its own on
 // the builder's inner bridge.
 const builderFlags = "--oci-worker-net bridge"
 
-// ensureBuilder makes app's builder if it isn't there, on its own network.
-// One made before builders had networks of their own — on Docker's default
-// bridge, every RUN step in the builder's own namespace — is made again.
-func ensureBuilder(ctx context.Context, app string) error {
+// builderVersion names the builder fog makes now: a driver option of the
+// builder's (env.FOG_BUILDER, which buildkitd ignores), so a builder made by
+// an older fog — on Docker's default bridge, or without builderConfig — is
+// told apart and made again. Bump it when builderConfig or the flags change.
+const builderVersion = "2"
+
+// builderConfig is the buildkitd.toml every app's builder runs with. Naming
+// any policy replaces all of BuildKit's defaults, so the last two restate
+// them.
+const builderConfig = `# Written by fog for every app's builder (internal/build/isolate.go).
+[worker.oci]
+  gc = true
+
+  # The build contexts fog sends: only the latest few are any use.
+  [[worker.oci.gcpolicy]]
+    filters = ["type==source.local", "type==source.git.checkout"]
+    keepDuration = "48h"
+    maxUsedSpace = "512MB"
+
+  # Cache mounts (RUN --mount=type=cache): an app deployed monthly still
+  # finds its Go build cache and its downloaded packages.
+  [[worker.oci.gcpolicy]]
+    filters = ["type==exec.cachemount"]
+    keepDuration = "720h"
+    maxUsedSpace = "2GB"
+
+  [[worker.oci.gcpolicy]]
+    keepDuration = "1440h"
+    maxUsedSpace = "50%"
+    minFreeSpace = "20%"
+
+  [[worker.oci.gcpolicy]]
+    all = true
+    maxUsedSpace = "50%"
+    minFreeSpace = "20%"
+`
+
+// ensureBuilder makes app's builder if it isn't there, on its own network
+// and with builderConfig (written to configPath). One an older fog made is
+// made again with its cache kept: what changed is how the builder runs, not
+// what it has built.
+func ensureBuilder(ctx context.Context, app, configPath string) error {
 	name := BuilderName(app)
 	if out, err := execx.Output(ctx, "docker", "buildx", "inspect", name); err == nil {
 		if builderCurrent(out, name) {
 			return nil
 		}
-		if _, err := execx.Output(ctx, "docker", "buildx", "rm", "--force", name); err != nil {
-			return fmt.Errorf("replacing %s, made on the shared network: %w", name, err)
+		if _, err := execx.Output(ctx, "docker", "buildx", "rm", "--keep-state", "--force", name); err != nil {
+			return fmt.Errorf("replacing %s, made by an older fog: %w", name, err)
 		}
 	}
 	// On a subnet from fog's pool (dockerx), not Docker's default ones: a
 	// network per git app would soon use those up.
 	if _, err := execx.Output(ctx, "docker", "network", "inspect", name); err != nil {
-		if _, err := dockerx.New().EnsureIsolatedNetwork(ctx, name, false, map[string]string{builderLabel: app}); err != nil {
+		if _, err := dockerx.New().EnsureIsolatedNetwork(ctx, name, false, map[string]string{BuilderLabel: app}); err != nil {
 			return fmt.Errorf("the builder's own network: %w", err)
 		}
 	}
+	// buildx reads the file when it creates the builder and copies it in.
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+		return err
+	}
+	if err := fsx.WriteFileAtomic(configPath, []byte(builderConfig), 0o600); err != nil {
+		return fmt.Errorf("writing the builder's config: %w", err)
+	}
 	_, err := execx.Output(ctx, "docker", "buildx", "create", "--name", name,
 		"--driver", "docker-container", "--driver-opt", "network="+name,
-		"--buildkitd-flags", builderFlags, "--bootstrap")
+		"--driver-opt", "env.FOG_BUILDER="+builderVersion,
+		"--buildkitd-flags", builderFlags, "--buildkitd-config", configPath, "--bootstrap")
 	return err
 }
 
 // builderCurrent reports whether buildx's description of builder name says
-// it is on its own network with every RUN step on the inner bridge.
+// it is the builder this fog makes: on its own network, every RUN step on
+// the inner bridge, and made at builderVersion.
 func builderCurrent(inspect, name string) bool {
-	return strings.Contains(inspect, `network="`+name+`"`) && strings.Contains(inspect, builderFlags)
+	return strings.Contains(inspect, `network="`+name+`"`) && strings.Contains(inspect, builderFlags) &&
+		strings.Contains(inspect, `env.FOG_BUILDER="`+builderVersion+`"`)
+}
+
+// stopBuilder stops app's builder, keeping its cache.
+func stopBuilder(ctx context.Context, app string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	execx.Output(ctx, "docker", "buildx", "stop", BuilderName(app))
 }
 
 // pruneCacheMounts empties every cache mount on the shared builder.

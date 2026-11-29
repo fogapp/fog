@@ -96,48 +96,6 @@ func TestPeopleAndSessions(t *testing.T) {
 	}
 }
 
-// A device's last_seen_at moves on a request only once it is a minute old,
-// so a burst of requests from one device writes nothing.
-func TestSessionPersonTouchesDeviceWhenStale(t *testing.T) {
-	t.Parallel()
-
-	s := testStore(t)
-	pid, err := s.CreatePerson("ann", "Ann", PersonRoleMember)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, err := s.CreatePersonDevice(pid, "phone", "ios", []byte("k1"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.CreatePersonSession(pid, dev, "d", "native", time.Hour, "", "", nil); err != nil {
-		t.Fatal(err)
-	}
-	seen := func() string {
-		d, err := s.PersonDeviceByID(dev)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d.LastSeenAt
-	}
-	recent := time.Now().Add(-30 * time.Second).UTC().Format(time.RFC3339)
-	s.db.Exec(`UPDATE people_devices SET last_seen_at = ? WHERE id = ?`, recent, dev)
-	if _, _, err := s.SessionPerson("d"); err != nil {
-		t.Fatal(err)
-	}
-	if got := seen(); got != recent {
-		t.Fatalf("fresh last_seen_at rewritten: %q → %q", recent, got)
-	}
-	old := time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
-	s.db.Exec(`UPDATE people_devices SET last_seen_at = ? WHERE id = ?`, old, dev)
-	if _, _, err := s.SessionPerson("d"); err != nil {
-		t.Fatal(err)
-	}
-	if got := seen(); got == old {
-		t.Fatal("stale last_seen_at was not moved")
-	}
-}
-
 func TestSystemSecretRotation(t *testing.T) {
 	t.Parallel()
 

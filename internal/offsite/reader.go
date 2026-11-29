@@ -35,9 +35,10 @@ type Reader struct {
 	LatestIndex string
 }
 
-// maxDocument bounds the sealed JSON documents (rows, manifests, index)
-// a reader will hold in memory. A Files manifest of a million files is
-// ~200 MB; anything past this is not a document, it is a mistake.
+// maxDocument bounds the plaintext of the sealed JSON documents (rows,
+// manifests, index) a reader will read; they are decoded as they stream,
+// not held whole. A Files manifest of a million files is ~200 MB;
+// anything past this is not a document, it is a mistake.
 const maxDocument = 512 << 20
 
 // Discover lists the locker ids under a prefix.
@@ -263,20 +264,155 @@ func (r *Reader) Document(ctx context.Context, key string, v any) error {
 	return r.document(ctx, key, v, maxDocument)
 }
 
-// document is Document holding at most limit bytes.
+// document is Document reading at most limit bytes of plaintext.
 func (r *Reader) document(ctx context.Context, key string, v any, limit int64) error {
-	sealed, _, err := r.Client.GetBytes(ctx, key, limit)
+	return r.decodeDocument(ctx, key, limit, func(src io.Reader) error {
+		dec := json.NewDecoder(src)
+		if err := dec.Decode(v); err != nil {
+			return err
+		}
+		return endOfDocument(dec)
+	})
+}
+
+// filesSnapshot reads a Files manifest into snap, every field but its file
+// list; each file is handed to each in order (nil passes over them) and
+// never collected here. A manifest of a million files is ~200 MB of JSON:
+// it is decoded as it streams out of the bucket, a file at a time, so a
+// caller that only wants its totals holds none of it, and one that wants
+// the list holds the entries alone — never the sealed or plain document.
+func (r *Reader) filesSnapshot(ctx context.Context, stamp string, snap *FilesSnapshot, each func(FileEntry)) error {
+	return r.decodeDocument(ctx, r.Layout.FilesSnapshot(stamp), maxDocument, func(src io.Reader) error {
+		return decodeFilesSnapshot(src, snap, each)
+	})
+}
+
+// decodeDocument streams a sealed object's plaintext, at most limit bytes,
+// to decode. Every frame authenticates before decode sees its bytes, and
+// decode must read to the end (endOfDocument), so a truncated object
+// fails rather than parsing as far as it goes.
+func (r *Reader) decodeDocument(ctx context.Context, key string, limit int64, decode func(io.Reader) error) error {
+	src, err := r.Open(ctx, key)
 	if err != nil {
 		return err
 	}
-	plain, err := r.Keys.OpenBytes(r.Layout.Name(key), sealed, limit)
-	if err != nil {
-		return fmt.Errorf("%s: %w", key, err)
-	}
-	if err := json.Unmarshal(plain, v); err != nil {
+	defer src.Close()
+	capped := &capReader{r: src, left: limit, limit: limit}
+	if err := decode(capped); err != nil {
+		if capped.err != nil {
+			return fmt.Errorf("%s: %w", key, capped.err)
+		}
 		return fmt.Errorf("%s: not valid JSON: %w", key, err)
 	}
 	return nil
+}
+
+// endOfDocument insists nothing but whitespace follows the value just
+// decoded, reading to the end of the stream — which is what authenticates
+// a sealed object's final frame.
+func endOfDocument(dec *json.Decoder) error {
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			err = errors.New("data after the document")
+		}
+		return err
+	}
+	return nil
+}
+
+// capReader passes at most limit bytes and remembers why it failed — a
+// read error from below (a frame that will not open) or the cap — so the
+// decoder's error can be told apart from the stream's.
+type capReader struct {
+	r           io.Reader
+	left, limit int64
+	err         error
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
+	// Up to one byte past the cap: it tells a document that ends exactly
+	// on the cap from one that goes on.
+	if int64(len(p)) > c.left+1 {
+		p = p[:c.left+1]
+	}
+	n, err := c.r.Read(p)
+	if c.left -= int64(n); c.left < 0 {
+		c.err = fmt.Errorf("plaintext exceeds %d bytes", c.limit)
+		return 0, c.err
+	}
+	if err != nil && err != io.EOF {
+		c.err = err
+	}
+	return n, err
+}
+
+// decodeFilesSnapshot is filesSnapshot's decoder: the manifest object a
+// token at a time, its "files" array an entry at a time, every other field
+// decoded as encoding/json would decode the whole document.
+func decodeFilesSnapshot(src io.Reader, snap *FilesSnapshot, each func(FileEntry)) error {
+	dec := json.NewDecoder(src)
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return endOfDocument(dec) // null leaves snap as it is
+	}
+	if tok != json.Delim('{') {
+		return fmt.Errorf("a Files manifest is an object, not %v", tok)
+	}
+	rest := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, _ := tok.(string)
+		if !strings.EqualFold(name, "files") {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return err
+			}
+			rest[name] = raw
+			continue
+		}
+		if tok, err = dec.Token(); err != nil {
+			return err
+		}
+		if tok == nil {
+			continue
+		}
+		if tok != json.Delim('[') {
+			return fmt.Errorf(`a Files manifest's "files" is a list, not %v`, tok)
+		}
+		for dec.More() {
+			var f FileEntry
+			if err := dec.Decode(&f); err != nil {
+				return err
+			}
+			if each != nil {
+				each(f)
+			}
+		}
+		if _, err := dec.Token(); err != nil { // ]
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil { // }
+		return err
+	}
+	if err := endOfDocument(dec); err != nil {
+		return err
+	}
+	// The rest is the manifest's header: a few fields, decoded as a whole.
+	head, err := json.Marshal(rest)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(head, snap)
 }
 
 // bytes is a small sealed object's plaintext, at most limit bytes.

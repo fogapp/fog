@@ -61,7 +61,7 @@ Radii, strictly: `rounded-xl` dialogs and window-like cards only · `rounded-lg`
 ### Composition rules
 
 - **A group opens with `SectionHead`**: the title in sentence case (16/600), an optional icon before it, an optional one-line `description` under it, and the group's actions — or a right-hand fact in `text-hint text-ink-muted` — at the far end of the line. No rule, no tick, no card around it; the space above the next title separates groups. `Section` renders it for you. A page's status is a `StatusLine` under its `PageHeader`; a list of preferences is `SettingRow`s in a `SettingRows` panel.
-- Start a page with `PageHeader`; put `Tabs variant="underline"` in its children, page actions in `actions`, a `StateBadge` in `badge`.
+- Start a page with `PageHeader`; put `TabList variant="underline"` in its children (with the page wrapped in `Tabs` and the view in `TabPanel`), page actions in `actions`, a `StateBadge` in `badge`.
 - Metric tiles are not cards: divide cells with `border-l border-hair` on a plain flex row, `px-6 py-5`, `caps-label` on top, `text-figure` below.
 - Tables: header row `caps-label border-b border-hair`, cells `text-cell`, row dividers `border-divider`, numbers right-aligned, hover `hover:bg-hover`; a selected row is `bg-accent/10 edge-accent rounded-md`, a warn row `bg-warn/10`.
 - Never state a fact before its data exists: show `Loading` (with a label naming what loads), `LoadError` (with retry) or `StateBadge known={false}`, and `StaleNote` under numbers that stopped refreshing.
@@ -76,19 +76,19 @@ Radii, strictly: `rounded-xl` dialogs and window-like cards only · `rounded-lg`
 ### One idiomatic screen
 
 ```jsx
-const { PageHeader, StateBadge, Button, Tabs, Section, SectionHead, Field, StatusLine } = window.Fog;
+const { PageHeader, StateBadge, Button, Tabs, TabList, TabPanel, Section, SectionHead, Field, StatusLine } = window.Fog;
 
-<div className="min-h-screen bg-fog-950 p-8 text-ink antialiased">
+<Tabs value="settings" onChange={() => {}} className="min-h-screen bg-fog-950 p-8 text-ink antialiased">
   <PageHeader
     title="jellyfin"
     description="Media server · jellyfin/jellyfin:10.10.3"
     badge={<StateBadge status={{ state: "running" }} known error={false} />}
     actions={<><Button>Restart</Button><Button variant="primary">Open</Button></>}
   >
-    <Tabs variant="underline" label="App sections" active="settings" onChange={() => {}}
+    <TabList variant="underline" label="App sections"
       items={[{ id: "overview", label: "Overview" }, { id: "logs", label: "Logs" }, { id: "settings", label: "Settings" }]} />
   </PageHeader>
-  <div className="mt-8 space-y-12">
+  <TabPanel value="settings" className="mt-8 space-y-12">
     <div className="flex border-b border-hair">
       <div className="flex-1 px-6 py-5"><p className="caps-label">CPU</p><p className="mt-2.5 text-figure font-medium text-ink">12<span className="unit">%</span></p></div>
       <div className="flex-1 border-l border-hair px-6 py-5"><p className="caps-label">Memory</p><p className="mt-2.5 text-figure font-medium text-ink">5.8<span className="unit">/ 32 GB</span></p></div>
@@ -109,6 +109,6 @@ const { PageHeader, StateBadge, Button, Tabs, Section, SectionHead, Field, Statu
         <li className="flex items-center gap-2 py-2.5"><span className="h-1.5 w-1.5 rounded-full bg-fog-600" />cabin-01<span className="ml-auto text-ink-muted">Unreachable</span></li>
       </ul>
     </div>
-  </div>
-</div>
+  </TabPanel>
+</Tabs>
 ```

@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"net/http"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -59,7 +58,7 @@ func TestAppDirectoryIsTheHouseholdByAddress(t *testing.T) {
 	handles := []string{}
 	for _, e := range out.People {
 		handles = append(handles, e.Handle)
-		if !strings.HasPrefix(e.Address, "person:") || e.Chat == "" || !e.Home.Ours {
+		if !strings.HasPrefix(e.Address, "person:") || !e.Home.Ours {
 			t.Errorf("entry %+v", e)
 		}
 		if e.Email != "" {
@@ -136,10 +135,6 @@ func TestPersonPagesStayOnTheAppsOwnHosts(t *testing.T) {
 	}
 	if c := put(`{"address":"person:DAVEHOUSE/01DAVE","url":"https://stream.home.test/people/dave","label":"Open in Stream"}`); c != 200 {
 		t.Fatalf("a good page: %d", c)
-	}
-	w := do(t, f.srv.Handler(), "GET", "/api/people/lookup?address="+url.QueryEscape("person:DAVEHOUSE/01DAVE"), "", withCookie(f.operator))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"chatAddress":"fog:DAVEHOUSE/dave"`) || !strings.Contains(w.Body.String(), "Open in Stream") {
-		t.Fatalf("lookup: %d %s", w.Code, w.Body)
 	}
 
 	// The directory carries the page on its person and an empty list on

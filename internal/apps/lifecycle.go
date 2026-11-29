@@ -188,8 +188,7 @@ func (e *Engine) Delete(ctx context.Context, name string, deleteData bool, actor
 	}
 	e.Store.Audit(actor, "app.delete", name, fmt.Sprintf(`{"deleteData":%v}`, deleteData))
 	e.forgetApp(ctx, name, actor)
-	e.rulesRefused.Delete(name)
-	e.waiting.Delete(name)
+	e.settled(name)
 	changed = true
 	return nil
 }

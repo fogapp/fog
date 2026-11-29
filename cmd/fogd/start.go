@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
-	"gitea.lan/matthew/fog/internal/chat"
+	"gitea.lan/matthew/fog/internal/bootmark"
 	"gitea.lan/matthew/fog/internal/fed"
+	"gitea.lan/matthew/fog/internal/issues"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/netwatch"
 	"gitea.lan/matthew/fog/internal/retention"
@@ -46,15 +48,27 @@ func (d *daemon) startRuntime() {
 	// Daily docker-side garbage sweep (dangling images, build cache cap).
 	d.spawn("janitor", func(ctx context.Context) { d.jan.Loop(ctx, 24*time.Hour) })
 	// Database retention: every table's pruning rule, in one list.
-	jobs := append(retention.Store(d.st), retention.Chat(d.chatSvc)...)
+	jobs := retention.Store(d.st)
 	d.spawn("retention", func(ctx context.Context) { retention.Run(ctx, d.log, jobs) })
 	// Registry digest polling with notify/auto policies.
 	d.spawn("update checks", func(ctx context.Context) { d.upd.Loop(ctx, 6*time.Hour) })
 	// The app store's catalogs: fetched now and every few hours, so the
 	// store is the catalogs' latest without a fog release.
 	d.spawn("catalog sync", d.api.CatalogLoop)
+	// Maintenance: fixes deployed from a plan, watched until they hold or
+	// rolled back when their error comes back.
+	d.spawn("maintenance watch", d.api.MaintenanceLoop)
+	// What fog handed to Devop: read back, and withdrawn once its error is gone.
+	d.spawn("devop handoffs", d.api.HandoffLoop)
 	// Fog's own release polling — feeds the header update notification.
 	d.spawn("fog release checks", func(ctx context.Context) { d.updater.Loop(ctx, 30*time.Minute, d.notifier.Send) })
+	// A fog update queued behind busy apps installs itself once they're done.
+	d.spawn("fog queued update", func(ctx context.Context) {
+		d.updater.QueueLoop(ctx, func(code int) {
+			bootmark.EndClean(d.cfg.DataDir)
+			os.Exit(code)
+		}, d.notifier.Send)
+	})
 	// Signing keys: publish the next key a week before it signs, retire
 	// the last a day after it stops (internal/signing).
 	d.spawn("signing keys", func(ctx context.Context) {
@@ -73,19 +87,14 @@ func (d *daemon) startRuntime() {
 	// Configuration scanner: spec-vs-reality discrepancies filed as issues
 	// (the Inbox's Issues tab).
 	d.spawn("issue scanner", func(ctx context.Context) { d.iss.Loop(ctx, time.Hour) })
+	d.spawn("app-reported issues", func(ctx context.Context) { d.iss.LoopReported(ctx, issues.ReportedEvery) })
 	// fogd's own telemetry to Glass (glass.go): the sender, and a minute's
 	// check that it points at Glass as it runs now.
 	d.spawn("glass telemetry", d.telemetry.Run)
 	d.spawn("glass connection", func(ctx context.Context) { loop.Every(ctx, 5*time.Second, time.Minute, d.keepGlass) })
-	// Compute: fogd as each pool's transcoder to the apps that hand work to
-	// machines (docs/compute-contract.md).
-	d.spawn("compute relay", d.relay.Run)
-	// A machine paired but never heard from reaches the Inbox within
-	// minutes, not at the next hourly sweep.
-	d.spawn("compute issues", func(ctx context.Context) { loop.Every(ctx, time.Minute, time.Minute, d.iss.SweepCompute) })
 }
 
-// startFederation starts peer traffic: forwarders, heartbeats and chat.
+// startFederation starts peer traffic: forwarders and heartbeats.
 func (d *daemon) startFederation() {
 	// Flare forwarding: drain the outbox toward the upstream instance (no-op
 	// until forwarding is configured on the Federation page).
@@ -99,18 +108,6 @@ func (d *daemon) startFederation() {
 	// Connect revocations owed to peers (an unpair, a narrowed grant, an
 	// app removed), retried until the app answers.
 	d.spawn("connect revocations", d.api.ConnectRevocationLoop)
-	// The fog bot needs the instance identity, which the federation service
-	// mints lazily; start it once that exists so #fog has a home address.
-	d.spawn("chat bot", func(ctx context.Context) {
-		bot, err := chat.NewBot(d.chatSvc, d.vlt)
-		if err != nil {
-			d.log.Error("chat bot", "err", err)
-			return
-		}
-		d.chatSvc.SetBot(bot)
-		bot.Run(ctx)
-	})
-	d.spawn("chat federation", d.chatSvc.Fed.Loop)
 }
 
 // startBackups starts nightly backups, offsite sync and verification.
@@ -160,7 +157,12 @@ func (d *daemon) startNetworking() {
 	// a whole house powers on together, mounts itself. Async so a dead NAS
 	// can't wedge startup. A late mount restarts the apps on it (wireHooks).
 	d.spawn("nas mounts", d.nasMgr.MountLoop)
+	// The Internet, watched: every Internet-bound loop asks this one
+	// monitor before it tries (internal/connectivity).
+	d.spawn("connectivity", d.conn.Run)
 	d.spawn("dns keeper", d.dns.Loop)
+	// The house's DNS server: off until switched on in Settings.
+	d.spawn("home dns", d.home.Run)
 	// A new DHCP lease or a cable moved to another router reaches the
 	// keeper in seconds (kernel netlink events, debounced) instead of on
 	// its next five-minute tick.
@@ -168,6 +170,12 @@ func (d *daemon) startNetworking() {
 		(&netwatch.Watcher{}).Watch(ctx, func(fp netwatch.Fingerprint) {
 			log.Info("network changed", "ip", fp.LocalIP, "gateway", fp.Gateway)
 			d.dns.Kick()
+			// A changed network is the likeliest moment for the Internet
+			// to have gone or come back: look now, not at the next tick.
+			d.conn.Kick()
+			// The names follow the box to its new address, and so does
+			// the address the DNS server answers on.
+			d.home.Kick()
 			// The advertised route is keyed on the LAN address it was made
 			// for, exactly like the port mapping: a new lease means
 			// re-advertising, or away access still points at an address

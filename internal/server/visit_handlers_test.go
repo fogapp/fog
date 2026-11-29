@@ -577,7 +577,7 @@ func TestHomeRefusesARedirectOffThePeer(t *testing.T) {
 	f.allow(t, "guest")
 	push := func(redirect string) error {
 		p := visitParams{RedirectURI: redirect, State: "s", Nonce: "n", CodeChallenge: oauth2.S256ChallengeFromVerifier(oauth2.GenerateVerifier()), App: "stream"}
-		_, err := f.a.fed.SignedPostVerified(f.ctx, f.bPeerOnA, "/fed/v1/signin/par", "application/json", []byte(mustMarshal(p)))
+		_, err := f.a.fed.SignedPost(f.ctx, f.bPeerOnA, "/fed/v1/signin/par", "application/json", []byte(mustMarshal(p)))
 		return err
 	}
 	for _, evil := range []string{"https://evil.test/visit/callback", "https://fog.host.test.evil.test/visit/callback", "https://user@evil.test/visit/callback"} {
@@ -603,7 +603,7 @@ func TestAReplayedVisitCodeEndsTheVisit(t *testing.T) {
 		t.Fatal("no visit to replay")
 	}
 	body := mustMarshal(map[string]string{"code": f.homeCode, "codeVerifier": "x"})
-	if _, err := f.a.fed.SignedPostVerified(f.ctx, f.bPeerOnA, "/fed/v1/signin/token", "application/json", []byte(body)); err == nil {
+	if _, err := f.a.fed.SignedPost(f.ctx, f.bPeerOnA, "/fed/v1/signin/token", "application/json", []byte(body)); err == nil {
 		t.Fatal("a visit code was redeemed twice")
 	}
 	// The recall is owed by the time the refusal arrives (the token handler

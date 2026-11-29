@@ -1,190 +1,20 @@
 package server
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/auth"
-	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/signin"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
-// registerChatDevice registers a fresh device key as clientKind, as opts
-// present the caller.
-func registerChatDevice(t *testing.T, h http.Handler, clientKind string, opts ...func(*http.Request)) *httptest.ResponseRecorder {
-	t.Helper()
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	body := `{"name":"d","kind":"ios","deviceKey":"` + people.EncodeKey(pub) + `","clientKind":"` + clientKind + `"}`
-	return do(t, h, "POST", "/api/chat/me/devices", body, opts...)
-}
-
-func nativeToken(t *testing.T, w *httptest.ResponseRecorder) (string, int64) {
-	t.Helper()
-	var out struct {
-		Token  string
-		Device struct{ ID int64 }
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Token == "" {
-		t.Fatalf("no token: %d %s", w.Code, w.Body)
-	}
-	return out.Token, out.Device.ID
-}
-
 func bearerOf(tok string) func(*http.Request) {
 	return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+tok) }
-}
-
-// The attack (seventh review, 1): a stolen native token registered a new
-// device as clientKind "web", was handed a full browser session, read the
-// system secrets from anywhere — and the session outlived revoking the
-// stolen device. Now a device's token mints and binds nothing; a browser's
-// chat device is bound to the browser's own session, never a new one; and
-// revoking a device ends its token.
-func TestANativeTokenCantBecomeAnOperatorSession(t *testing.T) {
-	t.Parallel()
-
-	srv, h := newTestServer(t)
-	op := setup(t, h)
-	tok, dev := nativeToken(t, registerChatDevice(t, h, "native", withCookie(op)))
-	_ = srv
-	for _, kind := range []string{"web", "native"} {
-		w := registerChatDevice(t, h, kind, bearerOf(tok))
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("a native token registering a %s device: %d", kind, w.Code)
-		}
-		for _, c := range w.Result().Cookies() {
-			if c.MaxAge > 0 {
-				t.Fatalf("a native token was handed a cookie: %v", c)
-			}
-		}
-	}
-	if c := do(t, h, "GET", fmt.Sprintf("/api/chat/me/devices/%d/challenge", dev), "", bearerOf(tok)).Code; c != http.StatusOK {
-		t.Fatalf("challenge: %d", c)
-	}
-	if c := do(t, h, "POST", fmt.Sprintf("/api/chat/me/devices/%d/session", dev), `{"nonce":"x","signature":"x","clientKind":"web"}`, bearerOf(tok)).Code; c != http.StatusForbidden {
-		t.Fatalf("a native token binding a browser session: %d", c)
-	}
-	if c := secretsStatus(t, h, bearerOf(tok)); c == http.StatusOK {
-		t.Fatal("a native token read the system secrets")
-	}
-	// A browser's chat device: a credential of its own, reaching chat
-	// alone; the browser's own session is untouched and stays full.
-	w := registerChatDevice(t, h, "web", withCookie(op))
-	if w.Code != http.StatusOK {
-		t.Fatalf("the browser's own chat device: %d %s", w.Code, w.Body)
-	}
-	var chatCred *http.Cookie
-	for _, c := range w.Result().Cookies() {
-		if c.Name == auth.CookieName && c.MaxAge > 0 {
-			t.Fatal("opening chat replaced the browser's session")
-		}
-		if c.Name == "fog_chat" {
-			chatCred = c
-		}
-	}
-	if chatCred == nil {
-		t.Fatal("no chat credential")
-	}
-	if c := secretsStatus(t, h, withCookie(op)); c != http.StatusOK {
-		t.Fatalf("the operator's browser after opening chat: %d", c)
-	}
-	if c := secretsStatus(t, h, withCookie(&http.Cookie{Name: auth.CookieName, Value: chatCred.Value})); c == http.StatusOK {
-		t.Fatal("a chat credential renamed as the session read the system secrets")
-	}
-	if c := do(t, h, "GET", "/api/chat/me", "", withCookie(chatCred)).Code; c != http.StatusOK {
-		t.Fatalf("the chat credential in chat: %d", c)
-	}
-	if c := do(t, h, "GET", "/api/people/me", "", withCookie(chatCred)).Code; c != http.StatusUnauthorized {
-		t.Fatalf("the chat credential outside chat: %d", c)
-	}
-	if c := registerChatDevice(t, h, "native", withCookie(chatCred)).Code; c != http.StatusForbidden {
-		t.Fatalf("a chat credential minting a native token: %d", c)
-	}
-	// Revoking the native device ends its token.
-	if c := do(t, h, "DELETE", fmt.Sprintf("/api/chat/me/devices/%d", dev), "", withCookie(op)).Code; c != http.StatusOK {
-		t.Fatalf("revoke: %d", c)
-	}
-	if c := do(t, h, "GET", "/api/chat/me", "", bearerOf(tok)).Code; c != http.StatusUnauthorized {
-		t.Fatalf("a revoked device's token: %d", c)
-	}
-}
-
-// The attack (seventh review, 2, 3 and 4): holding one session, a loop of
-// device mints spent the person's sign-in budget — their password and
-// passkey got 429 — and evicted their own sessions; every browser sign-in
-// with chat open left an orphan that pushed out the phone's token; device
-// rows were written before any budget was checked. Now mints are charged to
-// the minting session, a device holds one token, device tokens are never
-// evicted, and the budgets and caps are checked before anything is written.
-func TestMintingCantLockAPersonOut(t *testing.T) {
-
-	srv, h := newTestServer(t)
-	op := setup(t, h)
-	phone, _ := nativeToken(t, registerChatDevice(t, h, "native", withCookie(op)))
-	refused := false
-	for range deviceMints + 2 {
-		w := registerChatDevice(t, h, "native", withCookie(op))
-		if w.Code == http.StatusTooManyRequests {
-			refused = true
-			break
-		}
-	}
-	if !refused {
-		t.Fatal("one session minted device tokens without limit")
-	}
-	devices := func() int {
-		list, _ := srv.store.PersonDevices(1)
-		return len(list)
-	}
-	n := devices()
-	if registerChatDevice(t, h, "native", withCookie(op)).Code != http.StatusTooManyRequests || devices() != n {
-		t.Fatal("a refused mint wrote a device row")
-	}
-	// The person's own sign-ins are untouched.
-	if c := loginAs(t, h, "admin", "correct horse battery", "192.168.1.30"); c != http.StatusOK {
-		t.Fatalf("the person's password sign-in after the loop: %d", c)
-	}
-	if c := do(t, h, "POST", "/api/people/login/passkey/begin", "", onFogHost).Code; c != http.StatusOK {
-		t.Fatalf("the person's passkey sign-in after the loop: %d", c)
-	}
-	// Browser sign-ins past the cap never push out the phone.
-	srv.signinLimits().sessionMint.Reset("1")
-	r := httptest.NewRequest("GET", "/", nil)
-	for range maxSessionsPerPerson + 5 {
-		srv.signinLimits().sessionMint.Reset("1")
-		if _, _, err := srv.mintPersonSession(r, 1, 0, "web"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if c := do(t, h, "GET", "/api/chat/me", "", bearerOf(phone)).Code; c != http.StatusOK {
-		t.Fatalf("the phone's token after many browser sign-ins: %d", c)
-	}
-	// A device cap, and a key package cap, before anything is written.
-	srv.signinLimits().deviceMint.Reset(strconv.Itoa(1))
-	for devices() < maxDevicesPerPerson {
-		pub, _, _ := ed25519.GenerateKey(rand.Reader)
-		if _, err := srv.store.CreatePersonDevice(1, "x", "web", pub, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if c := registerChatDevice(t, h, "web", withCookie(op)).Code; c != http.StatusConflict || devices() != maxDevicesPerPerson {
-		t.Fatalf("a device past the cap: %d", c)
-	}
-	pkgs := make([]string, maxKeyPackagesPerRegistration+1)
-	for i := range pkgs {
-		pkgs[i] = "AA"
-	}
-	b, _ := json.Marshal(map[string]any{"deviceKey": "x", "keyPackages": pkgs})
-	if c := do(t, h, "POST", "/api/chat/me/devices", string(b), withCookie(op)).Code; c != http.StatusBadRequest && c != http.StatusConflict {
-		t.Fatalf("too many key packages: %d", c)
-	}
 }
 
 // The attack (seventh review, 5 and 6): the share lock was the link's, so
@@ -304,4 +134,34 @@ func TestSubresourcesCantSpendAuthorize(t *testing.T) {
 		t.Fatalf("the person's own sign-in after the images: %d", c)
 	}
 	_ = store.SessionDevice
+}
+
+// fog once minted sessions for chat's devices: a browser's chat credential
+// and a native client's token. Chat signs its own devices in now, and what
+// is left of those sessions in fog's table is no one, as a cookie or as a
+// bearer, whatever name carries it.
+func TestARetiredChatSessionIsNoOne(t *testing.T) {
+	t.Parallel()
+
+	srv, h := newTestServer(t)
+	op := setup(t, h)
+	me, _ := srv.store.PersonByHandle("admin")
+	for _, issued := range []string{store.SessionDevice, store.SessionChat, store.SessionChatHost} {
+		tok := "retired-" + issued + "-0123456789abcdef0123456789abcdef"
+		if _, err := srv.store.CreatePersonSession(me.ID, 0, auth.DigestToken(tok), "web", time.Hour, "", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		execSQL(t, srv.store, fmt.Sprintf(`UPDATE people_sessions SET issued_as = '%s' WHERE token_digest = '%s'`, issued, auth.DigestToken(tok)))
+		for _, name := range []string{"fog_session", "__Host-fog_session", "fog_chat", "__Host-fog_chat"} {
+			if c := do(t, h, "GET", "/api/people/me", "", withCookie(&http.Cookie{Name: name, Value: tok})).Code; c == http.StatusOK {
+				t.Errorf("a session issued as %s signed in as the cookie %s", issued, name)
+			}
+		}
+		if c := do(t, h, "GET", "/api/people/me", "", bearerOf(tok)).Code; c == http.StatusOK {
+			t.Errorf("a session issued as %s signed in as a bearer", issued)
+		}
+	}
+	if c := do(t, h, "GET", "/api/people/me", "", withCookie(op)).Code; c != http.StatusOK {
+		t.Fatalf("the browser's own session: %d", c)
+	}
 }

@@ -1,9 +1,6 @@
 package server
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +11,6 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/auth"
-	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/proxy"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -111,49 +107,6 @@ func TestAValidPasswordLoopedCantHoldSignIn(t *testing.T) {
 	srv.store.DB().QueryRow(`SELECT COUNT(*) FROM people_sessions WHERE person_id = ?`, guest).Scan(&n)
 	if n != maxSessionsPerPerson {
 		t.Fatalf("%d sessions held, cap %d", n, maxSessionsPerPerson)
-	}
-}
-
-// The attack (sixth review, 3): a pinned session — replayed as a bearer, or
-// long since proven — minted a native device's token, which is unpinned
-// and lasts 30 days. Now only a browser's own freshly proven cookie session
-// may mint one, and the token reaches chat alone.
-func TestAPinnedSessionCantMintAnUnpinnedToken(t *testing.T) {
-
-	srv, h := newTestServer(t)
-	op := setup(t, h)
-	register := func(opts ...func(*http.Request)) *httptest.ResponseRecorder {
-		pub, _, _ := ed25519.GenerateKey(rand.Reader)
-		body := `{"name":"phone","kind":"ios","deviceKey":"` + people.EncodeKey(pub) + `","clientKind":"native"}`
-		return do(t, h, "POST", "/api/chat/me/devices", body, opts...)
-	}
-	if c := register(func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+op.Value) }).Code; c != http.StatusForbidden {
-		t.Fatalf("a session replayed as a bearer minted a native token: %d", c)
-	}
-	execSQL(t, srv.store, fmt.Sprintf(`UPDATE people_sessions SET auth_time = '%s' WHERE token_digest = '%s'`,
-		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano), auth.DigestToken(op.Value)))
-	if c := register(withCookie(op)).Code; c != http.StatusConflict {
-		t.Fatalf("a stale session minted a native token: %d", c)
-	}
-	if c := do(t, h, "POST", "/api/people/reauth/password", `{"password":"correct horse battery"}`, withCookie(op)).Code; c != http.StatusOK {
-		t.Fatalf("confirm: %d", c)
-	}
-	w := register(withCookie(op))
-	if w.Code != http.StatusOK {
-		t.Fatalf("a freshly proven browser: %d %s", w.Code, w.Body)
-	}
-	var out struct{ Token string }
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Token == "" {
-		t.Fatalf("no token: %s", w.Body)
-	}
-	bearer := func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+out.Token) }
-	if c := do(t, h, "GET", "/api/chat/me", "", bearer).Code; c != http.StatusOK {
-		t.Fatalf("the native token in chat: %d", c)
-	}
-	for _, path := range []string{"/api/system/secrets", "/api/people/me", "/api/settings"} {
-		if c := do(t, h, "GET", path, "", bearer).Code; c == http.StatusOK {
-			t.Errorf("the native token reached %s", path)
-		}
 	}
 }
 

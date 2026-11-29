@@ -134,7 +134,7 @@ func (s *Store) CreateVisitorSession(tokenDigest, sid string, v VisitorSession) 
 // VisitorSessionByDigest resolves a visitor cookie; an expired session is
 // removed on the way (its trigger tells the apps).
 func (s *Store) VisitorSessionByDigest(digest string) (*VisitorSession, error) {
-	v, err := queryOne(s.db, scanVisitorSession, `SELECT `+visitorSessionCols+` FROM visitor_sessions WHERE token_digest = ?`, digest)
+	v, err := queryOne(s.rdb, scanVisitorSession, `SELECT `+visitorSessionCols+` FROM visitor_sessions WHERE token_digest = ?`, digest)
 	if err != nil {
 		return nil, err
 	}

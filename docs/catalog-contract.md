@@ -2,8 +2,8 @@
 
 Fog's app store isn't built into fog. It is built from **catalogs**: git
 repositories, each a list of apps and everything fog needs to install them
-with one click. A fog reads the catalogs in its list (Settings › App store ›
-Catalogs), first to last, and its store is everything they hold.
+with one click. A fog reads the catalogs in its list (Add app › App store ›
+the cog › Catalogs), first to last, and its store is everything they hold.
 
 Out of the box the list is fog's own two:
 
@@ -92,6 +92,7 @@ companions:                # "also install" checkboxes
     blurb: Renders documents to PDF for Paperclip's exports.
 requires:
   cpu: x86-64-v2           # amd64 hosts below this are told why it won't run
+  fog: v0.15.0             # the oldest fog release it works on; an older one is told to update first
 footprint:                 # what the app costs the machine; bytes
   memory: 209715200
   memoryPeak: 524288000
@@ -178,8 +179,8 @@ private catalog rather than a published one.
 
 fog's own catalogs also use `firstParty: <repo>` for apps whose repository
 a fog's operator may host themselves. The clone URL then comes from that
-fog's settings (Settings › App store › First-party app source), and the
-entry's `publicRepo` (e.g. Fin's `https://github.com/fogapp/fin.git`) is
+fog's settings (Add app › App store › the cog › First-party app source),
+and the entry's `publicRepo` (e.g. Fin's `https://github.com/fogapp/fin.git`) is
 the fallback when there is none.
 
 ## How a fog reads a catalog
@@ -200,16 +201,20 @@ the fallback when there is none.
   the app will run (its image, folders, ports, host access) and approves
   it before anything deploys. Nothing in a catalog can make its own apps
   trusted.
+- **Certified.** An app that builds from its own fog repository
+  (`firstParty`) is one built to run on top of fog, and the store marks it
+  with a checkmark, lists it under **Certified**, and features it. Fog
+  works this out itself: an `app.yaml` that sets `certified` is refused.
 - **Offline.** A fog release carries a copy of fog's own catalogs, read
   until the first fetch succeeds.
 
 ## Checking a catalog
 
 Point a fog at it (a path on its disk is fine while you work) and open
-Settings › App store: every problem is listed by app. fog's own catalogs
-are checked by fog's tests. With checkouts beside fog's (or under
-`$FOG_CATALOGS`), `go test ./internal/catalog` loads both and fails on
-any problem.
+the app store's settings (Add app › App store › the cog): every problem is
+listed by app. fog's own catalogs are checked by fog's tests. With
+checkouts beside fog's (or under `$FOG_CATALOGS`), `go test
+./internal/catalog` loads both and fails on any problem.
 
 ## Versioning
 

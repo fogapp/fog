@@ -390,8 +390,9 @@ func (m *Manager) endJoins() {
 	}
 	m.lifeCancel()
 	m.lifeMu.Unlock()
+	// Taken only to wait: the join in flight holds upMu until it returns.
 	m.upMu.Lock()
-	m.upMu.Unlock()
+	m.upMu.Unlock() //nolint:staticcheck // SA2001: a barrier, not a critical section
 }
 
 func (m *Manager) clearSnapshot() {

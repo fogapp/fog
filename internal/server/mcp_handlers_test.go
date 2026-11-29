@@ -312,7 +312,7 @@ func TestMCPDriveReachFollowsTheToken(t *testing.T) {
 	}
 	// The list says which token holds the broad right.
 	listed := do(t, h, "GET", "/api/settings/mcp-tokens", "", withCookie(c)).Body.String()
-	if !strings.Contains(listed, `"name":"trusted","canPostChat":false,"canReadAllFiles":true`) {
+	if !strings.Contains(listed, `"name":"trusted","canReadAllFiles":true`) {
 		t.Errorf("token list does not show the right: %s", listed)
 	}
 }

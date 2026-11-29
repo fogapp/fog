@@ -1,9 +1,6 @@
 // Settings › People & access › People: the household directory. Who has an
-// account here, how they sign in, how many devices they hold and how many
-// of those they have vouched for, plus the invite links that bring new
-// people in. The operator administers accounts; the operator cannot see
-// into anyone's rooms, and this page says so where it matters (identity
-// reset).
+// account here and how they sign in, plus the invite links that bring new
+// people in.
 //
 // A person is a row like any other managed thing: who they are and the
 // facts under the name, their sessions one click away, and the rest of
@@ -13,36 +10,41 @@
 // At the foot, fog's signing keys and the emergency rotation: what the
 // operator does when the key that signs everyone's sign-ins may have leaked.
 
-import { useState, type MouseEvent } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { del, get, patch, post, type PeopleDirectory, type PersonAdmin, type PersonInviteCreated } from "../../api";
-import { LoadError, Loading, Spinner, errorText } from "../../components/Async";
+import { del, get, patch, post, type PersonAdmin, type PersonInviteCreated, type SigningKey } from "../../api";
+import { ErrorLine, LoadError, Loading, Spinner, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
-import ContextMenu, { type MenuItem } from "../../components/ContextMenu";
+import { MenuItems, type MenuItem } from "../../components/ContextMenu";
 import CopyButton from "../../components/CopyButton";
 import Field, { Select } from "../../components/Field";
 import Modal from "../../components/Modal";
 import { Section } from "../../components/Section";
 import SessionList, { type SessionRow } from "../../components/SessionList";
 import { RowItem, RowList } from "../../components/SettingRow";
+import SettingsLink from "../../components/SettingsLink";
+import { dnsQuery, peopleQuery } from "../../queries";
 import { SettingsPage } from "./Frame";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/fog-ui/ui/dropdown-menu";
 import { confirmFirst } from "../../lib/reauth";
-
-const peopleKey = ["people"] as const;
+import { useErrorLine } from "../../lib/useErrorLine";
+import { formatDate, formatDateTime } from "../../lib/format";
+import { Hint } from "@/fog-ui/fog/hint";
 
 export default function People() {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: peopleKey, queryFn: () => get<PeopleDirectory>("/api/people"), refetchInterval: 30_000 });
-  const [error, setError] = useState("");
+  const q = useQuery({ ...peopleQuery, refetchInterval: 30_000 });
+  const err = useErrorLine();
   const [inviting, setInviting] = useState(false);
   const [ask, dialog] = useConfirm();
-  const refresh = () => qc.invalidateQueries({ queryKey: peopleKey });
+  const refresh = () => qc.invalidateQueries({ queryKey: peopleQuery.queryKey });
 
   const revoke = useMutation({
     mutationFn: (id: number) => del(`/api/people/invites/${id}`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => setError(errorText(e, "Couldn't revoke")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("Couldn't revoke"),
   });
 
   const people = q.data?.people ?? [];
@@ -52,8 +54,8 @@ export default function People() {
     <SettingsPage
       description={
         <>
-          Everyone with an account on this fog. Members can use chat and, later, apps you gate behind fog; only you
-          administer the box. Nobody here — you included — can read a conversation they are not in.
+          Everyone with an account on this fog. Members can use the apps you share with them; only you administer
+          the box.
         </>
       }
       actions={!inviting && <Button variant="primary" onClick={() => setInviting(true)}>Invite someone</Button>}
@@ -66,11 +68,12 @@ export default function People() {
         {people.length > 0 && (
           <RowList>
             {people.map((p) => (
-              <PersonRow key={p.id} p={p} onChange={refresh} onError={setError} ask={ask} />
+              <PersonRow key={p.id} p={p} onChange={refresh} onError={err.set} ask={ask} />
             ))}
           </RowList>
         )}
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
+        <PasskeyOnlyNote people={people} />
       </Section>
 
       {invites.length > 0 && (
@@ -84,7 +87,7 @@ export default function People() {
               <RowItem
                 key={i.id}
                 title={<>{i.handleHint ? `@${i.handleHint}` : "Anyone with the link"}{i.displayHint && <span className="font-normal text-ink-muted"> · {i.displayHint}</span>}</>}
-                meta={`${i.role} · expires ${new Date(i.expiresAt).toLocaleString()}`}
+                meta={`${i.role} · expires ${formatDateTime(i.expiresAt)}`}
                 actions={
                   <Button
                     size="sm"
@@ -111,14 +114,6 @@ export default function People() {
   );
 }
 
-interface SigningKey {
-  kid: string;
-  signFrom: string;
-  signUntil: string;
-  unpublishAt: string;
-  signing: boolean;
-}
-
 // The word the API asks for: its own confirm step, behind this page's.
 const RETIRE_CONFIRM = "retire every key";
 
@@ -129,11 +124,12 @@ function SigningKeys({ ask }: { ask: ReturnType<typeof useConfirm>[0] }) {
   const qc = useQueryClient();
   const key = ["signin", "keys"];
   const q = useQuery({ queryKey: key, queryFn: () => get<{ keys: SigningKey[] }>("/api/signin/keys") });
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const retire = useMutation({
     mutationFn: () => post<{ keys: SigningKey[] }>("/api/signin/keys/retire", { confirm: RETIRE_CONFIRM, signOutApps: true }),
-    onSuccess: (data) => { setError(""); qc.setQueryData(key, data); },
-    onError: (e) => setError(errorText(e, "Couldn't rotate the keys")),
+    onMutate: err.clear,
+    onSuccess: (data) => { qc.setQueryData(key, data); },
+    onError: err.fail("Couldn't rotate the keys"),
   });
   const keys = q.data?.keys ?? [];
   return (
@@ -167,16 +163,16 @@ function SigningKeys({ ask }: { ask: ReturnType<typeof useConfirm>[0] }) {
               key={k.kid}
               title={<span className="font-mono">{k.kid}</span>}
               meta={k.signing
-                ? `signing until ${new Date(k.signUntil).toLocaleDateString()}`
+                ? `signing until ${formatDate(k.signUntil)}`
                 : new Date(k.signFrom) > new Date()
-                  ? `published, signs from ${new Date(k.signFrom).toLocaleDateString()}`
-                  : `retired, published until ${new Date(k.unpublishAt).toLocaleString()}`}
+                  ? `published, signs from ${formatDate(k.signFrom)}`
+                  : `retired, published until ${formatDateTime(k.unpublishAt)}`}
             />
           ))}
         </RowList>
       )}
       {retire.isSuccess && <p className="text-hint text-ink-muted">Every old key is retired, and fog refuses anything they signed. Apps built on fog-client refetch the key set within five minutes and refuse it too; every app has been told everyone is signed out.</p>}
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
     </Section>
   );
 }
@@ -188,19 +184,19 @@ function InviteForm({ onDone, onChange }: { onDone: () => void; onChange: () => 
   const [handle, setHandle] = useState("");
   const [display, setDisplay] = useState("");
   const [role, setRole] = useState<"member" | "guest">("member");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [fresh, setFresh] = useState<{ url: string; expiresAt: string; handle: string } | null>(null);
 
   const create = useMutation({
     mutationFn: () => post<PersonInviteCreated>("/api/people/invites", { handle, displayName: display, role }),
+    onMutate: err.clear,
     onSuccess: (r) => {
-      setError("");
       setFresh({ url: r.url, expiresAt: r.expiresAt, handle });
       setHandle("");
       setDisplay("");
       onChange();
     },
-    onError: (e) => setError(errorText(e, "Couldn't create the invite")),
+    onError: err.fail("Couldn't create the invite"),
   });
 
   if (fresh) {
@@ -208,7 +204,7 @@ function InviteForm({ onDone, onChange }: { onDone: () => void; onChange: () => 
       <div className="space-y-3 rounded-lg border border-accent/30 bg-accent/10 p-4 text-sm">
         <p className="text-accent">
           Send this link to {fresh.handle ? `@${fresh.handle}` : "the person"} now — it is shown once and expires{" "}
-          {new Date(fresh.expiresAt).toLocaleDateString()}.
+          {formatDate(fresh.expiresAt)}.
         </p>
         <p className="flex items-center gap-2 font-mono text-xs text-ink">
           <span className="min-w-0 break-all">{fresh.url}</span>
@@ -248,7 +244,7 @@ function InviteForm({ onDone, onChange }: { onDone: () => void; onChange: () => 
         </Button>
         <Button type="button" onClick={onDone}>Cancel</Button>
       </div>
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
     </form>
   );
 }
@@ -260,14 +256,13 @@ function PersonRow({ p, onChange, onError, ask }: {
   ask: ReturnType<typeof useConfirm>[0];
 }) {
   const [form, setForm] = useState<"password" | "email" | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [password, setPassword] = useState("");
   const [email, setEmail] = useState(p.email ?? "");
   const [showSessions, setShowSessions] = useState(false);
   const [note, setNote] = useState("");
   const isOp = p.role === "operator";
   const sessionsQ = useQuery({
-    queryKey: ["people", p.id, "sessions"],
+    queryKey: [...peopleQuery.queryKey, p.id, "sessions"],
     queryFn: () => get<{ sessions: SessionRow[] }>(`/api/people/${p.id}/sessions`),
     enabled: showSessions,
   });
@@ -291,7 +286,7 @@ function PersonRow({ p, onChange, onError, ask }: {
       body: (
         <p>
           Every browser and app signed in as them is signed out now — the lever for a lost phone when they cannot reach
-          it themselves. Their devices and keys stay registered; they sign in again and pick up where they were.
+          it themselves. They sign in again and pick up where they were.
         </p>
       ),
       action: "Sign out everywhere",
@@ -305,30 +300,10 @@ function PersonRow({ p, onChange, onError, ask }: {
       }, "Couldn't sign them out");
     }
   };
-  const resetIdentity = async () => {
-    const ok = await ask({
-      title: `Reset @${p.handle}'s identity?`,
-      body: (
-        <>
-          <p>
-            For someone who lost every device and their recovery phrase. Their identity key is cleared and every device
-            signed out; the next device they sign in on starts a new identity.
-          </p>
-          <p className="text-ink-muted">
-            This recovers their <em>account</em>, not their conversations: fog holds no key that could bring those back,
-            and every room they are in will show the reset and ask members to verify them again.
-          </p>
-        </>
-      ),
-      action: "Reset identity",
-      danger: true,
-    });
-    if (ok) await act(() => post(`/api/people/${p.id}/reset-identity`), "Couldn't reset");
-  };
   const remove = async () => {
     const ok = await ask({
       title: `Remove @${p.handle}?`,
-      body: "Their account, devices, and sessions are deleted. Messages they sent stay in the rooms that hold them.",
+      body: "Their account and sessions are deleted.",
       action: "Remove",
       danger: true,
     });
@@ -352,14 +327,8 @@ function PersonRow({ p, onChange, onError, ask }: {
       : []),
     { separator: true },
     { label: "Sign out everywhere…", danger: true, onSelect: () => void signOut() },
-    { label: "Reset identity…", danger: true, onSelect: () => void resetIdentity() },
     ...(!isOp ? [{ label: "Remove…", danger: true, onSelect: () => void remove() }] : []),
   ];
-
-  const openMenu = (e: MouseEvent<HTMLButtonElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    setMenu({ x: r.right - 200, y: r.bottom + 4 });
-  };
 
   return (
     <RowItem
@@ -375,10 +344,8 @@ function PersonRow({ p, onChange, onError, ask }: {
       }
       meta={
         <>
-          {p.credentials.length ? `Signs in with ${p.credentials.join(" or ")}` : "No way to sign in yet"} ·{" "}
-          {p.devices === 0 ? "no devices" : `${p.devices} device${p.devices === 1 ? "" : "s"}, ${p.verifiedDevices} verified`}
-          {p.hasIdentity ? "" : " · no identity key yet"}
-          {p.lastSeenAt ? ` · seen ${new Date(p.lastSeenAt).toLocaleDateString()}` : ""}
+          {p.credentials.length ? `Signs in with ${p.credentials.join(" or ")}` : "No way to sign in yet"}
+          {p.lastSeenAt ? ` · seen ${formatDate(p.lastSeenAt)}` : ""}
           {p.email ? <> · <span className="font-mono">{p.email}</span> (unverified)</> : ""}
         </>
       }
@@ -387,9 +354,18 @@ function PersonRow({ p, onChange, onError, ask }: {
           <Button size="sm" variant="ghost" onClick={() => setShowSessions((v) => !v)} aria-expanded={showSessions}>
             {showSessions ? "Hide sessions" : "Sessions"}
           </Button>
-          <Button size="sm" onClick={openMenu} aria-haspopup="menu" aria-label={`Manage @${p.handle}`} title="Manage">
-            ⋯
-          </Button>
+          <DropdownMenu>
+            <Hint text="Manage">
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" aria-label={`Manage @${p.handle}`}>
+                  ⋯
+                </Button>
+              </DropdownMenuTrigger>
+            </Hint>
+            <DropdownMenuContent align="end" className="min-w-48">
+              <MenuItems items={items} />
+            </DropdownMenuContent>
+          </DropdownMenu>
         </>
       }
     >
@@ -402,7 +378,6 @@ function PersonRow({ p, onChange, onError, ask }: {
           {sessionsQ.data && <SessionList sessions={sessionsQ.data.sessions} />}
         </div>
       )}
-      {menu && <ContextMenu x={menu.x} y={menu.y} items={items} onClose={() => setMenu(null)} />}
 
       {form === "password" && (
         <Modal title={`Set a password for @${p.handle}`} onClose={() => setForm(null)}>
@@ -446,5 +421,24 @@ function PersonRow({ p, onChange, onError, ask }: {
         </Modal>
       )}
     </RowItem>
+  );
+}
+
+// A passkey is bound to the name it was made for, and the household's names
+// are looked up on the Internet unless fog's own DNS answers them. Someone
+// whose only way in is a passkey is then locked out by an outage, with
+// everything running in the next room — worth saying before it happens.
+function PasskeyOnlyNote({ people }: { people: PersonAdmin[] }) {
+  const dns = useQuery(dnsQuery);
+  const only = people.filter((p) => p.status === "active" && p.credentials.length > 0 && p.credentials.every((c) => c === "passkey"));
+  if (!dns.data || dns.data.status.listening || !dns.data.status.domain || only.length === 0) return null;
+  const who = only.map((p) => `@${p.handle}`).join(", ");
+  return (
+    <p className="max-w-2xl text-sm text-ink-muted">
+      {who} {only.length === 1 ? "signs" : "sign"} in only with a passkey. Passkeys need this house's names to resolve,
+      and those are looked up on the Internet, so an outage would lock {only.length === 1 ? "them" : "each of them"} out.
+      Turn on <SettingsLink to="network/dns" /> so fog answers the names itself, or add a password as a second way
+      in. If the house's own DNS server already answers these names, this does not apply.
+    </p>
   );
 }

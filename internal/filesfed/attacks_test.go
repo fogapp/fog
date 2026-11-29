@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1024,5 +1025,66 @@ func TestUnicodeFormsAreOneName(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, nfc)); string(got) != "first" {
 		t.Fatalf("the held file was overwritten through the other form: %q", got)
+	}
+}
+
+// A folder of files held by a peer asks for one thumbnail per file. When
+// the peer does not answer, the first failure stands for the rest for a
+// while, and while the Internet is down the peer is not asked at all.
+func TestThumbnailsAreNotAskedOfAPeerThatJustFailed(t *testing.T) {
+	t.Parallel()
+
+	f := newOriginFixture(t, DetailPreviews)
+	if err := f.st.UpsertFileFedReplica(store.FileFedReplica{SubscriptionID: f.sub.ID, Rel: "x.jpg", Kind: "file", Size: 10, SHA256: sha([]byte("x"))}); err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int32
+	f.answer = func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		http.Error(w, "nothing here", http.StatusNotFound)
+	}
+	f.raw = func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			c.Close()
+		}
+	}
+	thumb := func() error {
+		rc, _, _, err := f.s.Thumb(context.Background(), "Peers/north/Photos/x.jpg", 320)
+		if err == nil {
+			rc.Close()
+		}
+		return err
+	}
+
+	if err := thumb(); err == nil {
+		t.Fatal("a dropped connection gave a thumbnail")
+	}
+	first := asked.Load()
+	if first == 0 {
+		t.Fatal("the peer was never asked")
+	}
+	for range 5 {
+		if err := thumb(); !errors.Is(err, ErrNoThumb) {
+			t.Fatalf("while held: %v, want ErrNoThumb", err)
+		}
+	}
+	if got := asked.Load(); got != first {
+		t.Fatalf("the peer was asked %d more times within the hold", got-first)
+	}
+
+	// The hold over, the peer is asked again; an answer of any kind ends it.
+	f.s.holdThumbs(f.peer.ID, false)
+	f.raw = nil
+	thumb()
+	if asked.Load() == first || f.s.thumbsHeld(f.peer.ID) {
+		t.Fatalf("after the hold: asked %d times in all, held = %v", asked.Load(), f.s.thumbsHeld(f.peer.ID))
+	}
+
+	// The Internet down, and the peer on it: not asked.
+	f.s.Fed.Unreachable = func(string) bool { return true }
+	before := asked.Load()
+	if err := thumb(); !errors.Is(err, ErrNoThumb) || asked.Load() != before {
+		t.Fatalf("offline: err = %v, asked %d more times", err, asked.Load()-before)
 	}
 }

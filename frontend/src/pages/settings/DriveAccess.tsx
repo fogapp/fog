@@ -8,15 +8,17 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, get, post, type FilesAccessToken } from "../../api";
-import { LoadError, Loading, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import CopyButton from "../../components/CopyButton";
 import Field from "../../components/Field";
 import { Section } from "../../components/Section";
 import { timeAgo } from "../../lib/format";
+import { useErrorLine } from "../../lib/useErrorLine";
+import { filesKey } from "../../lib/useFiles";
 
-const KEY = ["files", "access-tokens"] as const;
+const KEY = [...filesKey, "access-tokens"] as const;
 
 export default function DriveAccess() {
   const [ask, dialog] = useConfirm();
@@ -24,12 +26,13 @@ export default function DriveAccess() {
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [minted, setMinted] = useState<{ name: string; password: string; url: string } | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [howTo, setHowTo] = useState(false);
   const tokens = useQuery({ queryKey: KEY, queryFn: () => get<{ tokens: FilesAccessToken[]; url: string }>("/api/files/access-tokens") });
 
   const create = useMutation({
     mutationFn: () => post<{ name: string; password: string; url: string }>("/api/files/access-tokens", { name: name.trim() }),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       // The row lands before the password is shown, so the two never
       // disagree about whether the device exists.
@@ -37,14 +40,14 @@ export default function DriveAccess() {
       setMinted(res);
       setName("");
       setAdding(false);
-      setError("");
     },
-    onError: (e) => setError(errorText(e, "Could not create the password")),
+    onError: err.fail("Could not create the password"),
   });
   const revoke = useMutation({
     mutationFn: (id: number) => del(`/api/files/access-tokens/${id}`),
-    onSuccess: () => { setError(""); return qc.invalidateQueries({ queryKey: KEY }); },
-    onError: (e) => setError(errorText(e, "Could not revoke")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
+    onError: err.fail("Could not revoke"),
   });
 
   const url = tokens.data?.url ?? "";
@@ -64,7 +67,7 @@ export default function DriveAccess() {
             </span>
           )}
           {!adding && (
-            <Button size="sm" onClick={() => { setAdding(true); setMinted(null); setError(""); }}>New app password</Button>
+            <Button size="sm" onClick={() => { setAdding(true); setMinted(null); err.clear(); }}>New app password</Button>
           )}
         </>
       }
@@ -119,7 +122,7 @@ export default function DriveAccess() {
             <Button type="submit" variant="primary" disabled={create.isPending || !name.trim()}>
               {create.isPending ? "Creating…" : "Create password"}
             </Button>
-            <Button type="button" onClick={() => { setAdding(false); setName(""); setError(""); }}>Cancel</Button>
+            <Button type="button" onClick={() => { setAdding(false); setName(""); err.clear(); }}>Cancel</Button>
           </div>
         </form>
       )}
@@ -136,7 +139,7 @@ export default function DriveAccess() {
         </div>
       )}
 
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
       {dialog}
 
       <div className="space-y-2 text-xs text-ink-muted">

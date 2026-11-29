@@ -204,6 +204,28 @@ func (u *Uploader) Upload(ctx context.Context, key, name string, src Source, sta
 	}
 }
 
+// putDocument seals doc, a JSON document already in memory, to key as the
+// object named name, and returns its size in the bucket. The sealed bytes
+// are never held whole beside doc: they are staged a part at a time like
+// any upload (a big Files manifest goes up in parts through the spool).
+// Not resumable — a document is re-made each run — so a failure abandons
+// its multipart upload.
+func (u *Uploader) putDocument(ctx context.Context, key, name, doc string) (int64, error) {
+	du := *u
+	du.Lock = withContentType(u.Lock, "application/octet-stream")
+	du.Progress = nil
+	src := Source{Open: func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(doc)), nil }, Size: int64(len(doc))}
+	var state UploadState
+	res, err := du.Upload(ctx, key, name, src, &state, func(*UploadState) error { return nil })
+	if err != nil {
+		if state.UploadID != "" {
+			u.Client.AbortMultipart(ctx, key, state.UploadID)
+		}
+		return 0, err
+	}
+	return res.Bytes, nil
+}
+
 func (u *Uploader) attempt(ctx context.Context, key, name string, src Source, state *UploadState, save func(*UploadState) error) (*Result, error) {
 	if u.Keys != nil && state.Nonce == nil {
 		// Saved with the multipart id, before any part is sent: a single
@@ -376,12 +398,13 @@ func partMatches(have objstore.Part, p *stagedPart) bool {
 	return strings.EqualFold(have.ETag, hex.EncodeToString(raw))
 }
 
-// stagedPart is one part ready to send: its bytes (a memory buffer, a
-// spool file, or a section of the source file), its length, and the
-// digests computed as it was staged.
+// stagedPart is one part ready to send: its bytes (a pooled memory
+// buffer, a spool file, or a section of the source file), its length, and
+// the digests computed as it was staged.
 type stagedPart struct {
 	r     io.ReadSeeker
-	spool *os.File // removed on release; nil when the bytes are not ours
+	spool *os.File  // removed on release; nil when the bytes are not ours
+	mem   *memStage // back to the pool on release; nil when not in memory
 	n     int64
 	d     objstore.Digests
 }
@@ -392,6 +415,62 @@ func (p *stagedPart) release() {
 		os.Remove(p.spool.Name())
 		p.spool = nil
 	}
+	if p.mem != nil {
+		p.mem.release()
+		p.mem = nil
+	}
+}
+
+// partBufs holds the memory stages' buffers, each memPartMax long, so a
+// part never grows past that and blobWorkers uploads of small blobs reuse
+// a handful of buffers instead of growing a fresh one per blob.
+var partBufs sync.Pool
+
+func getPartBuf() *[]byte {
+	if b, ok := partBufs.Get().(*[]byte); ok && int64(len(*b)) == memPartMax {
+		return b
+	}
+	b := make([]byte, memPartMax)
+	return &b
+}
+
+// memStage is a part staged in a pooled buffer. Its reads are fenced by
+// release: the HTTP transport may still be reading a body when the
+// request returns, and a buffer handed to the next part must not be read
+// on behalf of this one.
+type memStage struct {
+	mu  sync.Mutex
+	buf *[]byte
+	r   *bytes.Reader
+}
+
+var errPartReleased = errors.New("staged part already released")
+
+func (m *memStage) Read(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.r == nil {
+		return 0, errPartReleased
+	}
+	return m.r.Read(p)
+}
+
+func (m *memStage) Seek(offset int64, whence int) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.r == nil {
+		return 0, errPartReleased
+	}
+	return m.r.Seek(offset, whence)
+}
+
+func (m *memStage) release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.buf != nil {
+		partBufs.Put(m.buf)
+	}
+	m.buf, m.r = nil, nil
 }
 
 // partSource yields an upload's parts in order and, at the end, the
@@ -477,31 +556,38 @@ func (u *Uploader) fileParts(path string) (*partSource, error) {
 }
 
 // stagePart reads up to PartSize bytes from r, hashing them as they go:
-// into memory when the part is no bigger than memPartMax, else into a
-// fresh spool file. The part comes back positioned at its start.
+// into a pooled memory buffer when the part is no bigger than memPartMax,
+// else into a fresh spool file. The part comes back positioned at its
+// start.
 func stagePart(r io.Reader, dir string) (*stagedPart, error) {
 	sha, md := sha256.New(), md5.New()
-	var buf bytes.Buffer
 	limit := min(PartSize, memPartMax)
-	n, err := io.CopyN(io.MultiWriter(&buf, sha, md), r, limit)
-	if err != nil && !errors.Is(err, io.EOF) {
+	buf := getPartBuf()
+	n, err := io.ReadFull(r, (*buf)[:limit])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		partBufs.Put(buf)
 		return nil, err
 	}
-	if n < limit || limit == PartSize {
-		return &stagedPart{r: bytes.NewReader(buf.Bytes()), n: n, d: digests(sha, md)}, nil
+	head := (*buf)[:n]
+	sha.Write(head)
+	md.Write(head)
+	if int64(n) < limit || limit == PartSize {
+		mem := &memStage{buf: buf, r: bytes.NewReader(head)}
+		return &stagedPart{r: mem, mem: mem, n: int64(n), d: digests(sha, md)}, nil
 	}
 	// A big part: what is in memory goes to the spool first, then the
 	// rest of the part.
+	defer partBufs.Put(buf)
 	f, err := os.CreateTemp(dir, spoolPrefix+"*")
 	if err != nil {
 		return nil, err
 	}
 	p := &stagedPart{r: f, spool: f}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	if _, err := f.Write(head); err != nil {
 		p.release()
 		return nil, err
 	}
-	rest, err := io.CopyN(io.MultiWriter(f, sha, md), r, PartSize-n)
+	rest, err := io.CopyN(io.MultiWriter(f, sha, md), r, PartSize-int64(n))
 	if err != nil && !errors.Is(err, io.EOF) {
 		p.release()
 		return nil, err
@@ -510,7 +596,7 @@ func stagePart(r io.Reader, dir string) (*stagedPart, error) {
 		p.release()
 		return nil, err
 	}
-	p.n, p.d = n+rest, digests(sha, md)
+	p.n, p.d = int64(n)+rest, digests(sha, md)
 	return p, nil
 }
 

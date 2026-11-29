@@ -8,9 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -130,4 +134,130 @@ func (sc *Scanner) checkBackupSecretsDrift(_ context.Context, sn *snapshot) repo
 func secretFingerprint(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return "sha256:" + hex.EncodeToString(sum[:])[:12]
+}
+
+// checkBackupExternalUncovered: a delegated app may keep state outside its
+// artifact on purpose (the contract's `external`: net's blob store, feed's
+// media) — too big to archive whole every night. Something else must then
+// back it up, and for a folder in Drive that is Drive's nightly snapshot,
+// which reads only what changed. This files when nothing does: the folder
+// is left out of Drive's backups, or it is a fog-managed volume outside
+// Drive that no snapshot walks. The app's backups go on succeeding either
+// way, which is what makes it worth saying.
+//
+// A section on a host path outside Drive is the operator's own
+// arrangement (a NAS with its own backups) and is not second-guessed; nor
+// is an exclusion beneath a section's root, which is a choice about part
+// of a shared library.
+func (sc *Scanner) checkBackupExternalUncovered(ctx context.Context, sn *snapshot) report {
+	if sc.FetchDescriptor == nil || !sn.dockerOK || !sn.driveExcludesOK {
+		return report{}
+	}
+	var rep report
+	for _, a := range sn.apps {
+		if a.spec == nil || a.deploying || !a.spec.DelegatedBackups() {
+			continue
+		}
+		// Not running: no descriptor to read, and no backups being made
+		// that could mislead; an issue filed while it ran resolves.
+		if a.app.DesiredState != "running" {
+			rep.evaluated = append(rep.evaluated, a.app.ID)
+			continue
+		}
+		if a.main == nil || a.main.State != "running" {
+			continue
+		}
+		d, err := sc.descriptor(ctx, sn, &a)
+		if err != nil {
+			continue // pg-server-mismatch reports the dead endpoint
+		}
+		rep.evaluated = append(rep.evaluated, a.app.ID)
+		for _, ext := range d.External {
+			f, ok := externalUncovered(a, ext, sn)
+			if ok {
+				rep.findings = append(rep.findings, f)
+			}
+		}
+	}
+	return rep
+}
+
+func externalUncovered(a appInfo, ext backup.ExternalSection, sn *snapshot) (store.IssueFinding, bool) {
+	v, rest, ok := volumeHolding(a.spec, ext.Root)
+	if !ok {
+		return store.IssueFinding{}, false
+	}
+	name := ext.Name
+	if name == "" {
+		name = ext.Root
+	}
+	f := store.IssueFinding{
+		Kind: "backup-external-uncovered", AppID: a.app.ID, AppName: a.app.Name, Subject: name, Severity: "warning",
+		Title: fmt.Sprintf("%s's %s are in no backup", a.app.Name, name),
+	}
+	rel := ""
+	switch {
+	case v.Files != "":
+		rel = path.Join(v.Files, rest)
+	case v.Managed():
+		f.Detail = fmt.Sprintf("%s keeps its %s (%s) outside its own backups, for something else to back up — and that folder is a fog-managed volume outside Drive, which nothing else does. The app's backups succeed without it; a restore would bring the database back and not the files.", a.app.Name, name, ext.Root)
+		f.Fix = fmt.Sprintf("Move the volume into Drive (the app's Volumes: %s/%s), where Drive's nightly snapshot covers it.", apps.AppDataFolder(a.app.Name), v.Name)
+		f.FixURL = "/apps/" + a.app.Name
+		return f, true
+	default:
+		// A host path: fog's business only when it lands inside Drive.
+		if sn.filesRoot == "" {
+			return store.IssueFinding{}, false
+		}
+		r, err := filepath.Rel(sn.filesRoot, filepath.Join(v.Host, filepath.FromSlash(rest)))
+		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return store.IssueFinding{}, false
+		}
+		rel = filepath.ToSlash(r)
+	}
+	by := excludedBy(rel, sn.driveExcludes)
+	if by == "" {
+		return store.IssueFinding{}, false
+	}
+	f.Detail = fmt.Sprintf("%s keeps its %s (Drive/%s) outside its own backups, for Drive's nightly snapshot to cover — and %s is excluded from Drive's backups. The app's backups succeed without it; a restore would bring the database back and not the files.", a.app.Name, name, rel, by)
+	f.Fix = fmt.Sprintf("In Drive, open the menu on %s and choose Include in backups. Drive's snapshot reads only the files that are new each night.", by)
+	f.FixURL = "/files/" + by
+	return f, true
+}
+
+// volumeHolding finds the app's volume a container path lies in — the
+// deepest mount at or above it — and the path's remainder beneath it.
+func volumeHolding(spec *apps.AppSpec, root string) (apps.Volume, string, bool) {
+	root = path.Clean(root)
+	if !path.IsAbs(root) {
+		return apps.Volume{}, "", false
+	}
+	var best apps.Volume
+	found := false
+	for _, v := range spec.Volumes {
+		m := path.Clean(v.Mount)
+		if root != m && !strings.HasPrefix(root, strings.TrimSuffix(m, "/")+"/") {
+			continue
+		}
+		if !found || len(m) > len(path.Clean(best.Mount)) {
+			best, found = v, true
+		}
+	}
+	if !found {
+		return apps.Volume{}, "", false
+	}
+	return best, strings.TrimPrefix(strings.TrimPrefix(root, path.Clean(best.Mount)), "/"), true
+}
+
+// excludedBy is the excluded folder at or above a Drive-relative path, or
+// "" when the path is in Drive's backups.
+func excludedBy(rel string, excludes []string) string {
+	for p := rel; p != "" && p != "."; p = path.Dir(p) {
+		for _, e := range excludes {
+			if e == p {
+				return e
+			}
+		}
+	}
+	return ""
 }

@@ -55,6 +55,15 @@ export function StaleNote({ what }: { what: string }) {
   );
 }
 
+// ErrorLine: the line a failed action leaves under its controls — the text
+// useErrorLine holds. Amber like every failure here, and nothing at all
+// while there is nothing to say. Pass className to replace the default
+// styling where the surrounding layout needs its own.
+export function ErrorLine({ error, className = "text-sm text-warn" }: { error: string; className?: string }) {
+  if (!error) return null;
+  return <p className={className}>{error}</p>;
+}
+
 export function errorText(e: unknown, fallback: string): string {
   if (e instanceof Error && e.message) return e.message;
   if (typeof e === "string" && e) return e;

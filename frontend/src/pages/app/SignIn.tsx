@@ -5,10 +5,11 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, put } from "../../api";
-import { LoadError, Loading, errorText } from "../../components/Async";
+import { ErrorLine, LoadError, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import CopyButton from "../../components/CopyButton";
 import { timeAgo } from "../../lib/format";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { Group, Head, Kv, Pill, Row, Table, Veil } from "./cockpit";
 import SettingsLink from "../../components/SettingsLink";
 import { control } from "../../components/Field";
@@ -54,7 +55,7 @@ export function SignInTab({ name }: { name: string }) {
   // Only the edits are local; until something is changed both read through
   // to the server's answer, so a refetch never resets a half-made choice.
   const [edits, setEdits] = useState<{ audience?: Audience; chosen?: Record<string, string | undefined> }>({});
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const stored = useMemo(
     () => Object.fromEntries((q.data?.people ?? []).map((p) => [p.handle, p.role ?? ""])) as Record<string, string | undefined>,
@@ -71,23 +72,24 @@ export function SignInTab({ name }: { name: string }) {
       audience,
       people: Object.entries(chosen).filter(([, r]) => r !== undefined).map(([handle, role]) => ({ handle, role: role || undefined })),
     }),
+    onMutate: err.clear,
     onSuccess: async () => {
-      setError("");
       await qc.invalidateQueries({ queryKey: signinKey(name) });
       setEdits({});
     },
-    onError: (e) => setError(errorText(e, "Couldn't save who can sign in")),
+    onError: err.fail("Couldn't save who can sign in"),
   });
   const signOut = useMutation({
     mutationFn: () => post<{ people: number }>(`/api/apps/${encodeURIComponent(name)}/signin/signout`),
-    onSuccess: () => setError(""),
-    onError: (e) => setError(errorText(e, "Couldn't sign everyone out")),
+    onMutate: err.clear,
+    onError: err.fail("Couldn't sign everyone out"),
   });
   const [ask, dialog] = useConfirm();
   const rotate = useMutation({
     mutationFn: (now: boolean) => post<{ redeploying: boolean }>(`/api/apps/${encodeURIComponent(name)}/signin/rotate`, { now }),
-    onSuccess: async () => { setError(""); await qc.invalidateQueries({ queryKey: signinKey(name) }); },
-    onError: (e) => setError(errorText(e, "Couldn't rotate the secret")),
+    onMutate: err.clear,
+    onSuccess: async () => { await qc.invalidateQueries({ queryKey: signinKey(name) }); },
+    onError: err.fail("Couldn't rotate the secret"),
   });
   const revokeNow = async () => {
     if (await ask({
@@ -180,7 +182,7 @@ export function SignInTab({ name }: { name: string }) {
               </Table>
             )}
             <p className="text-cell text-ink">{impact}</p>
-            {error && <p className="text-hint text-warn">{error}</p>}
+            <ErrorLine error={err.error} className="text-hint text-warn" />
           </Veil>
         </Group>
       )}
@@ -254,11 +256,12 @@ function VisitorsPart({ name }: { name: string }) {
   const qc = useQueryClient();
   const key = ["app", name, "signin", "visitors"];
   const q = useQuery({ queryKey: key, queryFn: () => get<VisitorGrants>(`/api/apps/${encodeURIComponent(name)}/signin/visitors`) });
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const save = useMutation({
     mutationFn: (grants: { peerId: number; role: string }[]) => put<VisitorGrants>(`/api/apps/${encodeURIComponent(name)}/signin/visitors`, { grants }),
-    onSuccess: (data) => { setError(""); qc.setQueryData(key, data); },
-    onError: (e) => setError(errorText(e, "Couldn't save visitors")),
+    onMutate: err.clear,
+    onSuccess: (data) => { qc.setQueryData(key, data); },
+    onError: err.fail("Couldn't save visitors"),
   });
   const v = q.data;
   if (!v || !v.cap) return null;
@@ -289,7 +292,7 @@ function VisitorsPart({ name }: { name: string }) {
             ))}
           </Table>
         )}
-        {error && <p className="text-hint text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="text-hint text-warn" />
       </Veil>
     </Group>
   );

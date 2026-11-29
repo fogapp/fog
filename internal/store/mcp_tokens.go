@@ -17,9 +17,6 @@ var ErrNameTaken = errors.New("name already in use")
 type MCPToken struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
-	// CanPostChat lets the assistant holding this token post into chat rooms
-	// the fog bot is in. Off unless the operator checked it at creation.
-	CanPostChat bool `json:"canPostChat"`
 	// CanReadAllFiles lets the token's Drive tools reach Apps/ (every app's
 	// own data, credential stores among it) and dotfiles. Without it those
 	// are out of reach. Off unless the operator checked it at creation.
@@ -30,17 +27,14 @@ type MCPToken struct {
 	LastUsedAt string `json:"lastUsedAt,omitempty"`
 }
 
-// CreateMCPToken records a new named token, whether it may post to chat,
-// and whether its Drive tools reach app data and dotfiles.
+// CreateMCPToken records a new named token, and whether its Drive tools
+// reach app data and dotfiles.
 // The name check and the insert share a transaction so a duplicate is a
 // clean ErrNameTaken rather than a constraint error from the index backing
 // it up.
-func (s *Store) CreateMCPToken(name, digest string, canPostChat, canReadAllFiles bool) (*MCPToken, error) {
+func (s *Store) CreateMCPToken(name, digest string, canReadAllFiles bool) (*MCPToken, error) {
 	createdAt := now()
-	post, allFiles := 0, 0
-	if canPostChat {
-		post = 1
-	}
+	allFiles := 0
 	if canReadAllFiles {
 		allFiles = 1
 	}
@@ -53,8 +47,8 @@ func (s *Store) CreateMCPToken(name, digest string, canPostChat, canReadAllFiles
 		if n > 0 {
 			return ErrNameTaken
 		}
-		res, err := tx.Exec(`INSERT INTO mcp_tokens (name, digest, created_at, can_post_chat, can_read_all_files) VALUES (?, ?, ?, ?, ?)`,
-			name, digest, createdAt, post, allFiles)
+		res, err := tx.Exec(`INSERT INTO mcp_tokens (name, digest, created_at, can_read_all_files) VALUES (?, ?, ?, ?)`,
+			name, digest, createdAt, allFiles)
 		if err != nil {
 			return err
 		}
@@ -64,20 +58,19 @@ func (s *Store) CreateMCPToken(name, digest string, canPostChat, canReadAllFiles
 	if err != nil {
 		return nil, err
 	}
-	return &MCPToken{ID: id, Name: name, CreatedAt: createdAt, CanPostChat: canPostChat, CanReadAllFiles: canReadAllFiles}, nil
+	return &MCPToken{ID: id, Name: name, CreatedAt: createdAt, CanReadAllFiles: canReadAllFiles}, nil
 }
 
 func (s *Store) ListMCPTokens() ([]MCPToken, error) {
 	return orEmpty(queryAll(s.db, scanMCPToken, `SELECT `+mcpTokenCols+` FROM mcp_tokens ORDER BY created_at, id`))
 }
 
-const mcpTokenCols = `id, name, created_at, COALESCE(last_used_at, ''), can_post_chat, can_read_all_files`
+const mcpTokenCols = `id, name, created_at, COALESCE(last_used_at, ''), can_read_all_files`
 
 func scanMCPToken(sc scanner) (MCPToken, error) {
 	var t MCPToken
-	var post, allFiles int
-	err := sc.Scan(&t.ID, &t.Name, &t.CreatedAt, &t.LastUsedAt, &post, &allFiles)
-	t.CanPostChat = post == 1
+	var allFiles int
+	err := sc.Scan(&t.ID, &t.Name, &t.CreatedAt, &t.LastUsedAt, &allFiles)
 	t.CanReadAllFiles = allFiles == 1
 	return t, err
 }
@@ -87,7 +80,7 @@ func scanMCPToken(sc scanner) (MCPToken, error) {
 // store holds a single connection, so an unconditional UPDATE would take a
 // write lock per tool call just to move a timestamp.
 func (s *Store) MCPTokenByDigest(digest string) (*MCPToken, error) {
-	t, err := ptr(queryOne(s.db, scanMCPToken, `SELECT `+mcpTokenCols+` FROM mcp_tokens WHERE digest = ?`, digest))
+	t, err := ptr(queryOne(s.rdb, scanMCPToken, `SELECT `+mcpTokenCols+` FROM mcp_tokens WHERE digest = ?`, digest))
 	if err != nil {
 		return nil, err
 	}

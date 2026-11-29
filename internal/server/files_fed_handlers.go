@@ -188,14 +188,11 @@ func (s *Server) handleFedFilesThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	body, err := io.ReadAll(f)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
+	// Streamed from the cache file, not read whole first: a 1024 thumbnail
+	// per request held in memory adds up under a peer's grid.
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Last-Modified", mod.UTC().Format(http.TimeFormat))
-	w.Write(body)
+	io.Copy(w, f)
 }
 
 // handleFedFilesEvents takes a peer's nudge: "changed" pulls sooner,

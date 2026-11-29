@@ -66,7 +66,7 @@ SOCKET="$ROOT/etc/systemd/system/fogd.socket"
 DATA="$ROOT/var/lib/fog"
 WORK=""
 
-# fog's release key (internal/selfupdate/sign.go's ReleaseKeys, as SPKI DER
+# fog's release key (internal/selfupdate/release/sign.go's ReleaseKeys, as SPKI DER
 # in base64). shellsource_test.go fails if the copies differ.
 RELEASE_KEYS="${FOG_RELEASE_KEYS:-MCowBQYDK2VwAyEAzrGQX7hwCDQn0KNY31d+VHb3CU2wIg/qt7CeHpDzMUg=}"
 
@@ -231,9 +231,12 @@ candidates() {
   echo "$SRC/latest.json|$SRC"
 }
 
-# Any download: http(s) only, failing on an HTTP error, bounded in size.
+# Any download: http(s) only, failing on an HTTP error, bounded in size —
+# and in patience: a transfer that moves under 1 KiB/s for a minute is a
+# dead link, not a slow one, and fails instead of hanging the install.
 fetch() { # <url> <file> <max bytes>
   curl -fsSL --proto '=http,https' --proto-redir '=http,https' --connect-timeout 15 \
+    --speed-limit 1024 --speed-time 60 \
     --max-filesize "$3" -o "$2" "$1"
 }
 
@@ -568,10 +571,13 @@ chmod 0700 "$DATA"
 
 # The previous binary stays as fogd.prev: the rollback guard and the restart
 # check below both put it back when the new one won't run. An update still
-# on trial from fogd's own updater is settled by this install.
+# on trial from fogd's own updater is settled by this install. A hard link,
+# as fogd's own updater keeps it, not a second copy of the binary: the mv
+# below replaces $BIN's name, never the file .prev still names. A copy only
+# where the filesystem won't link.
 HAD_PREV=0
 if [ -f "$BIN" ]; then
-  cp -p "$BIN" "$BIN.prev"
+  ln -f "$BIN" "$BIN.prev" 2>/dev/null || cp -p "$BIN" "$BIN.prev"
   HAD_PREV=1
 fi
 rm -f "$BIN.update-pending"

@@ -41,51 +41,95 @@ var headerAD = []byte("fog-store/1 pack header")
 
 // PackEntry is one record a pack's header lists.
 type PackEntry struct {
-	ID         ChunkID
-	Offset     int64
-	StoredLen  uint32
-	RawLen     uint32
-	storedData []byte // set while the pack is being built
+	ID        ChunkID
+	Offset    int64
+	StoredLen uint32
+	RawLen    uint32
 }
 
-// packWriter collects records until the pack is full.
+// packWriter collects records until the pack is full. The records wait in
+// a spool file in the store's tmp/ rather than in memory: a pack is 32 MB,
+// one is open per running backup, and fog shares a small machine with the
+// apps it backs up. While the pack is being built an entry's Offset is
+// where its record sits in the spool; flush gives it its place in the pack.
 type packWriter struct {
 	s       *Store
 	entries []PackEntry
 	size    int
 	ids     map[ChunkID]bool
+	spool   *os.File
+	// zbuf and sbuf are reused for every record, so encoding a chunk costs
+	// no allocation once they have grown to the largest chunk; rbuf is
+	// flush's buffer for reading records back.
+	zbuf, sbuf, rbuf []byte
 }
 
 func (s *Store) newPackWriter() *packWriter {
 	return &packWriter{s: s, ids: map[ChunkID]bool{}}
 }
 
-// add encodes one chunk (plaintext b, named id) into the pack.
-func (w *packWriter) add(id ChunkID, b []byte) {
-	rec := w.s.encode(id, b)
-	w.entries = append(w.entries, PackEntry{ID: id, StoredLen: uint32(len(rec)), RawLen: uint32(len(b)), storedData: rec})
+// add encodes one chunk (plaintext b, named id) into the pack's spool.
+func (w *packWriter) add(id ChunkID, b []byte) error {
+	if w.spool == nil {
+		f, err := os.CreateTemp(w.s.path("tmp"), "spool-*")
+		if err != nil {
+			return err
+		}
+		w.spool = f
+	}
+	rec := w.encode(id, b)
+	if _, err := w.spool.Write(rec); err != nil {
+		return err
+	}
+	w.entries = append(w.entries, PackEntry{ID: id, Offset: int64(w.size), StoredLen: uint32(len(rec)), RawLen: uint32(len(b))})
 	w.size += len(rec)
 	w.ids[id] = true
+	return nil
 }
 
 func (w *packWriter) full() bool { return w.size >= w.s.packSize }
 
+// discard drops the spool and whatever it held. A writer that flushed has
+// none left; one that failed or was abandoned leaves nothing in tmp/.
+func (w *packWriter) discard() {
+	if w.spool != nil {
+		w.spool.Close()
+		os.Remove(w.spool.Name())
+		w.spool = nil
+	}
+	w.entries, w.size, w.ids = nil, 0, map[ChunkID]bool{}
+}
+
 // encode is a chunk as a record: compressed when that helps, sealed when
-// the store is encrypted.
-func (s *Store) encode(id ChunkID, b []byte) []byte {
-	var rec []byte
-	if z := s.enc.EncodeAll(b, make([]byte, 1, len(b)/2+16)); len(z) < len(b)+1 {
+// the store is encrypted. The record lives in the writer's own buffers and
+// is good until the next call, which is as long as add needs it.
+func (w *packWriter) encode(id ChunkID, b []byte) []byte {
+	s := w.s
+	if cap(w.zbuf) < len(b)+16 {
+		w.zbuf = make([]byte, 0, len(b)+16)
+	}
+	// The encoder only outgrows the buffer when compression does not help,
+	// and then the raw record below takes its place.
+	z := s.enc.EncodeAll(b, w.zbuf[:1])
+	if len(z) < len(b)+1 {
 		z[0] = codecZstd
-		rec = z
 	} else {
-		rec = make([]byte, 1+len(b))
-		rec[0] = codecRaw
-		copy(rec[1:], b)
+		z = append(w.zbuf[:0], codecRaw)
+		z = append(z, b...)
 	}
-	if s.aead != nil {
-		rec = s.seal(rec, id[:])
+	if cap(z) > cap(w.zbuf) {
+		w.zbuf = z[:0]
 	}
-	return rec
+	if s.aead == nil {
+		return z
+	}
+	n := s.aead.NonceSize()
+	if need := n + len(z) + s.aead.Overhead(); cap(w.sbuf) < need {
+		w.sbuf = make([]byte, 0, need)
+	}
+	nonce := w.sbuf[:n]
+	rand.Read(nonce)
+	return s.aead.Seal(nonce, nonce, z, id[:])
 }
 
 // decode reverses encode and checks the result is the chunk it claims.
@@ -119,11 +163,13 @@ func (s *Store) decode(id ChunkID, rec []byte, rawLen uint32) ([]byte, error) {
 
 // flush writes the pack, durably, and returns its name and entries. The
 // records go out in a random order: the order chunks arrived in would
-// otherwise say which came from the same file.
+// otherwise say which came from the same file. That is why the records are
+// copied out of the spool rather than the spool becoming the pack.
 func (w *packWriter) flush() (string, []PackEntry, int64, error) {
 	if len(w.entries) == 0 {
 		return "", nil, 0, nil
 	}
+	defer w.discard()
 	for i := len(w.entries) - 1; i > 0; i-- {
 		j, _ := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
 		k := int(j.Int64())
@@ -144,13 +190,20 @@ func (w *packWriter) flush() (string, []PackEntry, int64, error) {
 	}
 	for i := range w.entries {
 		e := &w.entries[i]
+		if cap(w.rbuf) < int(e.StoredLen) {
+			w.rbuf = make([]byte, e.StoredLen)
+		}
+		rec := w.rbuf[:e.StoredLen]
+		if _, err := w.spool.ReadAt(rec, e.Offset); err != nil {
+			f.Close()
+			return "", nil, 0, fmt.Errorf("reading the pack spool back: %w", err)
+		}
 		e.Offset = off
-		if _, err := out.Write(e.storedData); err != nil {
+		if _, err := out.Write(rec); err != nil {
 			f.Close()
 			return "", nil, 0, err
 		}
-		off += int64(len(e.storedData))
-		e.storedData = nil
+		off += int64(len(rec))
 	}
 	hdr := encodeHeader(w.entries)
 	if w.s.aead != nil {
@@ -185,7 +238,7 @@ func (w *packWriter) flush() (string, []PackEntry, int64, error) {
 	}
 	syncDir(filepath.Dir(dst))
 	entries := w.entries
-	w.entries, w.size, w.ids = nil, 0, map[ChunkID]bool{}
+	w.entries = nil
 	return name, entries, size, nil
 }
 

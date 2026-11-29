@@ -19,6 +19,9 @@ import (
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
+// newHandler is the MCP surface as fogd mounts it.
+func newHandler(deps Deps) http.Handler { return Handler(NewServer(deps), deps.Log) }
+
 func newTestHandler(t *testing.T) (*store.Store, http.Handler) {
 	t.Helper()
 	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
@@ -26,7 +29,7 @@ func newTestHandler(t *testing.T) (*store.Store, http.Handler) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	return st, New(Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	return st, newHandler(Deps{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 }
 
 // callResult is the slice of a JSON-RPC answer the assertions care about.
@@ -121,7 +124,7 @@ func TestAppBackupSetPartialUpdate(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(Deps{Store: st, Engine: &apps.Engine{Store: st, Log: log}, Log: log})
+	h := newHandler(Deps{Store: st, Engine: &apps.Engine{Store: st, Log: log}, Log: log})
 
 	app, err := st.CreateApp("feed")
 	if err != nil {

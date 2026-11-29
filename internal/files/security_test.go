@@ -4,9 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"hash/crc32"
 	"image"
@@ -56,8 +54,8 @@ func pngHeaderOnly(w, h uint32) []byte {
 // operator will browse. Rendering its thumbnail must refuse it from the
 // header, not allocate 1.6 GB finding out.
 func TestThumbnailRefusesDecompressionBomb(t *testing.T) {
-	t.Parallel()
-
+	// Not parallel: it measures what the whole process allocates, and a
+	// test running beside it would be counted as the bomb.
 	m := newManager(t)
 	bomb := pngHeaderOnly(20000, 20000)
 	write(t, m, "Content/Photos/bomb.png", string(bomb))
@@ -89,20 +87,25 @@ func TestDecodeCostLimits(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		w, h   int
-		format string
-		ok     bool
+		w, h     int
+		format   string
+		model    color.Model
+		baseline bool
+		ok       bool
 	}{
-		{4000, 3000, "jpeg", true},   // 12 MP phone photo
-		{8000, 6000, "jpeg", true},   // 48 MP
-		{20000, 20000, "png", false}, // 400 MP
-		{9000, 8000, "png", false},   // 72 MP: over the pixel limit
-		{1, 70_000_000, "png", false},
+		{4000, 3000, "jpeg", color.YCbCrModel, false, true},  // 12 MP phone photo, progressive
+		{6000, 4000, "jpeg", color.YCbCrModel, true, true},   // 24 MP camera, baseline
+		{6000, 4000, "jpeg", color.YCbCrModel, false, false}, // 24 MP progressive: ffmpeg's, or an icon
+		{6000, 4000, "jpeg", color.CMYKModel, true, false},   // CMYK costs a progressive's
+		{8000, 6000, "jpeg", color.YCbCrModel, true, false},  // 48 MP
+		{20000, 20000, "png", color.RGBAModel, false, false}, // 400 MP
+		{9000, 8000, "png", color.RGBAModel, false, false},   // 72 MP: over the pixel limit
+		{1, 70_000_000, "png", color.RGBAModel, false, false},
 	}
 	for _, c := range cases {
-		_, err := decodeCost(image.Config{Width: c.w, Height: c.h, ColorModel: color.RGBAModel}, c.format)
+		_, err := decodeCost(image.Config{Width: c.w, Height: c.h, ColorModel: c.model}, c.format, c.baseline)
 		if (err == nil) != c.ok {
-			t.Errorf("%dx%d %s: err=%v, want ok=%v", c.w, c.h, c.format, err, c.ok)
+			t.Errorf("%dx%d %s baseline=%v: err=%v, want ok=%v", c.w, c.h, c.format, c.baseline, err, c.ok)
 		}
 	}
 }
@@ -572,10 +575,11 @@ func caseSensitiveDir(t *testing.T) string {
 }
 
 // An app writes a file "X" beside a folder "x/" (and "Y" beside "y"). On a
-// case-insensitive backup disk the second of each cannot be held, and
-// that used to fail the whole nightly snapshot — every app's and the
-// operator's files unbacked because of one app's names. Now the clashing
-// entry is left out and named in the Inbox, and the rest is backed up.
+// case-insensitive backup disk a copied tree could not hold the second of
+// each, and that used to fail the whole nightly snapshot — every app's and
+// the operator's files unbacked because of one app's names. The store
+// keeps an entry by its path, not as a name on the backup disk, so each is
+// backed up as it is, wherever the store lives.
 func TestSnapshotSurvivesCaseCollisions(t *testing.T) {
 	t.Parallel()
 
@@ -594,7 +598,7 @@ func TestSnapshotSurvivesCaseCollisions(t *testing.T) {
 	if !caseInsensitive(backups) {
 		t.Skip("the backup volume is case-sensitive")
 	}
-	m.BackupRoot = func() string { return backups }
+	attachStore(t, m, backups)
 	write(t, m, "Docs/keep.txt", "keep")
 	write(t, m, "Apps/evil/X", "file")
 	write(t, m, "Apps/evil/x/inner.txt", "folder")
@@ -605,83 +609,50 @@ func TestSnapshotSurvivesCaseCollisions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("one app's names failed the whole snapshot: %v", err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(row.Path, "Docs", "keep.txt")); string(b) != "keep" {
-		t.Fatal("the rest of Drive was not backed up")
-	}
-	if b, _ := os.ReadFile(filepath.Join(row.Path, "Apps", "evil", "Y")); string(b) != "upper" {
-		t.Fatalf("a clashing name was written over the first: %q", b)
-	}
-	ns, _ := m.Store.ActiveNotices()
-	found := false
-	for _, n := range ns {
-		found = found || (n.Kind == NoticeFilesCollided && strings.Contains(n.Body, "Apps/evil/x") && strings.Contains(n.Body, "Apps/evil/y"))
-	}
-	if !found {
-		t.Fatalf("the left-out entries must be named in the Inbox: %+v", ns)
+	for rel, want := range map[string]string{
+		"Docs/keep.txt": "keep", "Apps/evil/X": "file", "Apps/evil/x/inner.txt": "folder", "Apps/evil/Y": "upper", "Apps/evil/y": "lower",
+	} {
+		if got, err := snapshotFile(t, m, row.ID, rel); err != nil || got != want {
+			t.Errorf("%s in the snapshot: %q %v, want %q", rel, got, err, want)
+		}
 	}
 }
 
 // A user's "café.txt" (NFC) and an app's "café.txt" written NFD are two
 // files on ext4, but one name on a backup disk that normalises (APFS, ZFS
-// formD, CIFS from APFS). Folding case alone missed it, and the second
-// copy silently replaced the first. The disk itself now decides: a name
-// that lands on an entry this snapshot already placed is left out and
-// reported, never written over it.
-//
-// Runs in the Linux VM, whose /Users is the Mac's (normalising) disk.
-func TestSnapshotCatchesNormalisationCollisions(t *testing.T) {
+// formD, CIFS from APFS). In a copied tree the second silently replaced the
+// first. The store never makes either a name on the backup disk: both are
+// in the snapshot, each with its own bytes.
+func TestSnapshotKeepsNamesThatDifferOnlyInNormalisation(t *testing.T) {
 	t.Parallel()
 
-	m := newManager(t)
+	m, _, _ := storeManager(t)
 	nfc, nfd := "caf\u00e9.txt", "cafe\u0301.txt"
 	write(t, m, "Docs/"+nfc, "the user's")
 	write(t, m, "Docs/"+nfd, "the app's!")
 	if b, _ := os.ReadFile(filepath.Join(m.Root(), "Docs", nfc)); string(b) != "the user's" {
 		t.Skip("the Drive disk itself folds normalisation")
 	}
-	wd, _ := os.Getwd()
-	backups, err := os.MkdirTemp(wd, ".snaptest-")
-	if err != nil {
-		t.Skip(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(backups) })
-	os.WriteFile(filepath.Join(backups, nfc), nil, 0o600)
-	_, err = os.Lstat(filepath.Join(backups, nfd))
-	os.Remove(filepath.Join(backups, nfc))
-	if err != nil {
-		t.Skip("no normalising disk to back up to here (run in the VM)")
-	}
-	m.BackupRoot = func() string { return backups }
-
 	row, err := m.RunSnapshot(context.Background(), jobs.NewProgress())
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	mf, err := readManifest(row.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(mf.Collided) != 1 {
-		t.Fatalf("one of the two must be reported left out: %q", mf.Collided)
-	}
-	var kept snapFile
-	for _, f := range mf.Files {
-		if f.Path == "Docs/"+nfc || f.Path == "Docs/"+nfd {
-			kept = f
+	for name, want := range map[string]string{nfc: "the user's", nfd: "the app's!"} {
+		if got, err := snapshotFile(t, m, row.ID, "Docs/"+name); err != nil || got != want {
+			t.Errorf("%q in the snapshot: %q %v, want %q", name, got, err, want)
 		}
 	}
-	got, _ := os.ReadFile(filepath.Join(row.Path, "Docs", nfc))
-	if sum := sha256.Sum256(got); hex.EncodeToString(sum[:]) != kept.SHA256 {
-		t.Fatalf("the backed-up bytes are not the kept entry's (%s): %q", kept.Path, got)
+}
+
+// caseInsensitive probes whether dir's filesystem folds case.
+func caseInsensitive(dir string) bool {
+	probe := filepath.Join(dir, ".fog-case-probe-X")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		return false
 	}
-	ns, _ := m.Store.ActiveNotices()
-	found := false
-	for _, n := range ns {
-		found = found || n.Kind == NoticeFilesCollided
-	}
-	if !found {
-		t.Fatal("the left-out entry must be named in the Inbox")
-	}
+	defer os.Remove(probe)
+	_, err := os.Lstat(filepath.Join(dir, ".fog-case-probe-x"))
+	return err == nil
 }
 
 // On a case-insensitive disk (APFS) or a casefold one (ext4 with +F), a

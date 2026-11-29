@@ -13,7 +13,7 @@ import {
   type RepoDoc, type RepoDocContent, type Volume,
 } from "../api";
 import { appsKey } from "./useApps";
-import { placementOf, type Placement, type PlacementContext } from "./volumePlacement";
+import { placementOf, type VolumePlacement, type PlacementContext } from "./volumePlacement";
 import { filesStatKey, useFilesStatus } from "./useFiles";
 import { backupsStatusQuery, catalogQuery, nasQuery, subscriptionsQuery } from "../queries";
 
@@ -203,7 +203,7 @@ export interface AppVolume {
   volume: Volume;
   // Which service mounts it: "" for the main container, else the sidecar.
   service: string;
-  placement: Placement;
+  placement: VolumePlacement;
   // The Drive-relative folder, for files and peer placements.
   rel?: string;
   stat?: FileDetail;

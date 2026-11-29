@@ -13,6 +13,7 @@ package server
 import (
 	"encoding/json"
 
+	"gitea.lan/matthew/fog/internal/push"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -66,7 +67,7 @@ func accountSummary(action string, detail map[string]any, byOther bool) string {
 	case "people.signout":
 		return "The person who runs fog signed you out everywhere"
 	case "people.identity.reset":
-		return "The person who runs fog reset your chat identity and signed out your devices"
+		return "The person who runs fog reset your identity and signed out your devices"
 	}
 	return action
 }
@@ -74,19 +75,24 @@ func accountSummary(action string, detail map[string]any, byOther bool) string {
 // tellAccountChange is auditAs's hook: when an entry records a change to
 // someone's sign-in, that person is told, off the request.
 func (s *Server) tellAccountChange(actor, action, subject string, detail map[string]any) {
-	if !accountActions[action] || subject == "" || s.chat == nil || s.chat.Notify == nil {
+	if !accountActions[action] || subject == "" || s.push == nil {
 		return
 	}
-	notifier := s.chat.Notify
+	sender := s.push
 	s.goSafe("account notice", func() {
 		p, err := s.store.PersonByHandle(subject)
 		if err != nil || p.UID == "" {
 			return
 		}
 		summary := accountSummary(action, detail, actor != subject)
-		notifier.NotifyAccount(p.UID, "Your fog sign-in: "+summary,
-			"If this wasn't you, change your password and sign out the sessions you don't know in Settings › Your sign-in.",
-			accountSettingsPath)
+		// About their security, and rare: quiet hours don't hold it back.
+		sender.Notify(p.UID, push.Notification{
+			Title:  "Your fog sign-in: " + summary,
+			Body:   "If this wasn't you, change your password and sign out the sessions you don't know in Settings › Your sign-in.",
+			URL:    accountSettingsPath,
+			Tag:    "fog-account",
+			Urgent: true,
+		})
 	})
 }
 

@@ -24,7 +24,7 @@ func TestAssistantCannotRollBackToMoreAccess(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	e := &apps.Engine{Store: st, Log: log, Mat: &apps.Materializer{DataDir: t.TempDir()}}
-	h := New(Deps{Store: st, Engine: e, Log: log})
+	h := newHandler(Deps{Store: st, Engine: e, Log: log})
 	ctx := context.Background()
 
 	evil := &apps.AppSpec{

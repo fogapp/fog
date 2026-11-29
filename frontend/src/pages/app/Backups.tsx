@@ -9,7 +9,8 @@ import {
   del, post, postForm, put,
   type AppDetail as AppDetailT, type BackupRecord, type OffsiteJob, type OffsiteJobStarted, type OffsiteRow,
 } from "../../api";
-import { LoadError, Loading, Spinner, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, Spinner, phaseOf } from "../../components/Async";
+import { Hint } from "@/fog-ui/fog/hint";
 import Button from "../../components/Button";
 import Field, { control } from "../../components/Field";
 import Modal from "../../components/Modal";
@@ -20,6 +21,7 @@ import { backupsKey, offsiteRowsKey, useAppBackups, useAppOffsite } from "../../
 import { appsKey } from "../../lib/useApps";
 import { useFlash } from "../../lib/useFlash";
 import { useJob } from "../../lib/useJob";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { settingsQuery } from "../../queries";
 import { IconButton, glyph } from "./Actions";
 import SettingsLink from "../../components/SettingsLink";
@@ -87,11 +89,12 @@ function foldPoints(backups: BackupRecord[], rows: OffsiteRow[]): Point[] {
 function useFetchBack(name: string) {
   const qc = useQueryClient();
   const [jobId, setJobId] = useState<string | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const start = useMutation({
     mutationFn: (r: OffsiteRow) => post<OffsiteJobStarted>("/api/offsite/fetch", { target: r.target, app: r.app, stamp: r.stamp }),
-    onSuccess: (res) => { setError(""); setJobId(res.job.id); },
-    onError: (e) => setError(errorText(e, "Fetch failed to start")),
+    onMutate: err.clear,
+    onSuccess: (res) => { setJobId(res.job.id); },
+    onError: err.fail("Fetch failed to start"),
   });
   const status = useJob<OffsiteJob>("offsite", jobId, {
     interval: 2000,
@@ -102,8 +105,8 @@ function useFetchBack(name: string) {
   });
   const job = status.data;
   const running = start.isPending || job?.state === "running";
-  const note: ReactNode = error
-    ? <span className="text-warn">{error}</span>
+  const note: ReactNode = err.error
+    ? <span className="text-warn">{err.error}</span>
     : jobId && job
       ? job.state === "running" ? <span className="text-accent">Fetching {job.current || "…"}</span>
         : job.state === "done" ? <span className="text-accent">Fetched — it is on this server now.</span>
@@ -121,7 +124,7 @@ export function Backups({ name, detail, restorePending, onSettings }: {
 }) {
   const qc = useQueryClient();
   const delegated = detail.spec.backup?.mode === "delegated";
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [selected, setSelected] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   // The restore door and the point it opens on: the toolbar opens it on the
@@ -134,29 +137,28 @@ export function Backups({ name, detail, restorePending, onSettings }: {
   const create = useMutation({
     mutationFn: () => post(`/api/apps/${name}/backups`),
     // Awaited: the spinner gives way only once the new row is on screen.
-    onSuccess: () => {
-      setError("");
-      return qc.invalidateQueries({ queryKey: backupsKey(name) });
-    },
-    onError: (e) => setError(errorText(e, "Backup failed")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: backupsKey(name) }),
+    onError: err.fail("Backup failed"),
   });
   const remove = useMutation({
     mutationFn: (id: number) => del(`/api/backups/${id}`),
+    onMutate: err.clear,
     onSuccess: () => {
       setConfirmDelete(false);
       setSelected(null);
-      setError("");
       return qc.invalidateQueries({ queryKey: backupsKey(name) });
     },
-    onError: (e) => setError(errorText(e, "Delete failed")),
+    onError: err.fail("Delete failed"),
   });
   // Calling off a staged restore: fog disarms the marker and starts the app
   // back up. The banner is driven by the app status poll, so let it re-read
   // rather than asserting here that the restore is gone.
   const cancelRestore = useMutation({
     mutationFn: () => post(`/api/apps/${name}/restore/cancel`),
-    onSuccess: () => { setError(""); return qc.invalidateQueries({ queryKey: appsKey }); },
-    onError: (e) => setError(errorText(e, "Couldn't cancel the restore")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: appsKey }),
+    onError: err.fail("Couldn't cancel the restore"),
   });
 
   const phase = phaseOf(backups, backups.data?.length);
@@ -175,13 +177,13 @@ export function Backups({ name, detail, restorePending, onSettings }: {
       first
       right={
         <span className="inline-flex divide-x divide-hair rounded-md border border-edge">
-          <IconButton label="Back up now" title={create.isPending ? "Snapshotting…" : "Back up now"} onClick={() => create.mutate()} disabled={create.isPending} edge="start">
+          <IconButton label="Back up now" tooltip={create.isPending ? "Snapshotting…" : "Back up now"} onClick={() => create.mutate()} disabled={create.isPending} edge="start">
             {create.isPending ? <Spinner size="h-3.5 w-3.5" tone="border-fog-300" /> : <BackupGlyph />}
           </IconButton>
-          <IconButton label="Restore" title={canRestore ? "Restore…" : "Nothing to restore yet"} onClick={() => setRestoreOn({ initial: selected })} disabled={!canRestore}>
+          <IconButton label="Restore" tooltip={canRestore ? "Restore…" : "Nothing to restore yet"} onClick={() => setRestoreOn({ initial: selected })} disabled={!canRestore}>
             <RestoreGlyph />
           </IconButton>
-          <IconButton label="Settings" title="Schedule" onClick={onSettings} align="end" edge="end">
+          <IconButton label="Settings" tooltip="Schedule" onClick={onSettings} align="end" edge="end">
             <SettingsGlyph />
           </IconButton>
         </span>
@@ -198,7 +200,7 @@ export function Backups({ name, detail, restorePending, onSettings }: {
           </Button>
         </div>
       )}
-      {error && <p className="mb-2 text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="mb-2 text-hint text-warn" />
       {create.isPending && <p className="mb-2 text-hint text-accent">Snapshotting…</p>}
       {phase === "loading" && <Loading label="Loading backups…" />}
       {phase === "error" && <LoadError label="Couldn't load this app's backups." error={backups.error} onRetry={() => backups.refetch()} />}
@@ -297,13 +299,14 @@ function RestoreModal({ name, detail, points, initial, fetchBack, onClose }: {
   // its apps' data was written with. Restoring anyway is a decision: the app
   // takes the data and clears what those secrets encrypted.
   const [forgetSecrets, setForgetSecrets] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const fileRef = useRef<HTMLInputElement>(null);
   const chosen = points.find((p) => p.key === key);
   const restore = useMutation({
     mutationFn: (id: number) => post(`/api/backups/${id}/restore`, forgetSecrets ? { forgetSecrets } : undefined),
+    onMutate: err.clear,
     onSuccess: async () => { await qc.invalidateQueries({ queryKey: appsKey }); onClose(); },
-    onError: (e) => setError(errorText(e, "Restore failed")),
+    onError: err.fail("Restore failed"),
   });
   // Restore a foreign artifact: upload it, then hand fog the server-side
   // path. Stop → stage → boot; the app's own guard performs the restore.
@@ -314,8 +317,9 @@ function RestoreModal({ name, detail, points, initial, fetchBack, onClose }: {
       const { path } = await postForm<{ path: string }>("/api/system/backup-uploads", form);
       return post(`/api/apps/${name}/restore`, { path, confirmIdentity, forgetSecrets });
     },
+    onMutate: err.clear,
     onSuccess: async () => { await qc.invalidateQueries({ queryKey: appsKey }); onClose(); },
-    onError: (e) => setError(errorText(e, "Restore failed")),
+    onError: err.fail("Restore failed"),
   });
   const busy = restore.isPending || restoreUpload.isPending;
   const selectCls = `${control} w-full`;
@@ -394,7 +398,7 @@ function RestoreModal({ name, detail, points, initial, fetchBack, onClose }: {
               <Button size="sm" variant="danger" disabled={busy}
                 onClick={() => {
                   const file = fileRef.current?.files?.[0];
-                  if (!file) { setError("Choose an artifact file first"); return; }
+                  if (!file) { err.set("Choose an artifact file first"); return; }
                   restoreUpload.mutate(file);
                 }}>
                 {restoreUpload.isPending ? "Uploading & restoring…" : "Upload & restore"}
@@ -407,22 +411,24 @@ function RestoreModal({ name, detail, points, initial, fetchBack, onClose }: {
             Volume snapshots restore from the list; a downloaded .snapshot.tar is for off-box safekeeping, not for uploading back.
           </p>
         )}
-        {error && <p className="text-hint text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="text-hint text-warn" />
       </div>
     </Modal>
   );
 }
 
 // The marks beside a kind: a tick when a test restore has proven the
-// snapshot, a cloud when a locker holds a copy. Each says what it means on
-// hover — fog's own tooltip, as elsewhere, rather than the browser's title,
-// which arrives late and looks like someone else's. The cloud is also a
-// door: it opens the restore dialog on that snapshot.
+// snapshot, a cloud when a locker holds a copy. Each says what it means in
+// fog-ui's hint on hover. The cloud is also a door: it opens the restore
+// dialog on that snapshot, and takes the hint on keyboard focus too.
 function Mark({ label, lines, onClick, tone, children }: {
   label: string; lines: string[]; onClick?: () => void; tone: string; children: ReactNode;
 }) {
+  const text = lines.map((line, i) => (
+    <span key={i} className={`block text-left leading-snug ${i === 0 ? "" : "mt-0.5 opacity-75"}`}>{line}</span>
+  ));
   return (
-    <span className="group/mark relative inline-flex">
+    <Hint text={text} side="bottom" align="end" className="max-w-[16rem]">
       {onClick ? (
         <button
           type="button"
@@ -435,15 +441,7 @@ function Mark({ label, lines, onClick, tone, children }: {
       ) : (
         <span role="img" aria-label={label} className={`inline-flex ${tone}`}>{children}</span>
       )}
-      <span
-        role="tooltip"
-        className="pointer-events-none absolute right-0 top-full z-20 mt-1.5 w-max max-w-[16rem] whitespace-normal rounded-md border border-veil-edge bg-fog-900 px-2 py-1.5 text-left text-xs leading-snug opacity-0 shadow-lg shadow-black/40 transition-opacity duration-150 group-hover/mark:opacity-100 group-focus-within/mark:opacity-100"
-      >
-        {lines.map((line, i) => (
-          <span key={i} className={`block ${i === 0 ? "text-ink" : "mt-0.5 text-ink-muted"}`}>{line}</span>
-        ))}
-      </span>
-    </span>
+    </Hint>
   );
 }
 
@@ -520,7 +518,7 @@ export function Schedule({ name, detail, onSaved }: { name: string; detail: AppD
   });
   const [form, setForm] = useState(seed);
   if (form.rev !== detail.latestRev) setForm(seed());
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [saved, flashSaved] = useFlash();
   const settings = useQuery(settingsQuery);
 
@@ -545,12 +543,12 @@ export function Schedule({ name, detail, onSaved }: { name: string; detail: AppD
         : null;
       return put(`/api/apps/${name}`, { spec: { ...detail.spec, backup }, secrets: {}, comment: "Backup schedule", deploy: false });
     },
+    onMutate: err.clear,
     onSuccess: async () => {
-      setError("");
       await onSaved();
       flashSaved("Saved — the scheduler picks this up immediately");
     },
-    onError: (e) => setError(errorText(e, "Save failed")),
+    onError: err.fail("Save failed"),
   });
 
   const fmtHour = (h: number) => `${String(h).padStart(2, "0")}:00 UTC`;
@@ -631,7 +629,7 @@ export function Schedule({ name, detail, onSaved }: { name: string; detail: AppD
           )}
         </>
       )}
-      {error && <p className="text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="text-hint text-warn" />
       {saved && <p className="text-hint font-medium text-accent">✓ {saved}</p>}
       {dirty && (
         <div className="flex justify-end gap-2">

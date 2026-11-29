@@ -25,11 +25,46 @@ var outputs = []output{
 		{Path: "internal/server", Var: "editableSettings", TS: "Settings", Secret: "secretSettings"},
 	}},
 	{File: "frontend/setup/types.gen.ts", Roots: setupRoots},
-	{File: "clients/chat-sdk/src/wire.gen.ts", Roots: chatRoots},
 }
 
 // apiRoots are fogd's API, for the control-plane UI.
 var apiRoots = []root{
+	// The Internet monitor, and the house's DNS server
+	{"internal/connectivity", "Status", "ConnectivityStatus"},
+	{"internal/connectivity", "State", "ConnectivityState"},
+	{"internal/homedns", "Config", "DnsConfig"},
+	{"internal/homedns", "Rewrite", "DnsRewrite"},
+	{"internal/homedns", "Blocklist", "DnsBlocklist"},
+	{"internal/homedns", "Status", "DnsStatus"},
+	{"internal/homedns", "ListStatus", "DnsListStatus"},
+	{"internal/homedns", "Query", "DnsQuery"},
+	{"internal/homedns", "LookupResult", "DnsLookupResult"},
+	{"internal/homedns", "AdGuardImport", "DnsAdGuardImport"},
+	{"internal/server", "manifestMerge", "ManifestMerge"},
+	{"internal/server", "dnsView", "DnsView"},
+	{"internal/server", "dnsQueries", "DnsQueries"},
+	{"internal/server", "dnsLookup", "DnsLookup"},
+	{"internal/server", "dnsImport", "DnsImport"},
+	// Maintenance
+	{"internal/maintenance", "Provider", "MaintenanceProvider"},
+	{"internal/maintenance", "AppDrift", ""},
+	{"internal/downstream", "Patch", "DownstreamPatch"},
+	{"internal/downstream", "Commit", "DownstreamCommit"},
+	{"internal/downstream", "RestackResult", ""},
+	{"internal/downstream", "Mod", "DownstreamMod"},
+	{"internal/build", "ExtensionsManifest", ""},
+	{"internal/maintenance", "Contrib", "UpstreamContrib"},
+	{"internal/maintenance", "BuildState", "FogBuildState"},
+	{"internal/maintenance", "ContribUpdate", "UpstreamContribUpdate"},
+	{"internal/maintenance", "Proposal", "UpstreamProposal"},
+	{"internal/store", "Case", "MaintenanceCase"},
+	{"internal/maintenance", "Entry", "CaseEntry"},
+	{"internal/maintenance", "OpenCase", "OpenCaseRequest"},
+	{"internal/server", "caseView", "CaseView"},
+	{"internal/server", "caseDetail", "CaseDetail"},
+	{"internal/maintenance", "Plan", "MaintenancePlan"},
+	{"internal/maintenance", "Settings", "MaintenanceSettings"},
+	{"internal/maintenance", "HandoffView", ""},
 	// Apps
 	{"internal/apps", "AppSpec", ""},
 	{"internal/apps", "AppStatus", ""},
@@ -44,6 +79,8 @@ var apiRoots = []root{
 	{"internal/store", "FederationFacts", ""},
 	{"internal/server", "appVersionRow", "AppVersion"},
 	{"internal/server", "appVersionsResponse", "AppVersionsResponse"},
+	{"internal/server", "failedDeployRow", "FailedDeploy"},
+	{"internal/server", "deployRecordResponse", "DeployDetail"},
 	{"internal/build", "RepoDoc", ""},
 	{"internal/backup", "AppBackupStatus", ""},
 	{"internal/backup", "StoreSummary", "BackupStoreSummary"},
@@ -59,15 +96,9 @@ var apiRoots = []root{
 	{"internal/server", "catalogResponse", "CatalogResponse"},
 	{"internal/catalog", "Status", "CatalogStatus"},
 	{"internal/selfupdate", "CheckResult", "SelfUpdateStatus"},
+	{"internal/server", "selfUpdateQueueView", "SelfUpdateQueue"},
 	{"internal/dockerx", "InstallStatus", "DockerInstallStatus"},
 	{"internal/server", "containerFacts", "ContainerFactsT"},
-
-	// Compute nodes
-	{"internal/server", "computeOverview", "ComputeOverview"},
-	{"internal/compute", "Machine", "ComputeMachine"},
-	{"internal/compute", "Pool", "ComputePool"},
-	{"internal/compute", "Usage", "ComputeUsage"},
-	{"internal/store", "ComputeActivity", "ComputeActivity"},
 
 	// Health and housekeeping
 	{"internal/server", "issueView", "Issue"},
@@ -149,7 +180,12 @@ var apiRoots = []root{
 	{"internal/server", "personInviteCreated", "PersonInviteCreated"},
 	{"internal/server", "joinPreview", "JoinPreview"},
 	{"internal/server", "personSignedIn", "PersonSignedIn"},
+	{"internal/push", "Prefs", "NotifyPrefs"},
+	{"internal/server", "shellView", "Shell"},
 	{"internal/server", "passkeyCeremony", "PasskeyCeremony"},
+	{"internal/server", "postgresStatus", "PostgresStatus"},
+	{"internal/server", "signingKeyView", "SigningKey"},
+	{"internal/dnssync", "Status", "ReachStatus"},
 }
 
 // setupRoots are the fog-setup agent's API (internal/setup), for the
@@ -157,21 +193,6 @@ var apiRoots = []root{
 var setupRoots = []root{
 	{"internal/setup", "Inventory", ""},
 	{"internal/setup", "AgentState", ""},
-}
-
-// chatRoots are the chat and chat-people responses the SDK reads. Responses
-// a handler builds from a map stay hand-written in the SDK's api.ts.
-var chatRoots = []root{
-	{"internal/server", "roomView", "RoomView"},
-	{"internal/server", "participantView", "ParticipantView"},
-	{"internal/server", "eventView", "EventView"},
-	{"internal/server", "deviceView", "DeviceView"},
-	{"internal/server", "directoryPerson", "DirectoryPerson"},
-	{"internal/server", "keyMaterial", "KeyMaterial"},
-	{"internal/store", "PersonSessionView", "SessionView"},
-	{"internal/store", "ChatWebhook", "Webhook"},
-	{"internal/chat", "Prefs", ""},
-	{"internal/chat", "Preview", "PreviewCardResponse"},
 }
 
 // renames names referenced types whose Go name is unexported, would collide,
@@ -202,6 +223,13 @@ var renames = map[string]string{
 	modulePath + "/internal/catalog.Requires":            "CatalogRequires",
 	modulePath + "/internal/catalog.Problem":             "CatalogProblem",
 	modulePath + "/internal/vpn.Snapshot":                "VpnSnapshot",
+	modulePath + "/internal/dnssync.Target":              "ReachTarget",
+	modulePath + "/internal/dnssync.PortMapStatus":       "ReachPortMap",
+	modulePath + "/internal/dnssync.BeaconSeen":          "ReachBeacon",
+	modulePath + "/internal/pg.ClusterStatus":            "PostgresCluster",
+	modulePath + "/internal/pg.UpgradeStatus":            "PostgresUpgrade",
+	modulePath + "/internal/pg.RetiredData":              "PostgresRetired",
+	modulePath + "/internal/pg.Layout":                   "PostgresLayout",
 	modulePath + "/internal/sshaccess.Key":               "SshKey",
 	modulePath + "/internal/server.diskUses":             "DiskUses",
 	modulePath + "/internal/server.feedbackDeliveryView": "FeedbackDelivery",
@@ -215,8 +243,4 @@ var renames = map[string]string{
 	modulePath + "/internal/feedback.Error":              "DossierError",
 	modulePath + "/internal/feedback.Peer":               "DossierPeer",
 	modulePath + "/internal/logring.Record":              "LogRecord",
-	modulePath + "/internal/server.directoryDv":          "DirectoryDevice",
-	modulePath + "/internal/server.keyMaterialDevice":    "KeyMaterialDevice",
-	modulePath + "/internal/chat.Role":                   "PolicyRole",
-	modulePath + "/internal/chat.Retention":              "PolicyRetention",
 }

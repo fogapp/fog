@@ -314,10 +314,6 @@ func TestRichInviteRoundTrip(t *testing.T) {
 	if inv.URL != "https://fog.dave.example" || inv.Secret != "sekret" || inv.Name != "Dave's House" || inv.EncKey != "ENCKEY" {
 		t.Fatalf("round trip lost a field: %+v", inv)
 	}
-	u, s, err := ParseInviteCode(code)
-	if err != nil || u != inv.URL || s != inv.Secret {
-		t.Fatalf("compat view wrong: %q %q %v", u, s, err)
-	}
 	nameless, err := ParseInvite(InviteCode("https://x", "y", "", "k"))
 	if err != nil || nameless.Name != "" || nameless.URL != "https://x" {
 		t.Fatalf("nameless parse: %+v %v", nameless, err)

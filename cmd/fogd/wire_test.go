@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"gitea.lan/matthew/fog/internal/config"
-	"gitea.lan/matthew/fog/internal/server"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 	"gitea.lan/matthew/fog/internal/vault"
 )
@@ -40,12 +39,10 @@ func TestWireInstallsTheServerHooks(t *testing.T) {
 	d.wireIssues()
 	d.wireHooks()
 	d.wirePGUpgrader()
-	d.chatSvc = server.NewChatService(d.cfg, d.st, d.fedSvc, d.log)
 	d.wireHTTP()
 
 	for name, set := range map[string]bool{
 		"fed.DirectoryFor":     d.fedSvc.DirectoryFor != nil,
-		"fed.PeopleFor":        d.fedSvc.PeopleFor != nil,
 		"fed.FeedbackFor":      d.fedSvc.FeedbackFor != nil,
 		"fed.OnFeedback":       d.fedSvc.OnFeedback != nil,
 		"flare.Fed":            d.flareFwd.Fed == d.fedSvc,
@@ -53,9 +50,7 @@ func TestWireInstallsTheServerHooks(t *testing.T) {
 		"filesfed.AppNotify":   d.ffed.AppNotify != nil,
 		"engine.OnSpecChanged": d.engine.OnSpecChanged != nil,
 		"materializer.Policy":  d.engine.Mat.MountPolicy != nil,
-		"chat.Notify":          d.chatSvc.Notify != nil,
-		"chat.Notify.NameFor":  d.chatSvc.Notify != nil && d.chatSvc.Notify.NameFor != nil,
-		"chat.Notify.Ntfy":     d.chatSvc.Notify != nil && d.chatSvc.Notify.Ntfy != nil,
+		"push.Ntfy":            d.push != nil && d.push.Ntfy != nil,
 	} {
 		if !set {
 			t.Errorf("%s is not wired", name)

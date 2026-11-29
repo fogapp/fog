@@ -82,7 +82,7 @@ func TestAppWaitsThroughThePinHelper(t *testing.T) {
 	rev, _ := st.CreateRevision(a.ID, string(b), "", "t")
 	st.SetAppCurrentRev(a.ID, rev.Rev)
 	st.SetAppDesiredState(a.ID, "running")
-	st.RecordAppVersion(a.ID, "image", "sha256:x", image, rev.Rev, "t")
+	st.RecordAppVersion(a.ID, "image", "sha256:x", image, rev.Rev, "t", 0)
 
 	// The share's folder isn't there yet.
 	if err := e.Start(ctx, name, "system"); err == nil {

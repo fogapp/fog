@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"modernc.org/sqlite"
@@ -39,11 +38,15 @@ const (
 	// {"mode":"note"|"full"} — the words alone, or with their dossier.
 	CapFeedbackIngest = "feedback.ingest"
 	// CapPeopleDirectory: a grant lets the peer see this household's people
-	// — address, handle, display name, and (with chat) identity keys — never
+	// — address, handle, display name — never
 	// email, sessions, roles in apps or presence (docs/signin-contract.md).
 	// Config {"people": "members" | ["handle", …]}. Granted by
 	// default at pairing.
 	CapPeopleDirectory = "people.directory"
+	// CapFixesShare: a grant lets the peer ask this household for the local
+	// patches that fix an error, by its flare fingerprint (Maintenance's
+	// known fixes, docs/maintenance.md).
+	CapFixesShare = "fixes.share"
 
 	DirGrant = "grant"
 	DirUse   = "use"
@@ -77,9 +80,9 @@ type FedPeer struct {
 	// Display data only — never an input to enforcement.
 	RemoteGrants json.RawMessage `json:"remoteGrants" ts:"string[]"`
 	Directory    json.RawMessage `json:"directory" ts:"FedDirectoryApp[]"`
-	// People is the peer's advertised household directory (chat): handles,
-	// identity keys, devices. Display and key-pinning data; membership is
-	// still decided by the hub's own checks.
+	// People is the peer's advertised household directory: addresses,
+	// handles, names. Display data, and what an app that reaches across
+	// households is told of who is there.
 	People     json.RawMessage `json:"people"`
 	CreatedAt  string          `json:"createdAt"`
 	LastSeenAt string          `json:"lastSeenAt,omitempty"`
@@ -134,8 +137,9 @@ func (s *Store) SetFedIdentity(instanceID, publicKey string) error {
 
 // RenewFedIdentity replaces this instance's identity row with a renewed
 // one — new instance ID, identity key and encryption key — in one
-// transaction, and carries the rows that name this instance as an author
-// (its own contributions in peers' shares) over to the new ID.
+// transaction, carries the rows that name this instance as an author (its
+// own contributions in peers' shares) over to the new ID, and remembers the
+// old ID as retired (RetiredInstanceIDs).
 func (s *Store) RenewFedIdentity(oldID, newID, publicKey, encPublicKey string) error {
 	return s.withTx(func(tx *sql.Tx) error {
 		res, err := tx.Exec(`UPDATE fed_identity SET instance_id = ?, public_key = ?, enc_public_key = ? WHERE id = 1 AND instance_id = ?`,
@@ -146,9 +150,23 @@ func (s *Store) RenewFedIdentity(oldID, newID, publicKey, encPublicKey string) e
 		if n, _ := res.RowsAffected(); n != 1 {
 			return ErrNotFound
 		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO fed_identity_retired (instance_id, retired_at) VALUES (?, ?)`, oldID, now()); err != nil {
+			return err
+		}
 		_, err = tx.Exec(`UPDATE file_fed_replicas SET origin = ? WHERE origin = ?`, newID, oldID)
 		return err
 	})
+}
+
+// RetiredInstanceIDs are the instance IDs this fog renewed away from, oldest
+// first. People's addresses under them are what sign-in apps may still hold
+// (fog_previous_sub).
+func (s *Store) RetiredInstanceIDs() ([]string, error) {
+	return queryAll(s.db, func(sc scanner) (string, error) {
+		var id string
+		err := sc.Scan(&id)
+		return id, err
+	}, `SELECT instance_id FROM fed_identity_retired ORDER BY retired_at, instance_id`)
 }
 
 // ---- peers ----
@@ -206,21 +224,6 @@ func (s *Store) FedPeerByID(id int64) (*FedPeer, error) {
 
 func (s *Store) FedPeerByInstanceID(instanceID string) (*FedPeer, error) {
 	return ptr(queryOne(s.db, scanFedPeer, `SELECT `+fedPeerCols+` FROM fed_peers WHERE instance_id = ?`, instanceID))
-}
-
-// FedPeersByInstanceIDs returns the paired peers among instance ids, in no
-// particular order; ids with no peer are skipped.
-func (s *Store) FedPeersByInstanceIDs(ids []string) ([]FedPeer, error) {
-	var out []FedPeer
-	for chunk := range slices.Chunk(ids, inChunk) {
-		in, args := inList(chunk)
-		peers, err := queryAll(s.db, scanFedPeer, `SELECT `+fedPeerCols+` FROM fed_peers WHERE instance_id IN (`+in+`)`, args...)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, peers...)
-	}
-	return out, nil
 }
 
 func (s *Store) ListFedPeers() ([]FedPeer, error) {

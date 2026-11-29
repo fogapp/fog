@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"gitea.lan/matthew/fog/internal/pg"
 )
 
 func TestValidateName(t *testing.T) {
@@ -748,10 +750,15 @@ func TestSpecValidatePostgresIdentifiers(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Errorf("hyphenated extension rejected: %v", err)
 	}
+	if err := base(&PostgresNeed{Databases: []string{"bookorbit"}, ConnectionLimit: 60}).Validate(); err != nil {
+		t.Errorf("connectionLimit 60 rejected: %v", err)
+	}
 	for _, bad := range []*AppSpec{
 		base(&PostgresNeed{Databases: []string{"book-orbit"}}),
 		base(&PostgresNeed{Databases: []string{"bookorbit"}, Extensions: []string{"-ossp"}}),
 		base(&PostgresNeed{Databases: []string{"bookorbit"}, Extensions: []string{`uuid"ossp`}}),
+		base(&PostgresNeed{Databases: []string{"bookorbit"}, ConnectionLimit: -1}),
+		base(&PostgresNeed{Databases: []string{"bookorbit"}, ConnectionLimit: pg.MaxConnLimit + 1}),
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Errorf("%+v should be invalid", bad.Needs.Postgres)
@@ -783,5 +790,39 @@ func TestBackupPredicates(t *testing.T) {
 	}
 	if (Source{}).BranchOrDefault() != "main" || (Source{Branch: "dev"}).BranchOrDefault() != "dev" {
 		t.Error("BranchOrDefault")
+	}
+}
+
+// An app's containers find fog.<domain> on the host with no DNS lookup, so
+// sign-in through fog still works with the Internet down. A sealed app is
+// given no reach it did not have.
+func TestComposePinsFogHost(t *testing.T) {
+	render := func(domain string, sealed bool) string {
+		t.Helper()
+		dir := t.TempDir()
+		m := &Materializer{DataDir: dir, BaseDomain: func() string { return domain }}
+		spec := &AppSpec{Source: Source{Type: "image", Image: "example/app:1"}}
+		gateway := ""
+		if sealed {
+			spec.Network = NetworkSealed
+			gateway = "172.30.0.1"
+		}
+		if err := m.Render("notes", spec, nil, spec.Source.Image, gateway, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		compose, err := os.ReadFile(filepath.Join(dir, "apps", "notes", "compose.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(compose)
+	}
+	if c := render("home.example", false); !strings.Contains(c, "fog.home.example:host-gateway") || !strings.Contains(c, "host.docker.internal:host-gateway") {
+		t.Errorf("fog.home.example is not pinned to the host:\n%s", c)
+	}
+	if c := render("", false); strings.Count(c, ":host-gateway") != 1 {
+		t.Errorf("a pin with no domain set:\n%s", c)
+	}
+	if c := render("home.example", true); strings.Contains(c, "fog.home.example") {
+		t.Errorf("a sealed app was pinned to the host:\n%s", c)
 	}
 }

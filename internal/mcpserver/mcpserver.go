@@ -7,9 +7,9 @@
 //
 // Auth is the operator's MCP bearer token, enforced by the HTTP layer
 // (server.mcpAuthed) before a request ever reaches this handler. Two rights
-// beyond that are per token and off unless the operator chose them at
-// creation: posting to chat, and Drive reads that reach Apps/ and dotfiles
-// (tools_files.go). Both ride the context (actor.go).
+// beyond that are per token and off unless the operator chose it at
+// creation: Drive reads that reach Apps/ and dotfiles (tools_files.go). It
+// rides the context (actor.go).
 package mcpserver
 
 import (
@@ -23,7 +23,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"gitea.lan/matthew/fog/internal/apps"
-	"gitea.lan/matthew/fog/internal/chat"
 	"gitea.lan/matthew/fog/internal/config"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/files"
@@ -46,31 +45,35 @@ type Deps struct {
 	// Files is fog's own file tree; nil means the files tools report
 	// themselves unavailable.
 	Files *files.Manager
-	// Chat is the sealed room server; nil means the chat tools report
-	// themselves unavailable.
-	Chat *chat.Service
-	Log  *slog.Logger
+	Log   *slog.Logger
 }
 
 type server struct {
 	Deps
 }
 
-// New builds the MCP server with all tools registered and returns it as an
-// http.Handler ready to mount. Stateless + JSON responses: every call is a
-// self-contained POST, so there are no long-lived streams to reason about
-// during shutdown and no session table to leak.
-func New(deps Deps) http.Handler {
+// Handler serves an MCP server over streamable HTTP, as fogd mounts it.
+// Stateless + JSON responses: every call is a self-contained POST, so there
+// are no long-lived streams to reason about during shutdown and no session
+// table to leak.
+func Handler(srv *mcp.Server, log *slog.Logger) http.Handler {
+	return mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return srv },
+		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: log},
+	)
+}
+
+// NewServer is the MCP server itself, every tool registered, for a caller
+// in fogd that talks to it over an in-memory transport — the Maintenance
+// mechanic reads fog through the same tools any client gets.
+func NewServer(deps Deps) *mcp.Server {
 	s := &server{deps}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "fog", Version: config.Version}, nil)
 	s.addReadTools(srv)
 	s.addManageTools(srv)
 	s.addFilesTools(srv)
-	s.addChatTools(srv)
-	return mcp.NewStreamableHTTPHandler(
-		func(*http.Request) *mcp.Server { return srv },
-		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, Logger: deps.Log},
-	)
+	s.addErrorTools(srv)
+	return srv
 }
 
 var (

@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"net/url"
-	"strings"
 	"testing"
 
 	"gitea.lan/matthew/fog/internal/auth"
@@ -166,26 +165,6 @@ func TestOAuthAndVisitStateChangesNeedFogsPage(t *testing.T) {
 	if code := tokenStatusAt(t, f, "/oauth2/par", url.Values{"response_type": {"code"}}); code == "invalid_client" {
 		t.Fatal("the client's own back channel was refused")
 	}
-}
-
-// signInOverTCP signs handle in through base over a real connection, as a
-// client running beside it (the chat SDK's Node scripts) does: the session
-// is pinned to the address that client connects from.
-func signInOverTCP(t *testing.T, base, handle, password string) *http.Cookie {
-	t.Helper()
-	res, err := http.Post(base+"/api/auth/login", "application/json",
-		strings.NewReader(`{"handle":"`+handle+`","password":"`+password+`"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	for _, c := range res.Cookies() {
-		if c.Name == auth.CookieName || c.Name == auth.SecureCookieName {
-			return c
-		}
-	}
-	t.Fatalf("sign in %s over TCP: %d, no session cookie", handle, res.StatusCode)
-	return nil
 }
 
 // httpsSetup makes a test server's domain install an https one, as a DNS

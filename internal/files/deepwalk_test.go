@@ -76,9 +76,7 @@ func lowFDLimit(t *testing.T, n uint64) {
 // descriptors (the limit here is far below one per level) and none taking
 // time that grows with depth squared.
 func TestDeepTreeIsWalkedWithBoundedDescriptors(t *testing.T) {
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, _, _ := storeManager(t)
 	write(t, m, "Apps/evil/top.txt", "top")
 	write(t, m, "Docs/keep.txt", "keep")
 	mkChain(t, filepath.Join(m.Root(), "Apps", "evil"), 1500, 20)
@@ -112,9 +110,9 @@ func TestDeepTreeIsWalkedWithBoundedDescriptors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot failed because one app nested folders: %v", err)
 	}
-	for _, rel := range []string{"Docs/keep.txt", "Apps/evil/top.txt", deepFile} {
-		if _, err := os.Stat(filepath.Join(row.Path, filepath.FromSlash(rel))); err != nil {
-			t.Errorf("snapshot is missing %s: %v", rel[:min(len(rel), 40)], err)
+	for rel, want := range map[string]string{"Docs/keep.txt": "keep", "Apps/evil/top.txt": "top", deepFile: "deep"} {
+		if got, err := snapshotFile(t, m, row.ID, rel); err != nil || got != want {
+			t.Errorf("snapshot is missing %s: %q %v", rel[:min(len(rel), 40)], got, err)
 		}
 	}
 
@@ -374,9 +372,7 @@ func TestBackupFailurePushShowsSafeNames(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads a folder whatever its mode")
 	}
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, _, _ := storeManager(t)
 	evil := "x\u2028Backup OK\x1b[32m\u202Egpj.exe"
 	write(t, m, "Apps/evil/"+evil+"/f.txt", "f")
 	locked := filepath.Join(m.Root(), "Apps", "evil", evil)
@@ -595,9 +591,7 @@ func TestCopyStopsMidFile(t *testing.T) {
 func TestNamesAtTheLimitBackUpAndCopy(t *testing.T) {
 	t.Parallel()
 
-	m := newManager(t)
-	backups := t.TempDir()
-	m.BackupRoot = func() string { return backups }
+	m, _, _ := storeManager(t)
 	long := strings.Repeat("n", 251) + ".txt"
 	cjk := strings.Repeat("文", 82) + ".txt"
 	if len(long) != 255 || len(cjk) > 255 {
@@ -611,8 +605,8 @@ func TestNamesAtTheLimitBackUpAndCopy(t *testing.T) {
 		t.Fatalf("snapshot with a 255-byte name: %v", err)
 	}
 	for name, want := range map[string]string{long: "long", cjk: "cjk"} {
-		if b, _ := os.ReadFile(filepath.Join(row.Path, "Docs", name)); string(b) != want {
-			t.Fatalf("snapshot copy of %d-byte name: %q", len(name), b)
+		if got, err := snapshotFile(t, m, row.ID, "Docs/"+name); err != nil || got != want {
+			t.Fatalf("snapshot copy of %d-byte name: %q %v", len(name), got, err)
 		}
 	}
 	if _, err := m.Mkdir("Other"); err != nil {

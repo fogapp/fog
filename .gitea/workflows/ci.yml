@@ -13,6 +13,11 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # ubuntu-latest maps to node:20-bullseye, whose OpenSSL 1.1.1 can't verify
+    # ed25519 from the command line (pkeyutl has no -rawin), so every test
+    # that runs install.sh, flash.sh or the proxmox scripts fails there.
+    # Bookworm ships OpenSSL 3.
+    container: node:22-bookworm
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -27,6 +32,10 @@ jobs:
         run: |
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "$out"; echo "not gofmt'd: run gofmt -w on the files above"; exit 1; fi
+      # A dependency nothing imports any more fails here. Same check as
+      # `make tidy`.
+      - name: Tidy
+        run: go mod tidy -diff
       - name: Vet
         run: go vet ./...
       # -race because most of what these tests protect is concurrent: the app
@@ -63,11 +72,6 @@ jobs:
       - name: Install
         run: npm ci
         working-directory: frontend
-      # The chat SDK is compiled as part of the frontend (tsconfig include,
-      # vite alias) but lives outside it, so its bare imports only resolve
-      # through this link. Same link as `make clients/chat-sdk/node_modules`.
-      - name: Link chat SDK dependencies
-        run: ln -sfn ../../frontend/node_modules clients/chat-sdk/node_modules
       # tsc, then eslint for the hooks rules tsc can't see.
       - name: Typecheck and lint
         run: npm run lint

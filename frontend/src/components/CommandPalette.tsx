@@ -4,7 +4,7 @@
 // to go. The keyboard model is the old sidebar combobox's; the reach is the
 // whole product. Also the home of the g-shortcuts (g h, g i, g f, g s).
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, type FileNode } from "../api";
@@ -12,13 +12,14 @@ import FileIcon from "./FileIcon";
 import { categoryOf } from "../lib/fileKinds";
 import { errorText } from "./Async";
 import { StateDot } from "./StateBadge";
-import { useDismissable } from "../lib/useDismissable";
+import { Palette, PaletteGroup, PaletteItem } from "@/fog-ui/fog/palette";
 import {
   APP_SECTIONS, APP_SECTION_LABELS, INBOX_TABS, INBOX_TAB_LABELS,
   appNameFromPath, paths,
 } from "../lib/paths";
 import { SETTINGS_AREAS, type SettingsTo } from "../lib/settings";
 import { appsKey, useApps } from "../lib/useApps";
+import { filesKey } from "../lib/useFiles";
 import { displayName } from "../lib/displayName";
 
 interface Item {
@@ -63,10 +64,7 @@ export function openCommandPalette() {
 export default function CommandPalette({ basic }: { basic?: boolean }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
-  const [hi, setHi] = useState(0);
   const [note, setNote] = useState("");
-  const wrap = useRef<HTMLDivElement>(null);
-  const input = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
   const location = useLocation();
   const qc = useQueryClient();
@@ -75,7 +73,7 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
   // list reaches into the tree.
   const fileQ = q.trim();
   const fileHits = useQuery({
-    queryKey: ["files", "search", "", fileQ, "palette"],
+    queryKey: [...filesKey, "search", "", fileQ, "palette"],
     queryFn: () => get<{ entries: FileNode[] }>(`/api/files/search?q=${encodeURIComponent(fileQ)}&limit=8`),
     enabled: open && !basic && fileQ.length >= 2,
     placeholderData: (prev) => prev,
@@ -99,8 +97,8 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
     onError: (e) => setNote(errorText(e, "Backup failed")),
   });
 
-  // ⌘K / Ctrl-K opens; Escape and click-away close (useDismissable). The
-  // g-shortcuts fire only when nothing editable has focus.
+  // ⌘K / Ctrl-K opens; the palette (fog-ui) closes on Escape and click-away
+  // and gives focus back. The g-shortcuts fire only when nothing editable has focus.
   useEffect(() => {
     let pendingG = 0;
     const onKey = (e: KeyboardEvent) => {
@@ -112,6 +110,8 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
       if (basic || e.metaKey || e.ctrlKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      // In an open menu a letter jumps to an item; it doesn't start a g-chord.
+      if (t?.closest?.("[role=menu]")) return;
       const now = Date.now();
       if (e.key === "g") {
         pendingG = now;
@@ -138,14 +138,9 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
   useEffect(() => {
     if (open) {
       setQ("");
-      setHi(0);
       setNote("");
-      // Focus after the panel paints.
-      setTimeout(() => input.current?.focus(), 0);
     }
   }, [open]);
-
-  useDismissable(wrap, open, () => setOpen(false));
 
   const items = useMemo((): Item[] => {
     const out: Item[] = [];
@@ -173,13 +168,13 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
     if (!basic) {
       out.push({ id: "go:home", label: "Home", group: "Go to", to: paths.home });
       for (const t of INBOX_TABS) out.push({ id: `go:inbox:${t}`, label: `Inbox › ${INBOX_TAB_LABELS[t]}`, group: "Go to", to: paths.inbox(t) });
-      out.push({ id: "go:chat", label: "Chat", group: "Go to", to: paths.chat() });
       out.push({ id: "go:files", label: "Drive", group: "Go to", to: paths.files() });
       out.push({ id: "go:shared", label: "Drive › Shared", group: "Go to", to: paths.filesShared() });
       out.push({ id: "go:trash", label: "Drive › Trash", group: "Go to", to: paths.trash });
       out.push({ id: "go:fed", label: "Connect", group: "Go to", to: paths.federation });
     }
     out.push({ id: "go:new", label: "Add app › App store", group: "Go to", to: paths.newApp });
+    out.push({ id: "go:new:settings", label: "Add app › App store settings", group: "Go to", to: paths.storeSettings, terms: "catalog catalogs certified" });
     out.push({ id: "go:new:git", label: "Add app › Your repository", group: "Go to", to: `${paths.newApp}?from=git` });
     out.push({ id: "go:new:image", label: "Add app › Image or compose", group: "Go to", to: `${paths.newApp}?from=image` });
     if (!basic) {
@@ -221,82 +216,49 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
     return [...base.slice(0, 32), ...files].slice(0, 40);
   }, [items, q, fileHits.data]);
 
-  useEffect(() => setHi(0), [q]);
-
   function choose(it: Item) {
     setOpen(false);
     if (it.to) navigate(it.to);
     else it.run?.();
   }
 
-  function onKey(e: React.KeyboardEvent) {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setHi((h) => Math.min(h + 1, shown.length - 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setHi((h) => Math.max(h - 1, 0));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      if (shown[hi]) choose(shown[hi]);
-    }
+  // The rows come scored and ordered (score, the file search), so the
+  // palette shows them as given; a heading starts each run of one group.
+  const runs: { group: Item["group"]; items: Item[] }[] = [];
+  for (const it of shown) {
+    const last = runs[runs.length - 1];
+    if (last && last.group === it.group) last.items.push(it);
+    else runs.push({ group: it.group, items: [it] });
   }
 
-  if (!open) return null;
-
-  let lastGroup = "";
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-[12vh]">
-      <div ref={wrap} className="w-full max-w-xl overflow-hidden rounded-xl border border-veil-edge bg-fog-900 shadow-2xl shadow-black/50">
-        <input
-          ref={input}
-          role="combobox"
-          aria-expanded="true"
-          aria-autocomplete="list"
-          aria-controls="command-palette-list"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={onKey}
-          placeholder="Jump to an app, a page, a setting — or act on this app…"
-          className="w-full border-b border-hair bg-transparent px-4 py-3 text-sm text-ink placeholder-ink-muted outline-none"
-        />
-        <ul id="command-palette-list" role="listbox" className="max-h-[50vh] overflow-y-auto py-1">
-          {apps.isLoading && (apps.data ?? []).length === 0 && (
-            <li className="px-4 py-2 text-sm text-ink-muted">Loading apps…</li>
-          )}
-          {shown.length === 0 && !apps.isLoading && (
-            <li className="px-4 py-2 text-sm text-ink-muted">
-              {fileHits.isFetching ? "Searching files…" : <>Nothing matches “{q.trim()}”.</>}
-            </li>
-          )}
-          {shown.map((it, i) => {
-            const header = it.group !== lastGroup ? it.group : null;
-            lastGroup = it.group;
-            return (
-              <li key={it.id} role="option" aria-selected={i === hi}>
-                {header && (
-                  <p className="group-label px-4 pb-0.5 pt-2">{header}</p>
-                )}
-                <button
-                  onClick={() => choose(it)}
-                  onPointerMove={() => setHi(i)}
-                  className={`flex w-full items-center gap-2 px-4 py-1.5 text-left text-sm ${
-                    i === hi ? "bg-fog-800 text-ink" : "text-ink"
-                  }`}
-                >
-                  {it.dot}
-                  <span className="truncate">{it.label}</span>
-                  {it.hint && <span className="ml-auto text-xs text-ink-muted">{it.hint}</span>}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-        <div className="flex items-center justify-between border-t border-hair px-4 py-1.5 text-[11px] text-ink-muted">
+    <Palette
+      open={open}
+      onOpenChange={setOpen}
+      title="Jump to"
+      placeholder="Jump to an app, a page, a setting — or act on this app…"
+      search={q}
+      onSearchChange={setQ}
+      filter={false}
+      loading={apps.isLoading && (apps.data ?? []).length === 0}
+      loadingText="Loading apps…"
+      empty={fileHits.isFetching ? "Searching files…" : <>Nothing matches “{q.trim()}”.</>}
+      footer={
+        <>
           <span>{note || "↑↓ to move · ↵ to go · esc to close"}</span>
           <span>g h · g i · g d · g f · g s · g a</span>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      {runs.map((run, n) => (
+        <PaletteGroup key={`${run.group}-${n}`} heading={run.group}>
+          {run.items.map((it) => (
+            <PaletteItem key={it.id} value={it.id} icon={it.dot} hint={it.hint} onSelect={() => choose(it)}>
+              {it.label}
+            </PaletteItem>
+          ))}
+        </PaletteGroup>
+      ))}
+    </Palette>
   );
 }

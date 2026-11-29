@@ -2,13 +2,16 @@ package retention
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
@@ -123,16 +126,167 @@ func TestResolvedIssuesAgeOutInTheList(t *testing.T) {
 	}
 }
 
-type fakeRooms struct{ at time.Time }
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
 
-func (f *fakeRooms) PruneHistory(now time.Time) (int64, error) { f.at = now; return 2, nil }
+func count(t *testing.T, st *store.Store, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := st.DB().QueryRow(q, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
 
-func TestChatJobRunsRoomHistory(t *testing.T) {
-	var rooms fakeRooms
-	job := jobNamed(t, Chat(&rooms), "chat room history")
+// A notice dismissed past the window goes; one dismissed lately, and an
+// active one however old, stay.
+func TestDismissedNoticesAgeOut(t *testing.T) {
+	st := openStore(t)
 	now := time.Now()
-	if n, err := job.Prune(now); err != nil || n != 2 || !rooms.at.Equal(now) {
-		t.Fatalf("chat job: %d, %v, ran at %v", n, err, rooms.at)
+	old := now.Add(-dismissedNoticeRetention - time.Hour).UTC().Format(time.RFC3339)
+	recent := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	for i, dismissed := range []any{old, recent, nil} {
+		if _, err := st.DB().Exec(`INSERT INTO notices (created_at, kind, app, title, body, dismissed_at)
+			VALUES (?, 'k', ?, 't', '', ?)`, old, i, dismissed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := jobNamed(t, Store(st), "dismissed notices").Prune(now); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v; want 1", n, err)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM notices WHERE dismissed_at IS NULL`); n != 1 {
+		t.Errorf("%d active notices left, want 1", n)
+	}
+}
+
+// A closed case past the window goes with its transcript; a recently
+// closed one, an open one and a failed one (whose workspace may still be
+// on disk) stay.
+func TestClosedCasesAgeOutWithTheirMessages(t *testing.T) {
+	st := openStore(t)
+	now := time.Now()
+	old := now.Add(-closedCaseRetention - time.Hour).UTC().Format(time.RFC3339)
+	recent := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	for _, c := range []struct{ status, closed string }{
+		{"closed", old}, {"closed", recent}, {"waiting", ""}, {"failed", old},
+	} {
+		r, err := st.DB().Exec(`INSERT INTO maintenance_cases (kind, title, status, created_by, created_at, updated_at, closed_at)
+			VALUES ('fix', 't', ?, 'm', ?, ?, ?)`, c.status, old, old, c.closed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := r.LastInsertId()
+		if err := st.AppendCaseMessage(id, "user", "m", "hello"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := jobNamed(t, Store(st), "closed maintenance cases").Prune(now); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v; want 1", n, err)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM maintenance_cases WHERE status = 'closed' AND closed_at = ?`, old); n != 0 {
+		t.Errorf("the old closed case is still there")
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM maintenance_cases`); n != 3 {
+		t.Errorf("%d cases left, want 3", n)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM maintenance_case_messages
+		WHERE case_id NOT IN (SELECT id FROM maintenance_cases)`); n != 0 {
+		t.Errorf("%d messages left without their case", n)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM maintenance_case_messages`); n != 3 {
+		t.Errorf("%d messages left, want the other cases' 3", n)
+	}
+}
+
+// Version history keeps each app's newest versionKeep rows, and a revision
+// only a trimmed version row named goes in the same pass.
+func TestVersionHistoryTrimsAndFreesRevisions(t *testing.T) {
+	st := openStore(t)
+	one, err := st.CreateApp("one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := st.CreateApp("two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// revisionKeep+2 revisions, so revs 1 and 2 are past the keep window
+	// and survive only while something names them.
+	if _, err := st.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		INSERT INTO app_revisions (app_id, rev, spec, actor, created_at) SELECT ?, i, '{}', 'm', '' FROM n`,
+		revisionKeep+2, one.ID); err != nil {
+		t.Fatal(err)
+	}
+	// versionKeep+1 versions naming revs 1, 2, …: the oldest, naming rev 1,
+	// is the one past the window.
+	if _, err := st.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		INSERT INTO app_versions (app_id, source, ref, rev, created_at) SELECT ?, 'image', 'sha256:' || i, i, '' FROM n`,
+		versionKeep+1, one.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"sha256:a", "sha256:b"} {
+		if err := st.RecordAppVersion(two.ID, "image", ref, "", 0, "m", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := jobNamed(t, Store(st), "deploy history").Prune(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM app_versions WHERE app_id = ?`, one.ID); n != versionKeep {
+		t.Errorf("app one has %d versions, want %d", n, versionKeep)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM app_versions WHERE app_id = ? AND ref = 'sha256:1'`, one.ID); n != 0 {
+		t.Error("the oldest version survived")
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM app_versions WHERE app_id = ?`, two.ID); n != 2 {
+		t.Errorf("app two has %d versions, want both", n)
+	}
+	if cur, err := st.CurrentAppVersion(one.ID); err != nil || cur.Ref != fmt.Sprintf("sha256:%d", versionKeep+1) {
+		t.Errorf("current version: %+v, %v", cur, err)
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM app_revisions WHERE app_id = ? AND rev = 1`, one.ID); n != 0 {
+		t.Error("rev 1 survived, though only the trimmed version named it")
+	}
+	if n := count(t, st, `SELECT COUNT(*) FROM app_revisions WHERE app_id = ? AND rev = 2`, one.ID); n != 1 {
+		t.Error("rev 2 went, though a kept version names it")
+	}
+}
+
+// The compaction job hands a prune's pages back and leaves the WAL empty.
+func TestCompactShrinksTheDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fog.db")
+	st, err := storetest.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.DB().Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+		INSERT INTO audit_log (at, actor, action, subject, detail) SELECT '2000-01-01T00:00:00Z', 'm', 'a', 's', printf('%.2000c', 'x') FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := jobNamed(t, Store(st), "audit").Prune(time.Now()); err != nil || n != 2000 {
+		t.Fatalf("audit pruned %d, %v", n, err)
+	}
+	compact := jobNamed(t, Store(st), "compact")
+	if compact.Every != time.Hour {
+		t.Errorf("compact every %v, want hourly", compact.Every)
+	}
+	n, err := compact.Prune(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 500 {
+		t.Errorf("compaction freed %d pages; the prune left ~1000", n)
+	}
+	if fi, err := os.Stat(path + "-wal"); err == nil && fi.Size() != 0 {
+		t.Errorf("WAL is %d bytes after compaction", fi.Size())
 	}
 }
 

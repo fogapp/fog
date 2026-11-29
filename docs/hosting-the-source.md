@@ -35,7 +35,7 @@ installed from a private Gitea keep updating from it.
 | `fogd.service` | `install.sh` | the systemd unit, checked against the manifest |
 | `fogd.socket` | `install.sh` | the socket unit that holds fogd's port across restarts ([installer.md](installer.md)) |
 | `fogd-rollback` | `install.sh` | the guard that puts the previous fogd back after a failed self-update ([installer.md](installer.md)) |
-| `fog-node-<os>-<arch>` | fogd, for paired compute machines | the node agent, named in the manifest like the binary |
+| `<binary>.zst` | fogd's updater | each fogd zstd-compressed, about a third the size, under its own manifest key (`linux-amd64.zst`); fogd prefers it and keeps it only when it decompresses to the plain file's sha256, and falls back to the plain file without it |
 | `install.sh` | you, `proxmox-lxc.sh`, `proxmox-vm.sh` | the installer itself |
 | `flash.sh` | you | writes the installer image to a USB stick ([installer.md](installer.md)) |
 | `SHA256SUMS` | people | every file's digest, for checking a copy by hand |
@@ -107,7 +107,7 @@ Every manifest is signed. `release.sh` signs `latest.json` with an ed25519
 key only the release process holds (`FOG_SIGNING_KEY`, default
 `~/.config/fog/release-signing-key.pem`, which must be the releaser's own
 file with mode 0600) and publishes the signature as `latest.json.sig` beside
-it. fogd pins the public key in its binary (`internal/selfupdate/sign.go`);
+it. fogd pins the public key in its binary (`internal/selfupdate/release/sign.go`);
 `install.sh`, both Proxmox scripts (in the resolver block) and
 `imaging/flash.sh` pin the same key; all of them refuse a manifest whose
 signature doesn't verify. The manifest's sha256s then cover every file —
@@ -226,11 +226,11 @@ without rewriting anything inside it — and the same manifest is correct as a
 Gitea or GitHub release asset, where the files sit beside it — which is how
 fog's public GitHub releases work. `install.sh`, fogd's updater, and
 `imaging/flash.sh` all resolve them. The installer image
-(`FOG_RELEASE_IMAGE=1`) is in the directory too, named relatively the same
+(built with every release unless `FOG_RELEASE_IMAGE=0`) is in the directory too, named relatively the same
 way; on Gitea it's uploaded to the package registry rather than as a release
 asset (multi-GB attachments fail there), and the committed manifest names it
-there. GitHub takes assets under 2 GiB, and `publish-github-release` skips
-(and says so) any file larger.
+there. GitHub takes assets under 2 GiB, and `publish-github-release` refuses
+to publish a release with a file larger, since the manifest names it.
 
 The manifest committed to the repo (`release/latest.json`, read at the
 raw-file path) always carries absolute URLs to the release it was cut on,

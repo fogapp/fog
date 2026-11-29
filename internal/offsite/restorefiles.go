@@ -25,7 +25,7 @@ import (
 // half-written one. Re-running restores only what is missing or differs.
 func (r *Reader) RestoreFiles(ctx context.Context, stamp, dir string, onFile func(path string)) (count int64, bytes int64, err error) {
 	var snap FilesSnapshot
-	if err := r.Document(ctx, r.Layout.FilesSnapshot(stamp), &snap); err != nil {
+	if err := r.filesSnapshot(ctx, stamp, &snap, func(f FileEntry) { snap.Files = append(snap.Files, f) }); err != nil {
 		return 0, 0, err
 	}
 	if snap.Format != Format {

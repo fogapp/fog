@@ -169,6 +169,9 @@ func ingestTx(tx *sql.Tx, owner groupOwner, in ErrorIngest, res *IngestResult) (
 			return 0, derr
 		}
 		status := g.Status
+		// Coming back from resolved or ignored is news again: the bell
+		// counts it until someone opens it.
+		reraised := false
 		switch status {
 		case "resolved":
 			// Same release as at resolve time is the fix still rolling out,
@@ -177,6 +180,7 @@ func ingestTx(tx *sql.Tx, owner groupOwner, in ErrorIngest, res *IngestResult) (
 			if resolvedRel.String == "" || in.Release == "" || in.Release != resolvedRel.String {
 				status = "regressed"
 				res.Regressed = true
+				reraised = true
 			}
 		case "ignored":
 			// Escape hatches: a count threshold un-ignores; a duration is
@@ -184,9 +188,11 @@ func ingestTx(tx *sql.Tx, owner groupOwner, in ErrorIngest, res *IngestResult) (
 			if ignoreCount.Valid && g.EventsCount+1 >= ignoreCount.Int64 {
 				status = "open"
 				res.New = true // notify as if new: the operator asked to hear about it again
+				reraised = true
 			} else if ignoredUntil.Valid && ignoredUntil.String != "" && ignoredUntil.String <= n {
 				status = "open"
 				res.New = true
+				reraised = true
 			}
 		}
 		// Title/culprit/level track the latest occurrence: messages carry
@@ -194,9 +200,10 @@ func ingestTx(tx *sql.Tx, owner groupOwner, in ErrorIngest, res *IngestResult) (
 		_, err = tx.Exec(`UPDATE error_groups SET
 				events_count = events_count + 1, last_seen = ?, last_release = ?,
 				title = ?, culprit = ?, level = ?, status = ?,
-				unhandled = MAX(unhandled, ?)
+				unhandled = MAX(unhandled, ?),
+				viewed_at = CASE WHEN ? THEN NULL ELSE viewed_at END
 			WHERE id = ?`,
-			n, in.Release, in.Title, in.Culprit, in.Level, status, boolToInt(in.Unhandled), g.ID)
+			n, in.Release, in.Title, in.Culprit, in.Level, status, boolToInt(in.Unhandled), reraised, g.ID)
 		if err != nil {
 			return 0, err
 		}
@@ -279,8 +286,23 @@ func (s *Store) ListOpenErrorGroupsAll(limit int) ([]ErrorGroup, error) {
 // list with no limit: the Inbox badge.
 func (s *Store) CountOpenErrorGroupsAll() (int64, error) {
 	var n int64
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM error_groups WHERE status IN ('open', 'regressed')`).Scan(&n)
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM error_groups WHERE status IN ('open', 'regressed')`).Scan(&n)
 	return n, err
+}
+
+// CountUnviewedErrorGroupsAll is CountOpenErrorGroupsAll less the groups
+// someone has opened since they last came back: what the bell counts.
+func (s *Store) CountUnviewedErrorGroupsAll() (int64, error) {
+	var n int64
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM error_groups WHERE status IN ('open', 'regressed') AND viewed_at IS NULL`).Scan(&n)
+	return n, err
+}
+
+// MarkErrorGroupViewed records that someone opened the group. Opening it
+// again keeps the first stamp.
+func (s *Store) MarkErrorGroupViewed(id int64) error {
+	_, err := s.db.Exec(`UPDATE error_groups SET viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`, now(), id)
+	return err
 }
 
 func (s *Store) queryErrorGroups(q string, args ...any) ([]ErrorGroup, error) {

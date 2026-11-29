@@ -1,4 +1,4 @@
-import { Button, PageHeader, StateBadge, Tabs } from "fog-frontend";
+import { Button, PageHeader, StateBadge, TabList, Tabs } from "fog-frontend";
 import { Surface } from "../preview-lib/surface";
 
 export function Basic() {
@@ -34,20 +34,20 @@ export function WithBadgeAndActions() {
 export function WithTabs() {
   return (
     <Surface>
-      <PageHeader title="Settings" description="Everything this server runs on.">
-        <Tabs
-          variant="underline"
-          label="Settings areas"
-          active="storage"
-          onChange={() => {}}
-          items={[
-            { id: "overview", label: "Overview" },
-            { id: "storage", label: "Storage" },
-            { id: "network", label: "Network" },
-            { id: "updates", label: "Updates", count: 2, hot: true },
-          ]}
-        />
-      </PageHeader>
+      <Tabs value="storage" onChange={() => {}}>
+        <PageHeader title="Settings" description="Everything this server runs on.">
+          <TabList
+            variant="underline"
+            label="Settings areas"
+            items={[
+              { id: "overview", label: "Overview" },
+              { id: "storage", label: "Storage" },
+              { id: "network", label: "Network" },
+              { id: "updates", label: "Updates", count: 2, hot: true },
+            ]}
+          />
+        </PageHeader>
+      </Tabs>
     </Surface>
   );
 }

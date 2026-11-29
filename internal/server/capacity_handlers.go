@@ -6,6 +6,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/catalog"
+	"gitea.lan/matthew/fog/internal/fsx"
 )
 
 // GET /api/capacity: what this machine has, what the apps on it are using,
@@ -24,7 +25,7 @@ func (s *Server) handleCapacity(w http.ResponseWriter, r *http.Request) {
 			measuredAt = smp.T
 		}
 	}
-	if total, free, err := diskUsage(s.cfg.DataDir); err == nil {
+	if total, free, err := fsx.DiskSpace(s.cfg.DataDir); err == nil {
 		host.DiskTotal, host.DiskFree = total, free
 	}
 

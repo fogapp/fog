@@ -1,6 +1,6 @@
 # fog-connect/1 — the app-side Connect contract
 
-*Companion to docs/federation-contract.md; sibling of fog-backup/1
+*Companion to docs/federation-contract.md; sibling of fog-backup/2
 (docs/backup-contract.md) and fog-files/1 (docs/files-contract.md).*
 
 Connect is the one way an app in one household gets an authenticated
@@ -52,7 +52,7 @@ anything to apps that never declared it.
 
 Two an app serves to mint and revoke, plus two optional ones. All inside
 the app's existing `scope "fog"` routes — bearer-authenticated by
-`FOG_API_TOKEN`, outside session auth, exactly like `fog-backup/1`:
+`FOG_API_TOKEN`, outside session auth, exactly like `fog-backup/2`:
 
 ### `POST /fog/connect/grants`
 

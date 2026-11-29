@@ -135,6 +135,14 @@ func (s *Server) writeGroupDetail(w http.ResponseWriter, g *store.ErrorGroup) {
 			out["localRelease"] = app.DeployedCommit
 		}
 	}
+	// A local app's error that Devop takes (Devop is here, and the app is
+	// built from a repository): Investigate sends it there, not to the
+	// mechanic.
+	if g.AppID != 0 {
+		if app, err := s.store.AppByID(g.AppID); err == nil && s.mechanic.Devop.Takes(app) {
+			out["devop"] = true
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

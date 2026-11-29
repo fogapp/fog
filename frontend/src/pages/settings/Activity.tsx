@@ -10,10 +10,36 @@ import { LoadError, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import { FilterInput, Select } from "../../components/Field";
 import { auditTone } from "../../lib/audit";
+import { formatDateTime } from "../../lib/format";
 import { Dot } from "../app/cockpit";
 import { SettingsPage } from "./Frame";
+import { DataTable, type Column } from "@/fog-ui/fog/data-table";
 
 const PAGE = 200;
+
+const COLUMNS: Column<AuditEntry>[] = [
+  {
+    key: "at",
+    header: "When",
+    className: "whitespace-nowrap font-mono text-hint text-ink-muted",
+    cell: (e) => <span title={e.detail || undefined}>{formatDateTime(e.at)}</span>,
+  },
+  { key: "actor", header: "Who", className: "whitespace-nowrap text-ink", cell: (e) => e.actor },
+  {
+    key: "action",
+    header: "What",
+    cell: (e) => {
+      const tone = auditTone(e.action);
+      return (
+        <span className="flex items-center gap-2" title={e.detail || undefined}>
+          <Dot tone={tone === "warn" ? "warn" : tone === "ok" ? "ok" : "off"} />
+          <span className="font-mono text-hint text-ink">{e.action}</span>
+          {e.subject && <span className="min-w-0 truncate text-ink-muted">{e.subject}</span>}
+        </span>
+      );
+    },
+  },
+];
 
 export default function Activity() {
   const audit = useInfiniteQuery({
@@ -54,41 +80,17 @@ export default function Activity() {
         {audit.isPending && <Loading label="Loading activity…" />}
         {audit.isError && <LoadError label="Couldn't load the activity log." error={audit.error} onRetry={() => audit.refetch()} />}
         {audit.data && (
-          <div className="overflow-x-auto rounded-lg border border-veil-edge bg-veil">
-            <table className="w-full text-left text-cell">
-              <thead>
-                <tr className="caps-label border-b border-hair-strong">
-                  <th className="px-4 py-2.5 font-medium">When</th>
-                  <th className="px-3 py-2.5 font-medium">Who</th>
-                  <th className="px-4 py-2.5 font-medium">What</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((e) => {
-                  const tone = auditTone(e.action);
-                  return (
-                    <tr key={e.id} className="border-b border-divider last:border-0" title={e.detail || undefined}>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-hint text-ink-muted">{new Date(e.at).toLocaleString()}</td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-ink">{e.actor}</td>
-                      <td className="px-4 py-2.5">
-                        <span className="flex items-center gap-2">
-                          <Dot tone={tone === "warn" ? "warn" : tone === "ok" ? "ok" : "off"} />
-                          <span className="font-mono text-hint text-ink">{e.action}</span>
-                          {e.subject && <span className="min-w-0 truncate text-ink-muted">{e.subject}</span>}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {rows.length === 0 && (
-                  <tr>
-                    <td colSpan={3} className="px-4 py-4 text-ink-muted">
-                      {entries.length === 0 ? "No activity yet." : "Nothing loaded matches — clear the filters, or show older entries."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+          <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
+            <DataTable
+              caption="Activity log"
+              columns={COLUMNS}
+              rows={rows}
+              rowKey={(e) => String(e.id)}
+              filtered={rows.length < entries.length || Boolean(needle) || Boolean(who)}
+              empty="No activity yet."
+              noMatch="Nothing loaded matches — clear the filters, or show older entries."
+              tableClassName="text-cell"
+            />
           </div>
         )}
         {audit.hasNextPage && (

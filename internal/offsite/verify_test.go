@@ -71,6 +71,29 @@ func TestVerifyStampsCopiesAndCatchesRot(t *testing.T) {
 	if st := offsiteStateOf(h.st, store.OffsiteKindApp, strconv.FormatInt(ids["hub/20260827-010314"], 10)); st != "verified" {
 		t.Fatalf("state: %q", st)
 	}
+	// Landed and verified: the local store may keep these apps' history
+	// shorter, giving up only backups the bucket holds and keeps. An app
+	// with nothing offsite may not.
+	hubList := []store.Backup{{ID: ids["hub/20260827-010314"]}, {ID: ids["hub/20260826-010314"]}, {ID: 999999}}
+	cover, ok := h.m.AppCover("hub", hubList)
+	if !ok {
+		t.Fatal("verified offsite copies not reported healthy")
+	}
+	if !cover.Held[ids["hub/20260827-010314"]] || !cover.Held[ids["hub/20260826-010314"]] {
+		t.Fatalf("stored, kept copies not reported held: %v", cover.Held)
+	}
+	if cover.Held[999999] {
+		t.Fatal("a backup never copied offsite reported held")
+	}
+	if p := ReadPolicy(h.st); cover.Recent != p.Recent || cover.Monthly != p.Monthly {
+		t.Fatalf("cover reports retention %d/%d, policy is %+v", cover.Recent, cover.Monthly, p)
+	}
+	if _, ok := h.m.AppCover("paperless", nil); !ok {
+		t.Fatal("paperless's verified copy not reported healthy")
+	}
+	if _, ok := h.m.AppCover("nope", nil); ok {
+		t.Fatal("an app with no offsite copy reported healthy")
+	}
 	// Not due again for a week.
 	tested = nil
 	if err := h.m.verifyTarget(ctx, target); err != nil || len(tested) != 0 {

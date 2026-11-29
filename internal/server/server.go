@@ -7,22 +7,22 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"gitea.lan/matthew/fog/internal/appevents"
-	"gitea.lan/matthew/fog/internal/catalog"
 	"log/slog"
 	"net"
 	"net/http"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/appevents"
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/auth"
 	"gitea.lan/matthew/fog/internal/backup"
-	"gitea.lan/matthew/fog/internal/chat"
-	"gitea.lan/matthew/fog/internal/compute"
+	"gitea.lan/matthew/fog/internal/catalog"
 	"gitea.lan/matthew/fog/internal/config"
+	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/dnssync"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/fed"
@@ -31,10 +31,12 @@ import (
 	"gitea.lan/matthew/fog/internal/filesfed"
 	"gitea.lan/matthew/fog/internal/flare"
 	"gitea.lan/matthew/fog/internal/glass"
+	"gitea.lan/matthew/fog/internal/homedns"
 	"gitea.lan/matthew/fog/internal/integrations"
 	"gitea.lan/matthew/fog/internal/issues"
 	"gitea.lan/matthew/fog/internal/janitor"
 	"gitea.lan/matthew/fog/internal/logring"
+	"gitea.lan/matthew/fog/internal/maintenance"
 	"gitea.lan/matthew/fog/internal/mcpserver"
 	"gitea.lan/matthew/fog/internal/metrics"
 	"gitea.lan/matthew/fog/internal/nas"
@@ -42,6 +44,7 @@ import (
 	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/pg"
 	"gitea.lan/matthew/fog/internal/proxy"
+	"gitea.lan/matthew/fog/internal/push"
 	"gitea.lan/matthew/fog/internal/selfupdate"
 	"gitea.lan/matthew/fog/internal/signin"
 	"gitea.lan/matthew/fog/internal/signing"
@@ -57,7 +60,12 @@ import (
 )
 
 type Server struct {
-	cfg       config.Config
+	cfg config.Config
+	// mechanic runs the Maintenance page's cases.
+	mechanic *maintenance.Mechanic
+	// self is fog's own entry on the Maintenance page; nil without an
+	// app engine.
+	self      *maintenance.Self
 	store     *store.Store
 	vault     *vault.Vault
 	docker    *dockerx.Client
@@ -80,14 +88,14 @@ type Server struct {
 	diskSizer diskSizer
 	fed       *fed.Service
 	issues    *issues.Scanner
-	// compute is the machines that lend fog their hardware.
-	compute *compute.Service
 	// files is fog's own filesystem root (the Drive page); filesFed is
 	// Files across peers.
 	files    *files.Manager
 	filesFed *filesfed.Service
 	// offsite is the locker in the cloud: targets, sync, restore doors.
 	offsite *offsite.Manager
+	conn    *connectivity.Monitor
+	homeDNS *homedns.Server
 	// pgUpgrader moves the shared Postgres to a newer major; nil (tests)
 	// makes the Postgres surface report itself as not wired.
 	pgUpgrader *pg.Upgrader
@@ -95,12 +103,11 @@ type Server struct {
 	// signinLimitsState is sign-in's per-account and per-address buckets
 	// (signin_handlers_limits.go), built on first use.
 	signinLimitsState signinLimiters
-	// ceremonies holds in-flight WebAuthn challenges for people (passkeys);
-	// deviceNonces the possession challenges for binding a device session.
-	ceremonies   *people.Ceremonies
-	deviceNonces *people.Nonces
-	// chat is the sealed room server (internal/chat).
-	chat *chat.Service
+	// ceremonies holds in-flight WebAuthn challenges for people (passkeys).
+	ceremonies *people.Ceremonies
+	// push reaches a person where they asked to be reached (internal/push):
+	// fog's own account notices and any app's (/app/v1/notify).
+	push *push.Sender
 	// Flare: event processing and per-app ingest rate limiting.
 	flareProc    *flare.Processor
 	flareLimiter *auth.RateLimiter
@@ -124,10 +131,8 @@ type Server struct {
 	gateHosts ttlCache[map[string]int64]
 	// gateSchemeCache is the scheme the gate signs with (gate_handlers.go).
 	gateSchemeCache ttlCache[string]
-	// chatLimiter bounds each person's chat API calls; hookLimiter bounds
-	// each incoming webhook token.
-	chatLimiter *auth.RateLimiter
-	hookLimiter *auth.RateLimiter
+	// askLimiter bounds each person's questions of fog's sign-in pages.
+	askLimiter *auth.RateLimiter
 	// MCP: the tool server mounted at /mcp. Its rate limit, like WebDAV's
 	// and share links', is a stranger budget (signin_handlers_limits.go).
 	mcpHandler http.Handler
@@ -160,8 +165,12 @@ type Server struct {
 	filesNotify filesNotifier
 
 	// Cached answers for the polled parts of /api/system (status_cache.go).
-	dockerCache   dockerStatusCache
+	dockerCache   ttlCache[*dockerStatusView]
 	warningsCache ttlCache[[]string]
+	// dockerInstallInvalidated: the currently-Done install run has already
+	// had its one invalidate. The install status endpoint is polled, and
+	// invalidating on every poll would defeat the TTL forever after.
+	dockerInstallInvalidated atomic.Bool
 	// The home view's app statuses, polled by every open start page
 	// (app_home_handlers.go).
 	homeStatuses ttlCache[homeStatusesResult]
@@ -203,21 +212,22 @@ type Deps struct {
 	// Files is the files root manager; FilesFed is Files across peers.
 	Files    *files.Manager
 	FilesFed *filesfed.Service
-	// Chat is the sealed room server (NewChatService). main builds it
-	// itself so it can start the fog bot alongside.
-	Chat *chat.Service
+	// Push reaches a person where they asked to be reached (NewPushSender).
+	Push *push.Sender
 	// Offsite is the locker manager (main passes the one whose sync loop
 	// is running).
 	Offsite *offsite.Manager
+	// Connectivity is the Internet monitor; nil (tests) reads as online.
+	Connectivity *connectivity.Monitor
+	// HomeDNS is the household's DNS server; nil (tests) gets one over the
+	// same store that is never run.
+	HomeDNS *homedns.Server
 	// Events is the household event stream: the one fogd's own
 	// notifications publish into, so long-polling readers wake for those
 	// too.
 	Events *appevents.Bus
 	// Keys signs gate assertions and ID tokens (internal/signing).
 	Keys *signing.Keyring
-	// Compute is the machines that lend fog their hardware; nil (tests)
-	// makes /compute/v1 answer that it isn't available.
-	Compute *compute.Service
 }
 
 // Hooks are the server's ends of the callbacks other components make. New
@@ -235,8 +245,6 @@ type Hooks struct {
 	// another app's folders hear when its spec changes (wiring.go). It runs
 	// off the request, since it may revise other apps.
 	SpecChanged func(ctx context.Context, name string)
-	// DisplayName is chat.Notifier's NameFor: how a push names a sender.
-	DisplayName func(addr string) string
 }
 
 // Hooks returns the server's hooks, for main to install.
@@ -247,10 +255,6 @@ func (s *Server) Hooks() Hooks {
 		FilesChanged: s.notifyAppsFilesChanged,
 		SpecChanged: func(_ context.Context, name string) {
 			s.goSafe("wiring", func() { s.onSpecChanged(s.bgContext(), name) })
-		},
-		DisplayName: func(addr string) string {
-			name, _ := s.displayFor(addr)
-			return name
 		},
 	}
 }
@@ -289,11 +293,11 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		files:         deps.Files,
 		filesFed:      deps.FilesFed,
 		offsite:       deps.Offsite,
+		conn:          deps.Connectivity,
+		homeDNS:       deps.HomeDNS,
 		pgUpgrader:    deps.PGUpgrader,
-		compute:       deps.Compute,
 		limiter:       auth.NewRateLimiter(10, 15*time.Minute),
 		ceremonies:    people.NewCeremonies(),
-		deviceNonces:  people.NewNonces(),
 		connectNonces: ttlmap.New[string, []byte](connectNonceTTL, 0),
 		flareProc:     &flare.Processor{Store: st, Log: log, Forward: flareForward},
 		feedbackFwd:   deps.Feedback,
@@ -302,8 +306,7 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		// sends, low enough that a crash loop can't monopolize the store.
 		flareLimiter:  auth.NewRateLimiter(120, time.Minute),
 		appAPILimiter: auth.NewRateLimiter(120, time.Minute),
-		chatLimiter:   auth.NewRateLimiter(600, time.Minute),
-		hookLimiter:   auth.NewRateLimiter(60, time.Minute),
+		askLimiter:    auth.NewRateLimiter(600, time.Minute),
 		rebootFn:      rebootHost,
 		shutdownFn:    shutdownHost,
 		log:           log,
@@ -313,8 +316,8 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 	srv.diskSizer.docker = srv.dockerDiskUsage
 	srv.flareProc.Notify = srv.notify
 	srv.pushNotify = srv.notify
-	srv.chat = deps.Chat
-	srv.mcpHandler = mcpserver.New(mcpserver.Deps{
+	srv.push = deps.Push
+	mcpSrv := mcpserver.NewServer(mcpserver.Deps{
 		Store:   st,
 		Engine:  deps.Engine,
 		Docker:  deps.Docker,
@@ -322,18 +325,47 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		Updates: deps.Updates,
 		Metrics: deps.Metrics,
 		Files:   deps.Files,
-		Chat:    srv.chat,
 		Log:     log,
+	})
+	srv.mcpHandler = mcpserver.Handler(mcpSrv, log)
+	if deps.Engine != nil {
+		srv.self = &maintenance.Self{Store: st, Vault: deps.Vault, Builder: deps.Engine.Builder, Updater: deps.Updater,
+			Version: config.Version, DataDir: cfg.DataDir}
+		// A release must not replace a fogd that runs local patches: it would
+		// drop them. Fog's own Maintenance entry rebuilds them instead.
+		if deps.Updater != nil {
+			deps.Updater.LocalChanges = srv.self.LocalChanges
+		}
+	}
+	srv.mechanic = &maintenance.Mechanic{Store: st, Vault: deps.Vault, Engine: deps.Engine, FogMCP: mcpSrv,
+		Updates: deps.Updates, Self: srv.self, DataDir: cfg.DataDir, Log: log}
+	srv.mechanic.Devop = srv.newDevop()
+	srv.mechanic.Think = thinkLink{srv}
+	srv.mechanic.AskPeers = srv.askPeersForFixes
+	if deps.Issues != nil {
+		srv.mechanic.Sweep, srv.mechanic.LastSweep = deps.Issues.Sweep, deps.Issues.LastScan
+	}
+	srv.mechanic.Recover()
+	srv.flareProc.OnTransition = srv.mechanic.Noticed
+	// Both reach apps at their public names, which stop resolving when the
+	// Internet is down; this client then dials the proxy on this machine.
+	ownApps := signin.LocalFallbackClient(func() string {
+		domain, _ := st.GetSetting(store.SettingBaseDomain)
+		return domain
 	})
 	srv.scim = &signin.Provisioner{Store: st, Vault: deps.Vault, Log: log,
 		Instance: srv.fed.RequireInstanceID,
+		HTTP:     ownApps,
 	}
 	srv.logouts = &signin.Deliverer{
-		Store: st, Keys: srv.keys, Log: log,
+		Store: st, Keys: srv.keys, Log: log, HTTP: ownApps,
 		Issuer:   srv.issuer,
 		Instance: srv.fed.RequireInstanceID,
 		Notice:   st.CreateNotice,
 		Visit:    srv.sendVisitLogout,
+	}
+	if srv.homeDNS == nil {
+		srv.homeDNS = &homedns.Server{Store: st, DataDir: cfg.DataDir, Log: log}
 	}
 	srv.catalogs = newCatalogRegistry(srv)
 	srv.catalogWake = make(chan struct{}, 1)
@@ -353,46 +385,26 @@ func (s *Server) keeper() *dnssync.Keeper {
 
 // notify tells the operator: through the engine's notifier when one is
 // wired (tests construct servers without an engine; ingest still works,
-// the phone just stays quiet), and into #fog when the bot is up.
+// the phone just stays quiet).
 func (s *Server) notify(title, msg string, ok bool) {
 	if s.engine != nil && s.engine.Notify != nil {
 		s.engine.Notify(title, msg, ok)
 	}
-	s.notifyFogRoom(title, msg)
 }
 
-// notifyFogRoom mirrors an alert into #fog, when the bot is up.
-func (s *Server) notifyFogRoom(title, msg string) {
-	bot := s.chat.Bot()
-	if bot == nil {
-		return
-	}
-	if room, err := bot.FogRoom(); err == nil {
-		bot.SendAs(room.ID, "**"+title+"**\n"+msg, "flare")
-	}
-}
-
-// NewChatService builds the chat service over the shared store and the
-// federation identity. main calls it before New so the fog bot can be
-// started with the same instance.
-func NewChatService(cfg config.Config, st *store.Store, fedSvc *fed.Service, log *slog.Logger) *chat.Service {
-	svc := &chat.Service{
-		Store: st, Log: log, DataDir: cfg.DataDir, Bus: chat.NewBus(),
-		Instance:  fedSvc.RequireInstanceID,
-		Household: func() string { return householdNameOf(st) },
-	}
-	svc.Fed = chat.NewFederation(svc, fedSvc)
-	svc.OnAccepted = svc.Fed.OnAccepted
-	return svc
+// NewPushSender builds the sender that reaches a person where they asked to
+// be reached. ntfy sends to a person's own topic on the household's ntfy
+// server; nil leaves that channel off.
+func NewPushSender(st *store.Store, vlt *vault.Vault, ntfy func(topic, title, body string), log *slog.Logger) *push.Sender {
+	return &push.Sender{Store: st, Vault: vlt, Log: log, Ntfy: ntfy,
+		Household: func() string { return householdNameOf(st) }}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	// admin routes are the operator's; person routes any signed-in person's;
-	// chat routes a person's too, charged to their chat budget.
+	// admin routes are the operator's; person routes any signed-in person's.
 	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.requireAuth(h)) }
 	person := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.requirePerson(h)) }
-	chat := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.requirePerson(s.chatLimited(h))) }
 
 	// Unauthenticated: setup + login. Setup endpoints self-guard on whether
 	// an admin already exists.
@@ -405,8 +417,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	// Git-push webhooks: token-in-path auth, no session.
 	mux.HandleFunc("POST /hooks/{name}/{token}", s.handleWebhook)
-	// Chat webhooks: token-in-path, posted by the fog bot into one room.
-	mux.HandleFunc("POST /hooks/chat/{token}", s.handleChatHook)
 	// Flare error ingest: DSN-key auth, no session. Registered with and
 	// without the trailing slash — the Sentry spec says /envelope/ but not
 	// every SDK agrees with it.
@@ -414,25 +424,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /ingest/api/{app}/envelope/{$}", s.handleFlareIngest)
 	// Federation machine plane: signed-request auth, no session. Pair is the
 	// bootstrap (invite-secret + self-signed proof of key possession).
-	// Compute nodes: each machine's own surface, authenticated by its
-	// credential (the join by its one-time code; the installer and the
-	// builds it fetches are public).
-	mux.HandleFunc("POST /compute/v1/join", s.handleComputeJoin)
-	mux.HandleFunc("POST /compute/v1/poll", s.handleComputePoll)
-	mux.HandleFunc("GET /compute/v1/install.sh", s.handleComputeInstall)
-	mux.HandleFunc("GET /compute/v1/fog-node/{platform}", s.handleComputeBinary)
-	// An app's requests to the inference pool, by its FOG_API_TOKEN.
-	mux.HandleFunc(compute.InferencePath, s.handleInference)
-	// A machine's run reaching the app it works for: its input, its
-	// uploads, under the app's /fog/compute/ alone, by the run's token.
-	mux.Handle(compute.DataPath, s.compute.DataHandler(func(ctx context.Context, app *store.App) (string, error) {
-		ep := s.resolveApps(ctx, []store.App{*app})[0]
-		return ep.Base, ep.Err
-	}))
-
 	mux.HandleFunc("POST /fed/v1/pair", s.handleFedPair)
 	mux.HandleFunc("POST /fed/v1/heartbeat", s.handleFedHeartbeat)
 	mux.HandleFunc("POST /fed/v1/flare/envelope", s.handleFedFlareEnvelope)
+	mux.HandleFunc("POST /fed/v1/fixes", s.handleFedFixes)
 	mux.HandleFunc("POST /fed/v1/feedback", s.handleFedFeedback)
 	mux.HandleFunc("POST /fed/v1/connect", s.handleFedConnect)
 	// Visitors (visit_handlers.go): fog-to-fog sign-in over the pairing.
@@ -454,35 +449,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /fed/v1/files/shares/{id}/contributions/{uid}", s.handleFedContributionAbort)
 	mux.HandleFunc("DELETE /fed/v1/files/shares/{id}/contributions", s.handleFedContributionWithdraw)
 	mux.HandleFunc("GET /fed/v1/files/contributions/{origin}/{share}/blob/{path...}", s.handleFedContributionBlob)
-	// Chat across households (chat_fed_handlers.go): key material, the hub's
-	// room plane for followers, and what the hub pushes back.
-	mux.HandleFunc("GET /fed/v1/chat/people/{handle}/keys", s.handleFedChatPersonKeys)
-	mux.HandleFunc("POST /fed/v1/chat/rooms/{id}/submit", s.handleFedChatSubmit)
-	mux.HandleFunc("GET /fed/v1/chat/rooms/{id}", s.handleFedChatRoom)
-	mux.HandleFunc("GET /fed/v1/chat/rooms/{id}/events", s.handleFedChatEvents)
-	mux.HandleFunc("GET /fed/v1/chat/rooms/{id}/groupinfo", s.handleFedChatGroupInfo)
-	mux.HandleFunc("POST /fed/v1/chat/rooms/{id}/groupinfo", s.handleFedChatPutGroupInfo)
-	mux.HandleFunc("GET /fed/v1/chat/rooms/{id}/blob/{sha}", s.handleFedChatBlob)
-	mux.HandleFunc("POST /fed/v1/chat/rooms/{id}/blobs", s.handleFedChatPutBlob)
-	mux.HandleFunc("POST /fed/v1/chat/rooms/{id}/adopt", s.handleFedChatAdopt)
-	mux.HandleFunc("POST /fed/v1/chat/rooms/{id}/update", s.handleFedChatUpdate)
-	mux.HandleFunc("GET /fed/v1/chat/rooms/{id}/blobs", s.handleFedChatBlobList)
-	mux.HandleFunc("POST /fed/v1/chat/notify", s.handleFedChatNotify)
-	mux.HandleFunc("POST /fed/v1/chat/departures", s.handleFedChatDepartures)
-	mux.HandleFunc("POST /fed/v1/chat/ephemeral", s.handleFedChatEphemeral)
 	// App-facing surface: bearer FOG_API_TOKEN, no session. How managed apps
 	// see the paired households and connect to their apps (connect_handlers.go).
 	mux.HandleFunc("GET /app/v1/connect/peers", s.handleAppConnectPeers)
 	mux.HandleFunc("GET /app/v1/connect/reachability", s.handleAppConnectReachability)
 	mux.HandleFunc("POST /app/v1/connect/grants", s.handleAppConnect)
 	mux.HandleFunc("GET /app/v1/files/mounts", s.handleAppFilesMounts)
-	mux.HandleFunc("GET /app/v1/chat/rooms", s.handleAppChatRooms)
-	mux.HandleFunc("POST /app/v1/chat/rooms/{id}/messages", s.handleAppChatPost)
 	// The household event stream and app-to-app connections
 	// (app_events_handlers.go, docs/events-contract.md).
 	mux.HandleFunc("POST /app/v1/events", s.handleAppEventsPublish)
 	mux.HandleFunc("GET /app/v1/events", s.handleAppEventsRead)
 	mux.HandleFunc("GET /app/v1/connections", s.handleAppConnections)
+	// An app notifying a person, where they asked to be reached
+	// (app_notify_handlers.go, docs/notify-contract.md).
+	mux.HandleFunc("POST /app/v1/notify", s.handleAppNotify)
 	// The home view: what a start page shows of this server, for an app
 	// granted "home" in its uses (app_home_handlers.go, docs/home-view.md).
 	mux.HandleFunc("GET /app/v1/home", s.handleAppHome)
@@ -541,7 +521,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /app/v1/signin", s.handleAppSigninProof)
 	mux.HandleFunc("GET /app/v1/gate", s.handleAppGate)
 	// Confirming it's you: a fresh proof on the session already held.
-	person("GET /api/people/lookup", s.handlePersonLookup)
 	person("POST /api/people/reauth/password", s.handleReauthPassword)
 	person("POST /api/people/reauth/passkey/begin", s.handleReauthPasskeyBegin)
 	person("POST /api/people/reauth/passkey/finish", s.handleReauthPasskeyFinish)
@@ -549,7 +528,7 @@ func (s *Server) Handler() http.Handler {
 	// limited, separate from the operator's login.
 	mux.HandleFunc("GET /api/join/{secret}", s.handleJoinPreview)
 	mux.HandleFunc("POST /api/join/{secret}", s.handleJoin)
-	// The member client and the chat SDK know this name; both logins are
+	// The member client knows this name; both logins are
 	// one handler now, so the older path keeps working unchanged.
 	mux.HandleFunc("POST /api/people/login", s.handleLogin)
 	mux.HandleFunc("POST /api/people/login/passkey/begin", s.handlePasskeyLoginBegin)
@@ -557,56 +536,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/people/logout", s.handleLogout)
 	// A signed-in person (member or operator) managing their own self.
 	person("GET /api/people/me", s.handlePersonMe)
+	// Whether the Internet can be reached: for every signed-in person, so
+	// a member's home page can say why an app's name will not open.
+	person("GET /api/connectivity", s.handleConnectivity)
 	person("POST /api/people/me/password", s.handleSetOwnPassword)
 	person("POST /api/people/me/passkeys/begin", s.handlePasskeyRegisterBegin)
 	person("POST /api/people/me/passkeys/finish", s.handlePasskeyRegisterFinish)
 	person("DELETE /api/people/me/credentials/{id}", s.handleDeleteOwnCredential)
-	// The person's cryptographic self (chatme_handlers.go): identity key,
-	// devices, key packages, backup, and the household directory.
-	chat("GET /api/chat/me", s.handleChatMe)
-	chat("PUT /api/chat/me/identity", s.handleSetIdentity)
-	chat("POST /api/chat/me/devices", s.handleRegisterDevice)
-	chat("POST /api/chat/me/devices/{id}/attest", s.handleAttestDevice)
-	chat("PATCH /api/chat/me/devices/{id}", s.handleRenameDevice)
-	chat("DELETE /api/chat/me/devices/{id}", s.handleRevokeDevice)
-	chat("POST /api/chat/me/devices/{id}/keypackages", s.handlePublishKeyPackages)
-	chat("GET /api/chat/me/devices/{id}/challenge", s.handleDeviceChallenge)
-	chat("POST /api/chat/me/devices/{id}/session", s.handleDeviceSession)
-	chat("PUT /api/chat/me/backup", s.handlePutBackup)
-	chat("GET /api/chat/me/backup", s.handleGetBackup)
-	chat("DELETE /api/chat/me/backup", s.handleDeletePersonBackup)
-	chat("GET /api/chat/people", s.handleChatPeople)
-	chat("GET /api/chat/people/{handle}/keys", s.handleChatPersonKeys)
-	chat("GET /api/chat/keys", s.handleChatKeysByAddr)
-	// Rooms and the ciphertext log (chat_handlers.go, chat_ws.go).
-	chat("GET /api/chat/rooms", s.handleChatRooms)
-	chat("POST /api/chat/rooms", s.handleChatCreateRoom)
-	chat("GET /api/chat/rooms/{id}", s.handleChatRoom)
-	chat("PATCH /api/chat/rooms/{id}", s.handleChatUpdateRoom)
-	chat("GET /api/chat/rooms/{id}/events", s.handleChatEvents)
-	chat("POST /api/chat/rooms/{id}/events", s.handleChatSubmit)
-	chat("GET /api/chat/rooms/{id}/groupinfo", s.handleChatGroupInfo)
-	chat("PUT /api/chat/rooms/{id}/groupinfo", s.handleChatPutGroupInfo)
-	chat("POST /api/chat/rooms/{id}/read", s.handleChatRead)
-	chat("POST /api/chat/rooms/{id}/typing", s.handleChatTyping)
-	chat("GET /api/chat/invites", s.handleChatInvites)
-	chat("POST /api/chat/invites/{id}/accept", s.handleChatAcceptInvite)
-	chat("POST /api/chat/blobs", s.handleChatPutBlob)
-	chat("GET /api/chat/blobs/{sha}", s.handleChatGetBlob)
-	chat("GET /api/chat/stream", s.handleChatStream)
-	// Preferences, push, previews, webhooks (chat_parity_handlers.go).
-	chat("GET /api/chat/me/prefs", s.handleChatPrefs)
-	chat("GET /api/chat/me/sessions", s.handleChatSessions)
-	chat("DELETE /api/chat/me/sessions/{id}", s.handleChatRevokeSession)
-	chat("PUT /api/chat/me/prefs", s.handleChatPutPrefs)
-	chat("GET /api/chat/push/vapid", s.handleChatVAPID)
-	chat("POST /api/chat/me/devices/{id}/push", s.handleChatPushSubscribe)
-	chat("DELETE /api/chat/me/devices/{id}/push", s.handleChatPushUnsubscribe)
-	chat("GET /api/chat/preview", s.handleChatPreview)
-	chat("POST /api/chat/rooms/{id}/migrate", s.handleChatMigrate)
-	chat("GET /api/chat/rooms/{id}/webhooks", s.handleChatWebhooks)
-	chat("POST /api/chat/rooms/{id}/webhooks", s.handleChatCreateWebhook)
-	chat("DELETE /api/chat/rooms/{id}/webhooks/{hook}", s.handleChatDeleteWebhook)
+	// What the person may open from fog's own pages (shell_handlers.go,
+	// docs/shell-contract.md).
+	person("GET /api/shell", s.handleShell)
+	// How the person is notified (push_handlers.go): their browsers' Web
+	// Push subscriptions, their ntfy topic, their quiet hours.
+	person("GET /api/people/me/notifications", s.handleNotifyPrefs)
+	person("PUT /api/people/me/notifications", s.handlePutNotifyPrefs)
+	person("GET /api/push/vapid", s.handlePushVAPID)
+	person("PUT /api/push/subscription", s.handlePushSubscribe)
+	person("DELETE /api/push/subscription", s.handlePushUnsubscribe)
 	// MCP tool server: bearer MCP token, no session. How AI clients manage
 	// the box (see internal/mcpserver).
 	mux.Handle("/mcp", s.mcpAuthed(s.mcpHandler))
@@ -628,6 +574,39 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/settings/mcp-tokens", s.handleListMCPTokens)
 	admin("POST /api/settings/mcp-tokens", s.handleCreateMCPToken)
 	admin("DELETE /api/settings/mcp-tokens/{id}", s.handleDeleteMCPToken)
+	admin("GET /api/maintenance/provider", s.handleGetMaintenanceProvider)
+	admin("PUT /api/maintenance/provider", s.handlePutMaintenanceProvider)
+	admin("POST /api/maintenance/provider/think", s.handleConnectMechanicThink)
+	admin("DELETE /api/maintenance/provider/think", s.handleDisconnectMechanicThink)
+	admin("GET /api/maintenance/drift", s.handleDrift)
+	admin("POST /api/maintenance/fog/build", s.handleBuildFog)
+	admin("GET /api/maintenance/apps/{name}/drift", s.handleAppDrift)
+	admin("POST /api/maintenance/apps/{name}/refresh", s.handleRefreshDrift)
+	admin("POST /api/maintenance/apps/{name}/restack", s.handleRestack)
+	admin("PUT /api/maintenance/apps/{name}/detached", s.handleDetach)
+	admin("GET /api/maintenance/apps/{name}/upstream", s.handleGetContrib)
+	admin("PUT /api/maintenance/apps/{name}/upstream", s.handlePutContrib)
+	admin("POST /api/maintenance/apps/{name}/patches/{sha}/propose", s.handleProposeUpstream)
+	admin("GET /api/maintenance/apps/{name}/commits/{sha}", s.handleShowCommit)
+	admin("POST /api/maintenance/apps/{name}/patches", s.handleAddPatch)
+	admin("DELETE /api/maintenance/apps/{name}/patches/{sha}", s.handleDropPatch)
+	admin("PUT /api/maintenance/apps/{name}/patches/{sha}/status", s.handlePatchStatus)
+	admin("GET /api/maintenance/apps/{name}/patches/{sha}/patch", s.handleFormatPatch)
+	admin("GET /api/maintenance/cases", s.handleListCases)
+	admin("POST /api/maintenance/cases", s.handleOpenCase)
+	admin("GET /api/maintenance/cases/{id}", s.handleGetCase)
+	admin("POST /api/maintenance/cases/{id}/messages", s.handleCaseMessage)
+	admin("POST /api/maintenance/cases/{id}/close", s.handleCloseCase)
+	admin("POST /api/maintenance/cases/{id}/reopen", s.handleReopenCase)
+	admin("POST /api/maintenance/cases/{id}/plan", s.handleMakePlan)
+	admin("POST /api/maintenance/cases/{id}/approve", s.handleApprovePlan)
+	admin("POST /api/maintenance/cases/{id}/revert", s.handleRevertConfig)
+	admin("POST /api/maintenance/cases/{id}/keep", s.handleKeepConfig)
+	admin("GET /api/maintenance/handoffs", s.handleListHandoffs)
+	admin("POST /api/maintenance/handoffs", s.handleHandOff)
+	admin("DELETE /api/maintenance/handoffs/{id}", s.handleTakeBack)
+	admin("GET /api/maintenance/settings", s.handleGetMaintenanceSettings)
+	admin("PUT /api/maintenance/settings", s.handlePutMaintenanceSettings)
 	admin("GET /api/audit", s.handleAudit)
 	// People administration (people_handlers.go): the operator only.
 	admin("GET /api/people", s.handleListPeople)
@@ -635,28 +614,20 @@ func (s *Server) Handler() http.Handler {
 	admin("DELETE /api/people/invites/{id}", s.handleDeletePersonInvite)
 	admin("PATCH /api/people/{id}", s.handleUpdatePerson)
 	admin("DELETE /api/people/{id}", s.handleDeletePerson)
-	admin("POST /api/people/{id}/reset-identity", s.handleResetPersonIdentity)
 	admin("GET /api/people/{id}/sessions", s.handleAdminPersonSessions)
 	admin("POST /api/people/{id}/signout", s.handleAdminPersonSignout)
 	admin("POST /api/people/{id}/password", s.handleSetPersonPassword)
 	admin("POST /api/system/docker/install", s.handleDockerInstallStart)
 	admin("GET /api/system/docker/install", s.handleDockerInstallStatus)
 
-	// Settings › Compute.
-	admin("GET /api/compute", s.handleComputeOverview)
-	admin("GET /api/compute/activity", s.handleComputeActivity)
-	admin("POST /api/compute/codes", s.handleComputeCode)
-	admin("PATCH /api/compute/nodes/{id}", s.handleComputeNodeUpdate)
-	admin("DELETE /api/compute/nodes/{id}", s.handleComputeNodeRemove)
-	admin("POST /api/compute/nodes/{id}/update", s.handleComputeNodeRetryUpdate)
-	admin("PUT /api/compute/grants", s.handleComputeGrant)
-
 	// App store catalog.
 	admin("GET /api/catalog", s.handleCatalog)
 	admin("POST /api/catalog/sync", s.handleCatalogSync)
-	// Artwork is shown wherever an app's icon is (the home view too), so
-	// any signed-in person may fetch it.
-	person("GET /api/catalog/assets/{catalog}/{id}/{file}", s.handleCatalogAsset)
+	// Artwork is shown wherever an app's icon is, so it is served without
+	// auth: the home view promises its icon paths are (docs/home-view.md),
+	// and a start page fetches them from its server, with no person's
+	// session. Only an entry's artwork files are served, sandboxed.
+	mux.HandleFunc("GET /api/catalog/assets/{catalog}/{id}/{file}", s.handleCatalogAsset)
 	admin("GET /api/capacity", s.handleCapacity)
 	admin("GET /api/system/dependencies", s.handleDependencies)
 
@@ -685,6 +656,7 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/apps/{name}/deploy/cancel", s.handleCancelDeploy)
 	admin("GET /api/apps/{name}/exec", s.handleAppExec)
 	admin("GET /api/apps/{name}/export", s.handleExportApp)
+	admin("POST /api/apps/{name}/manifest", s.handleManifestMerge)
 	admin("POST /api/apps/import-compose", s.handleImportCompose)
 	admin("POST /api/apps/import", s.handleImportManifest)
 	admin("GET /api/apps/{name}/review", s.handleAppReview)
@@ -707,6 +679,7 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/notify/test", s.handleNotifyTest)
 	admin("POST /api/apps/{name}/update", s.handleApplyUpdate)
 	admin("GET /api/apps/{name}/versions", s.handleAppVersions)
+	admin("GET /api/apps/{name}/deploys/{id}", s.handleAppDeploy)
 	admin("POST /api/apps/{name}/rollback", s.handleAppRollback)
 	admin("POST /api/apps/{name}/update-policy", s.handleAppUpdatePolicy)
 	admin("GET /api/system/recovery-kit", s.handleRecoveryKit)
@@ -818,6 +791,7 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/errors/{id}/resolve", s.handleResolveErrorGroupGlobal)
 	admin("POST /api/errors/{id}/ignore", s.handleIgnoreErrorGroupGlobal)
 	admin("POST /api/errors/{id}/unresolve", s.handleUnresolveErrorGroupGlobal)
+	admin("POST /api/errors/{id}/viewed", s.handleViewed(s.store.MarkErrorGroupViewed))
 	// Federation control plane: identity, invites, joins, peer capabilities.
 	admin("GET /api/federation", s.handleGetFederation)
 	admin("GET /api/federation/ledger", s.handleFederationLedger)
@@ -842,16 +816,20 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/feedback/{id}/status", s.handleSetFeedbackStatus)
 	admin("DELETE /api/feedback/{id}", s.handleDeleteFeedback)
 	admin("POST /api/notices/{id}/dismiss", s.handleDismissNotice)
+	admin("POST /api/notices/{id}/viewed", s.handleViewed(s.store.MarkNoticeViewed))
 
 	// Issues: the configuration scanner's findings.
 	admin("GET /api/issues", s.handleListIssues)
 	admin("GET /api/issues/summary", s.handleIssuesSummary)
 	admin("POST /api/issues/{id}/ack", s.handleAckIssue)
 	admin("POST /api/issues/{id}/unack", s.handleUnackIssue)
+	admin("POST /api/issues/{id}/viewed", s.handleViewed(s.store.MarkIssueViewed))
 	admin("POST /api/issues/scan", s.handleIssuesScan)
 	admin("GET /api/system/self-update", s.handleSelfUpdateCheck)
 	admin("POST /api/system/self-update", s.handleSelfUpdateApply)
 	admin("POST /api/system/self-update/ignore", s.handleIgnoreUpdate)
+	admin("GET /api/system/self-update/queue", s.handleSelfUpdateQueue)
+	admin("DELETE /api/system/self-update/queue", s.handleSelfUpdateUnqueue)
 
 	// Domain & HTTPS wizard.
 	admin("GET /api/domain/status", s.handleDomainStatus)
@@ -867,6 +845,14 @@ func (s *Server) Handler() http.Handler {
 	// The beacon is opened from a phone on cellular data, before any login
 	// — its only secret is the token in the path.
 	mux.HandleFunc("GET /api/reach/beacon/{token}", s.handleReachBeacon)
+
+	// The household's DNS server (internal/homedns).
+	admin("GET /api/dns", s.handleDNSGet)
+	admin("PUT /api/dns", s.handleDNSPut)
+	admin("POST /api/dns/refresh", s.handleDNSRefresh)
+	admin("GET /api/dns/queries", s.handleDNSQueries)
+	admin("POST /api/dns/lookup", s.handleDNSLookup)
+	admin("POST /api/dns/import/adguard", s.handleDNSImportAdGuard)
 
 	// Cloudflare Tunnel.
 	admin("GET /api/tunnel", s.handleTunnelStatus)
@@ -898,10 +884,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Glass's transaction goes directly around the mux, which is what names
 	// it: the mux writes the matched pattern on the request it is handed.
-	// Refusals on /fed/v1 are signed on the way out (fed_handlers.go).
+	// Refusals on /fed/v1 are signed on the way out (fed_transport.go).
 	// Security headers (CSP, framing, nosniff) wrap everything, outermost, so
 	// even protect's own refusals carry them (internal/spa/headers.go).
-	return spa.SecurityHeaders(s.protectRoutes(mux, s.signFedRefusals(glass.Middleware(mux))))
+	return spa.SecurityHeaders(s.protectRoutes(mux, s.fedPlane(glass.Middleware(mux))))
 }
 
 // protect applies cross-cutting middleware: panic recovery, request logging,

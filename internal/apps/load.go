@@ -100,3 +100,32 @@ func WithSpecs(st *store.Store) ([]AppWithSpec, error) {
 	}
 	return out, nil
 }
+
+// WithRunningSpecs lists every app, in ListApps order, each with the spec
+// of the revision it runs — what its containers were made from — where
+// WithSpecs gives the newest saved one. The two differ whenever a revision
+// has been saved and not deployed, and anything that acts on the containers
+// (stopping what mounts a folder, what uses the database) has to ask about
+// the running one: the saved revision may have dropped the very volume the
+// container still holds. Spec is nil for an app never deployed, or whose
+// running revision doesn't parse.
+func WithRunningSpecs(st *store.Store) ([]AppWithSpec, error) {
+	list, err := st.ListApps()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := st.CurrentRevisionSpecs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AppWithSpec, len(list))
+	for i, a := range list {
+		out[i] = AppWithSpec{App: a}
+		if specJSON, ok := raw[a.ID]; ok {
+			if spec, err := ParseSpec(specJSON); err == nil {
+				out[i].Spec = spec
+			}
+		}
+	}
+	return out, nil
+}

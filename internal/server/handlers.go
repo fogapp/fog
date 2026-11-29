@@ -20,9 +20,11 @@ import (
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/catalog"
 	"gitea.lan/matthew/fog/internal/config"
+	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/files"
 	"gitea.lan/matthew/fog/internal/flare"
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/notify"
 	"gitea.lan/matthew/fog/internal/offsite"
 	"gitea.lan/matthew/fog/internal/people"
@@ -93,7 +95,7 @@ func conflict(w http.ResponseWriter, msg string) {
 // itself: a missing row is a 404, a duplicate a 409, and everything else a
 // 500 that lands in the request's log line. A request the handler finds
 // wrong is answered with badRequest where it is found. Package-specific
-// mappers (filesError, chatError, …) stay where a domain has its own
+// mappers (filesError, …) stay where a domain has its own
 // sentinels.
 func writeError(w http.ResponseWriter, err error) {
 	switch {
@@ -346,27 +348,37 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	hostname, _ := os.Hostname()
 
 	sys := systemStatus{
-		Arch:      runtime.GOARCH,
-		DataDir:   s.cfg.DataDir,
-		Docker:    s.dockerStatus(ctx),
-		Hostname:  hostname,
-		OS:        runtime.GOOS,
-		StartedAt: s.startedAt.UTC().Format(time.RFC3339),
-		Version:   config.Version,
-		Warnings:  s.cachedWarnings(),
+		Arch:         runtime.GOARCH,
+		Connectivity: s.conn.Status(),
+		DataDir:      s.cfg.DataDir,
+		Docker:       s.dockerStatus(ctx),
+		Hostname:     hostname,
+		OS:           runtime.GOOS,
+		StartedAt:    s.startedAt.UTC().Format(time.RFC3339),
+		Version:      config.Version,
+		Warnings:     s.cachedWarnings(),
 	}
-	if total, free, err := diskUsage(s.cfg.DataDir); err == nil {
+	if total, free, err := fsx.DiskSpace(s.cfg.DataDir); err == nil {
 		sys.Disk = &systemDisk{FreeBytes: free, TotalBytes: total}
 	}
 	writeJSON(w, http.StatusOK, sys)
+}
+
+// handleConnectivity answers the Internet monitor's state alone — the one
+// part of /api/system a household member's pages need.
+func (s *Server) handleConnectivity(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.conn.Status())
 }
 
 // systemStatus is /api/system: the host fog runs on, polled by the
 // dashboard and the footer. Its fields are in alphabetical order, as they
 // came out when this was built as a map.
 type systemStatus struct {
-	Arch    string `json:"arch"`
-	DataDir string `json:"dataDir"`
+	Arch string `json:"arch"`
+	// Connectivity is whether the Internet can be reached, and since when
+	// it could not (internal/connectivity).
+	Connectivity connectivity.Status `json:"connectivity"`
+	DataDir      string              `json:"dataDir"`
 	// Disk is the filesystem holding the data directory, absent when it
 	// can't be read.
 	Disk      *systemDisk      `json:"disk,omitempty"`
@@ -403,7 +415,9 @@ const (
 )
 
 func (s *Server) dockerStatus(ctx context.Context) dockerStatusView {
-	return *s.dockerCache.get(ctx, dockerStatusTTL, s.probeDocker)
+	// Detached from the request: see ttlCache.
+	ctx = context.WithoutCancel(ctx)
+	return *s.dockerCache.get(dockerStatusTTL, func() *dockerStatusView { return s.probeDocker(ctx) })
 }
 
 // probeDocker is three Docker round-trips, each bounded only by the
@@ -437,28 +451,17 @@ func (s *Server) cachedWarnings() []string {
 // missing write access where self-update swaps the binary).
 func (s *Server) environmentWarnings() []string {
 	warnings := []string{}
-	if !dirWritable(s.cfg.DataDir) {
+	if fsx.CanWrite(s.cfg.DataDir) != nil {
 		warnings = append(warnings, "Fog's data directory ("+s.cfg.DataDir+") is not writable — nothing can be saved or deployed.")
 	}
 	if exe, err := os.Executable(); err == nil {
-		if dir := filepath.Dir(exe); !dirWritable(dir) {
+		if dir := filepath.Dir(exe); fsx.CanWrite(dir) != nil {
 			warnings = append(warnings,
 				"Self-update can't write next to the fogd binary — "+dir+" is read-only for the service. "+
 					"Fix: printf '[Service]\\nReadWritePaths="+dir+"\\n' | sudo tee /etc/systemd/system/fogd.service.d/override.conf && sudo systemctl daemon-reload && sudo systemctl restart fogd")
 		}
 	}
 	return warnings
-}
-
-func dirWritable(dir string) bool {
-	f, err := os.CreateTemp(dir, ".fog-writecheck-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	f.Close()
-	os.Remove(name)
-	return true
 }
 
 func (s *Server) handleDockerInstallStart(w http.ResponseWriter, r *http.Request) {
@@ -472,14 +475,14 @@ func (s *Server) handleDockerInstallStart(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// A new run arms the once-per-run invalidation below for its completion.
-	s.dockerCache.installInvalidated.Store(false)
+	s.dockerInstallInvalidated.Store(false)
 	s.audit(r, "docker.install.start", "", nil)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
 func (s *Server) handleDockerInstallStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.installer.Status()
-	if st.Done && !s.dockerCache.installInvalidated.Swap(true) {
+	if st.Done && !s.dockerInstallInvalidated.Swap(true) {
 		// The install just changed the answer /api/system caches; drop it so
 		// the dashboard stops saying "Docker isn't available" the moment it
 		// becomes available, rather than up to a TTL later. Once per run, not
@@ -510,6 +513,9 @@ var editableSettings = map[string]func(string) bool{
 	// Pushes for errors peers relay: "" | "on" | "off"; empty means on.
 	flare.SettingPeerPush:   func(v string) bool { return v == "" || v == "on" || v == "off" },
 	notify.SettingNtfyTopic: func(v string) bool { return v == "" || notify.ValidTopic(v) }, // letters, digits, - and _ (ntfy's grammar), at most 64
+	// The hosts probed to tell whether the Internet is up: host:port pairs
+	// separated by commas; empty means the three fog already contacts.
+	connectivity.SettingAnchors: func(v string) bool { _, ok := connectivity.ParseAnchors(v); return ok && len(v) <= 500 },
 	backup.SettingBackupRetention: func(v string) bool {
 		if v == "" {
 			return true
@@ -535,9 +541,9 @@ var editableSettings = map[string]func(string) bool{
 	// The kit protects the vault master key — a weak passphrase defeats it.
 	backup.SettingRecoveryKitPassphrase: func(v string) bool { return backup.CheckKitPassphrase(v) == nil },
 	// Offsite retention tiers: counts of backups, not days.
-	offsite.SettingKeepRecent:  offsite.ValidPolicySetting(offsite.SettingKeepRecent),  // newest N backups kept in the locker; "" = 30
-	offsite.SettingKeepMonthly: offsite.ValidPolicySetting(offsite.SettingKeepMonthly), // first-of-month kept for M months; "" = 6
-	offsite.SettingKeepYearly:  offsite.ValidPolicySetting(offsite.SettingKeepYearly),  // first-of-year kept for Y years; "" = 3
+	offsite.SettingKeepRecent:  offsite.ValidPolicySetting(offsite.SettingKeepRecent),  // newest N backups kept in the locker; "" = 14
+	offsite.SettingKeepMonthly: offsite.ValidPolicySetting(offsite.SettingKeepMonthly), // first-of-month kept for M months; "" = 3
+	offsite.SettingKeepYearly:  offsite.ValidPolicySetting(offsite.SettingKeepYearly),  // first-of-year kept for Y years; "" = 1
 	// Shape only; the full check (writable, not one of fog's trees, share
 	// mounted, current root empty) runs in handlePutSettings before storing.
 	files.SettingRoot:        files.ValidRootSetting,                                            // "" = <data dir>/files
@@ -601,6 +607,16 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// settingRefusals says why a value was refused, for the settings whose
+// check can: the rest answer "invalid value for <key>". Beside
+// editableSettings, not in it — tsgen reads that map's shape.
+var settingRefusals = map[string]func(v string) string{
+	selfupdate.SettingUpdateBaseURL: func(v string) string { return "update source: " + selfupdate.ValidateSource(v).Error() },
+	catalog.SettingSourceBase:       func(v string) string { return "app source: " + catalog.ValidBase(v).Error() },
+	catalog.SettingSourceOverrides:  func(v string) string { return "app source overrides: " + catalog.ValidOverrides(v).Error() },
+	catalog.SettingRemotes:          func(v string) string { return "catalogs: " + catalog.ValidRemotes(v).Error() },
+}
+
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var req map[string]string
 	if !readJSON(w, r, &req) {
@@ -613,20 +629,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !validate(strings.TrimSpace(v)) {
-			if k == selfupdate.SettingUpdateBaseURL {
-				badRequest(w, "update source: "+selfupdate.ValidateSource(v).Error())
-				return
-			}
-			if k == catalog.SettingSourceBase {
-				badRequest(w, "app source: "+catalog.ValidBase(strings.TrimSpace(v)).Error())
-				return
-			}
-			if k == catalog.SettingSourceOverrides {
-				badRequest(w, "app source overrides: "+catalog.ValidOverrides(strings.TrimSpace(v)).Error())
-				return
-			}
-			if k == catalog.SettingRemotes {
-				badRequest(w, "catalogs: "+catalog.ValidRemotes(strings.TrimSpace(v)).Error())
+			if why, ok := settingRefusals[k]; ok {
+				badRequest(w, why(strings.TrimSpace(v)))
 				return
 			}
 			badRequest(w, "invalid value for "+k)
@@ -651,6 +655,10 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	rootChanged := false
 	passChanged := false
 	oldSource := selfupdate.EffectiveSource(s.store)
+	// The passphrase first, on its own (it is sealed, not a settings row);
+	// then every plain setting as one write, so a save that fails part way
+	// leaves none of them changed.
+	plain := map[string]string{}
 	for k, v := range req {
 		v := strings.TrimSpace(v)
 		if k == files.SettingRoot {
@@ -674,10 +682,13 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if err := s.store.SetSetting(k, v); err != nil {
-			writeError(w, err)
-			return
-		}
+		plain[k] = v
+	}
+	if err := s.store.SetSettings(plain); err != nil {
+		writeError(w, err)
+		return
+	}
+	for k := range plain {
 		s.auditAs(actor, "settings.update", k, nil)
 		if proxySettings[k] {
 			touchProxy = true

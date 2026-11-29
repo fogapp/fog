@@ -18,6 +18,9 @@ type RepairAction struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 	Keeps string `json:"keeps"`
+	// Needs is what the repair depends on afterwards, said before anything
+	// is removed. Empty when the machine needs nothing but itself.
+	Needs string `json:"needs,omitempty"`
 }
 
 // The repair menu, safest first. Booted from the on-disk recovery partition
@@ -25,12 +28,17 @@ type RepairAction struct {
 // repair tool — on the attached display and at http://fog.local alike.
 // Every action states what it preserves; only what it names is touched.
 var RepairActions = []RepairAction{
-	{"fsck", "Check & repair filesystems",
-		"Everything — this only fixes filesystem bookkeeping after power loss."},
-	{"rebuild-docker", "Rebuild the app runtime",
-		"All app data and configuration. Container images are re-downloaded when apps start."},
-	{"reinstall-os", "Reinstall Fog's operating system",
-		"All app data, backups, and settings — only the OS partition is rewritten from the recovery copy."},
+	{ID: "fsck", Title: "Check & repair filesystems",
+		Keeps: "Everything — this only fixes filesystem bookkeeping after power loss."},
+	{ID: "rebuild-docker", Title: "Rebuild the app runtime",
+		Keeps: "All app data and configuration. Container images are re-downloaded when apps start.",
+		// The images are removed here and fetched again by the running
+		// system — including the proxy's and the database's, without which
+		// no app is reachable at all. Done with the Internet down, this
+		// turns apps that would not start into a house with no apps.
+		Needs: "The Internet, once the server restarts: every app's image, and those of Fog's own proxy and database, are downloaded or built again, and nothing opens until they are. If the Internet is down, wait for it before running this."},
+	{ID: "reinstall-os", Title: "Reinstall Fog's operating system",
+		Keeps: "All app data, backups, and settings — only the OS partition is rewritten from the recovery copy."},
 }
 
 // Repairer performs repair actions. RealExecutor implements it against the

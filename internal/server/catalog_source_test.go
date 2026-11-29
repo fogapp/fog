@@ -139,7 +139,7 @@ func TestCatalogList(t *testing.T) {
 	}
 }
 
-// Artwork comes from the catalog it shipped with, sandboxed, and nothing
+// Artwork comes from the catalog it shipped with, sandboxed, to anyone, and nothing
 // outside an entry's own folder is served.
 func TestCatalogAssets(t *testing.T) {
 	t.Parallel()
@@ -160,7 +160,12 @@ func TestCatalogAssets(t *testing.T) {
 			t.Errorf("%s: %d", p, w.Code)
 		}
 	}
-	if w := do(t, h, "GET", "/api/catalog/assets/fog-catalog/immich/logo.svg", ""); w.Code != http.StatusUnauthorized {
+	// The home view hands these paths to apps, which fetch them with no
+	// person's session (docs/home-view.md).
+	if w := do(t, h, "GET", "/api/catalog/assets/fog-catalog/immich/logo.svg", ""); w.Code != http.StatusOK {
 		t.Errorf("signed out: %d", w.Code)
+	}
+	if w := do(t, h, "GET", "/api/catalog/assets/fog-catalog/immich/app.yaml", ""); w.Code != http.StatusNotFound {
+		t.Errorf("signed out, not artwork: %d", w.Code)
 	}
 }

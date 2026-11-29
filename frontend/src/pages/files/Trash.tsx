@@ -11,16 +11,15 @@ import Button from "../../components/Button";
 import FileIcon from "../../components/FileIcon";
 import PageHeader from "../../components/PageHeader";
 import { categoryOf } from "../../lib/fileKinds";
-import { formatBytes, timeAgo } from "../../lib/format";
+import { formatBytes, timeAgo, formatDateTime } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { filesTrashKey, useFilesActions } from "../../lib/useFilesActions";
-import Toast, { type ToastState } from "./Toast";
+import { notify } from "../../lib/toast";
 import { displayName, FileName } from "../../lib/displayName";
 
 export default function Trash() {
   const trash = useQuery({ queryKey: filesTrashKey, queryFn: () => get<{ items: TrashItem[] }>("/api/files/trash") });
   const act = useFilesActions();
-  const [toast, setToast] = useState<ToastState | null>(null);
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const items = trash.data?.items;
@@ -31,9 +30,9 @@ export default function Trash() {
     setBusy(key);
     try {
       await fn();
-      setToast({ message: ok });
+      notify({ message: ok });
     } catch (e) {
-      setToast({ message: errorText(e, "That did not work"), tone: "error" });
+      notify({ message: errorText(e, "That did not work"), tone: "error" });
     } finally {
       setBusy(null);
     }
@@ -87,7 +86,7 @@ export default function Trash() {
                   {dir || "/"}
                 </Link>
                 <span className="text-right tabular-nums text-ink-muted">{formatBytes(it.size)}</span>
-                <span className="text-ink-muted" title={new Date(it.trashedAt).toLocaleString()}>{timeAgo(it.trashedAt)}</span>
+                <span className="text-ink-muted" title={formatDateTime(it.trashedAt)}>{timeAgo(it.trashedAt)}</span>
                 <span className="flex gap-1">
                   <Button size="sm" disabled={busy !== null} onClick={() => run(it.id, async () => { await act.putBack([it.id]); }, `Restored ${displayName(it.name)}`)}>
                     Put back
@@ -101,7 +100,6 @@ export default function Trash() {
           })}
         </div>
       )}
-      <Toast toast={toast} onDone={() => setToast(null)} />
     </div>
   );
 }

@@ -163,3 +163,51 @@ func TestErrorLifecycleActions(t *testing.T) {
 		}
 	}
 }
+
+// An error's detail says when Investigate sends it to Devop: only with a
+// Devop running, and only for an app built from a repository.
+func TestErrorDetailSaysWhenDevopTakesIt(t *testing.T) {
+	t.Parallel()
+
+	srv, h := newTestServer(t)
+	cookie := setup(t, h)
+	appID, key := flareApp(t, srv, "manor")
+	gid := seedError(t, srv, h, appID, key)
+	takes := func() bool {
+		t.Helper()
+		w := do(t, h, "GET", fmt.Sprintf("/api/apps/manor/errors/%d", gid), "", withCookie(cookie))
+		var detail struct {
+			Devop bool `json:"devop"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &detail)
+		return detail.Devop
+	}
+	running := func(name, sourceType string) {
+		t.Helper()
+		app, err := srv.store.AppByName(name)
+		if err != nil {
+			if app, err = srv.store.CreateApp(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rev, err := srv.store.CreateRevision(app.ID, fmt.Sprintf(`{"source":{"type":%q,"repo":"https://gitea.example/home/%s.git"}}`, sourceType, name), "test", "op")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.store.SetAppCurrentRev(app.ID, rev.Rev)
+		srv.store.SetAppDesiredState(app.ID, "running")
+	}
+
+	running("manor", "git")
+	if takes() {
+		t.Fatal("Devop takes it, and there is no Devop")
+	}
+	running("devop", "git")
+	if !takes() {
+		t.Fatal("a git app's error isn't Devop's with Devop running")
+	}
+	running("manor", "image")
+	if takes() {
+		t.Fatal("Devop takes an image's error")
+	}
+}

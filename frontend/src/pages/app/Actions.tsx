@@ -13,16 +13,19 @@ import {
   type AppDetail as AppDetailT, type AppStatus, type UpdateCheckResponse,
 } from "../../api";
 import { Spinner, errorText } from "../../components/Async";
+import { Hint } from "@/fog-ui/fog/hint";
 import Button from "../../components/Button";
 import { copyText } from "../../components/CopyButton";
 import Modal from "../../components/Modal";
+import StarButton from "../../components/StarButton";
 import StateBadge from "../../components/StateBadge";
 import Subheader, { Note } from "../../components/Subheader";
 import type { TabItem } from "../../components/Tabs";
 import { paths } from "../../lib/paths";
 import type { DeployWait } from "../../lib/useAppData";
-import { appCheckVerdict, toneClass, type Verdict } from "../../lib/updates";
+import { appCheckVerdict, type Verdict } from "../../lib/updates";
 import { useSnapshotsBeforeUpdate } from "../../lib/backupPolicy";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 export type AppModal = "update" | "rollback" | "uninstall" | "more" | "share" | null;
 
@@ -44,8 +47,19 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
   awaitDeploy: () => Promise<DeployWait>;
 }) {
   const navigate = useNavigate();
-  const [error, setError] = useState("");
-  const [verdict, setVerdict] = useState<Verdict | null>(null);
+  const err = useErrorLine();
+  // The last check's verdict, with the app it was about and whether it
+  // found an update. The page is reused from app to app, so a verdict is
+  // shown only for its own app, and only while the live status still
+  // agrees with it — an "Update available" outlives neither a move to
+  // another app nor the update itself.
+  const [verdict, setVerdict] = useState<{ app: string; available: boolean; verdict: Verdict } | null>(null);
+  const [forApp, setForApp] = useState(name);
+  if (forApp !== name) {
+    setForApp(name);
+    setVerdict(null);
+    err.clear();
+  }
   // Which version change is in flight, if any. Update and rollback are the
   // same operation pointed in opposite directions — both replace what is
   // running underneath this page — so they share one piece of state and one
@@ -62,25 +76,24 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
 
   const action = useMutation({
     mutationFn: (a: string) => post(`/api/apps/${name}/actions`, { action: a }),
-    onSuccess: () => {
-      setError("");
-      return onAction();
-    },
-    onError: (e) => setError(errorText(e, "Action failed")),
+    onMutate: err.clear,
+    onSuccess: () => onAction(),
+    onError: err.fail("Action failed"),
   });
   // The check asks about this app and reports what came back. It waits for
   // the refreshed status too, so the verdict and the update pill can never
   // disagree — a 200 alone isn't grounds for saying "up to date".
   const check = useMutation({
     mutationFn: () => post<UpdateCheckResponse>(`/api/updates/check?app=${encodeURIComponent(name)}`),
+    onMutate: err.clear,
     onSuccess: async (res) => {
-      setError("");
       await onAction();
-      setVerdict(appCheckVerdict(res.results[0]));
+      const r = res.results[0];
+      setVerdict({ app: name, available: !!r?.updateAvailable, verdict: appCheckVerdict(r) });
     },
     onError: (e) => {
       setVerdict(null);
-      setError(errorText(e, "Update check failed"));
+      err.set(errorText(e, "Update check failed"));
     },
   });
   // A delete that keeps the data stops when the app can't confirm revoking
@@ -93,7 +106,7 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
     mutationFn: (v: { data: boolean; keepUnrevoked?: boolean }) =>
       del(`/api/apps/${name}?data=${v.data ? "1" : "0"}${v.keepUnrevoked ? "&keepUnrevoked=1" : ""}`),
     onMutate: () => {
-      setError("");
+      err.clear();
       setRevokeFailed("");
     },
     onSuccess: () => navigate(paths.home),
@@ -102,7 +115,7 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
         setRevokeFailed(e.message);
         return;
       }
-      setError(errorText(e, "Delete failed"));
+      err.set(errorText(e, "Delete failed"));
     },
   });
 
@@ -123,12 +136,12 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
 
   async function changeVersion(kind: "update" | "rollback", start: () => Promise<unknown>) {
     setVersionOp(kind);
-    setError("");
+    err.clear();
     try {
       await start();
     } catch (e) {
       if (gone.current) return;
-      setError(errorText(e, kind === "rollback" ? "The rollback didn't start" : "The update didn't start"));
+      err.set(errorText(e, kind === "rollback" ? "The rollback didn't start" : "The update didn't start"));
       setVersionOp("");
       return;
     }
@@ -138,7 +151,7 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
     if (gone.current) return;
     setVersionOp("");
     if (outcome === "timeout") {
-      setError(`The ${kind} is still running after 15 minutes — check the deploy log under History.`);
+      err.set(`The ${kind} is still running after 15 minutes — check the deploy log under History.`);
     }
   }
 
@@ -164,11 +177,14 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
     updating,
     check: () => check.mutate(),
     checking: check.isPending,
-    verdict: check.isPending ? null : verdict,
+    verdict: check.isPending || !verdict || verdict.app !== name
+      || (statusKnown && !!status?.updateAvailable !== verdict.available)
+      ? null
+      : verdict.verdict,
     remove: (data: boolean, keepUnrevoked = false) => remove.mutate({ data, keepUnrevoked }),
     removing: remove.isPending,
     revokeFailed,
-    error,
+    error: err.error,
   };
 }
 
@@ -180,7 +196,8 @@ export type AppActions = ReturnType<typeof useAppActions>;
 // restart (or start), more. The verbs are icons because the row is
 // compact and the footer legend already spells the keys; every one carries
 // its name as a title and label.
-export function AppSubheader({ openURL, status, statusKnown, statusError, actions, onMore, stale, items }: {
+export function AppSubheader({ name, openURL, status, statusKnown, statusError, actions, onMore, stale, items }: {
+  name: string;
   openURL: string | null;
   status?: AppStatus;
   statusKnown: boolean;
@@ -210,8 +227,8 @@ export function AppSubheader({ openURL, status, statusKnown, statusError, action
               {busyLabel}
             </span>
           )}
-          {actions.verdict && <span className={`text-hint ${toneClass[actions.verdict.tone]}`}>{actions.verdict.text}</span>}
           <StateBadge status={shown} known={statusKnown} error={statusError} />
+          <StarButton app={name} />
           {openURL && (
             <a href={openURL} target="_blank" rel="noreferrer" className="font-mono text-hint text-ink-muted hover:text-ink">
               {openURL.replace(/^https?:\/\//, "")}
@@ -223,20 +240,20 @@ export function AppSubheader({ openURL, status, statusKnown, statusError, action
               label="Open app"
               href={openURL ?? undefined}
               disabled={!openURL}
-              title={openURL ? "Open app" : statusKnown ? "No web address, or the app isn't running" : "Waiting for the app's state"}
+              tooltip={openURL ? "Open app" : statusKnown ? "No web address, or the app isn't running" : "Waiting for the app's state"}
               tone="accent"
             >
               <OpenGlyph />
             </IconButton>
             <IconButton
               label={restartable ? "Restart" : "Start"}
-              title={`${restartable ? "Restart" : "Start"} · R`}
+              tooltip={`${restartable ? "Restart" : "Start"} · R`}
               onClick={() => actions.act(restartable ? "restart" : "start")}
               disabled={!actions.ready || (restartable && !actions.running)}
             >
               {actions.acting ? <Spinner size="h-3.5 w-3.5" tone="border-fog-300" /> : restartable ? <RestartGlyph /> : <PlayGlyph />}
             </IconButton>
-            <IconButton label="More" title="More…" onClick={onMore} align="end" edge="end">
+            <IconButton label="More" tooltip="More…" onClick={onMore} align="end" edge="end">
               <MoreGlyph />
             </IconButton>
           </span>
@@ -254,19 +271,20 @@ export function AppSubheader({ openURL, status, statusKnown, statusError, action
 
 // One cell of the segmented group. A link when it opens somewhere, a button
 // otherwise; disabled cells stay in the row so the group never changes
-// shape as the app changes state. The tooltip is fog's own — a quiet veil
-// under the cell on hover or focus — rather than the browser's title, which
-// arrives late and looks like someone else's.
-export function IconButton({ label, title, onClick, href, disabled, tone, align = "center", edge, children }: {
+// shape as the app changes state. Its hint (fog-ui's, on hover or focus)
+// says what it does, or why it can't: a disabled cell is aria-disabled
+// rather than disabled, so it still takes the pointer and the keyboard
+// and can say why.
+export function IconButton({ label, tooltip, onClick, href, disabled, tone, align = "center", edge, children }: {
   label: string;
-  title?: string;
+  /** The hint: the label by default; shorter words, or why the cell is off. */
+  tooltip?: string;
   onClick?: () => void;
   href?: string;
   disabled?: boolean;
   tone?: "accent";
   align?: "center" | "end";
-  // The end cells round with the group's corners; the group cannot clip
-  // them itself without clipping the tooltips too.
+  // The end cells round with the group's corners.
   edge?: "start" | "end" | "both";
   children: ReactNode;
 }) {
@@ -279,28 +297,18 @@ export function IconButton({ label, title, onClick, href, disabled, tone, align 
         ? "text-accent hover:bg-accent/10"
         : "text-ink-muted hover:bg-hover hover:text-ink"
   }`;
-  const control =
-    href && !disabled ? (
-      <a href={href} target="_blank" rel="noreferrer" aria-label={label} className={cls}>
-        {children}
-      </a>
-    ) : (
-      <button type="button" aria-label={label} onClick={onClick} disabled={disabled} className={cls}>
-        {children}
-      </button>
-    );
   return (
-    <span className="group relative inline-flex">
-      {control}
-      <span
-        role="tooltip"
-        className={`pointer-events-none absolute top-full z-20 mt-1.5 whitespace-nowrap rounded-md border border-veil-edge bg-fog-900 px-2 py-1 text-xs text-ink opacity-0 shadow-lg shadow-black/40 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100 ${
-          align === "end" ? "right-0" : "left-1/2 -translate-x-1/2"
-        }`}
-      >
-        {title ?? label}
-      </span>
-    </span>
+    <Hint text={tooltip ?? label} side="bottom" align={align}>
+      {href && !disabled ? (
+        <a href={href} target="_blank" rel="noreferrer" aria-label={label} className={cls}>
+          {children}
+        </a>
+      ) : (
+        <button type="button" aria-label={label} aria-disabled={disabled || undefined} onClick={disabled ? undefined : onClick} className={cls}>
+          {children}
+        </button>
+      )}
+    </Hint>
   );
 }
 
@@ -312,7 +320,7 @@ function CopyIcon({ text }: { text: string | null }) {
   return (
     <IconButton
       label="Copy address"
-      title={state === "ok" ? "Copied" : state === "fail" ? "Copy failed" : "Copy address"}
+      tooltip={state === "ok" ? "Copied" : state === "fail" ? "Copy failed" : "Copy address"}
       disabled={!text}
       edge="start"
       onClick={async () => {

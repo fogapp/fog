@@ -183,7 +183,7 @@ func (s *Server) handleAppConnect(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	respBody, err := s.fed.SignedPostVerified(ctx, peer, "/fed/v1/connect", "application/json", body)
+	respBody, err := s.fed.SignedPost(ctx, peer, "/fed/v1/connect", "application/json", body)
 	attrs := connectAttrs{app: target, from: app.Name}
 	if err != nil {
 		s.connectOutcome(r.Context(), "app:"+app.Name, "connect.request", peer.Name, attrs, err.Error())
@@ -504,14 +504,10 @@ func (s *Server) appPublicURL(app *store.App) string {
 		return ""
 	}
 	spec, err := apps.LatestSpec(s.store, app.ID)
-	if err != nil || len(spec.Routes) == 0 {
+	if err != nil {
 		return ""
 	}
-	host := apps.RouteHost(app.Name, spec.Routes[0], domain)
-	if host == "" {
-		return ""
-	}
-	return "https://" + host
+	return apps.PublicURL(app.Name, spec, domain)
 }
 
 // containsFold reports whether list holds v, ignoring case: app names and

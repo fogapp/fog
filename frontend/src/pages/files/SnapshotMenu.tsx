@@ -4,15 +4,24 @@
 // "Snapshot now" for the impatient, and a pointer at the policy when
 // backups are off.
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { get, post, type FileSnapshot, type OffsiteFilesResponse, type OffsiteFilesSnapshot } from "../../api";
 import { Spinner } from "../../components/Async";
+import { useConfirm } from "../../components/ConfirmDialog";
 import { formatBytes, timeAgo } from "../../lib/format";
 import { paths } from "../../lib/paths";
-import { useDismissable } from "../../lib/useDismissable";
 import { useSnapshots } from "../../lib/useFiles";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/fog-ui/ui/dropdown-menu";
 
 export default function SnapshotMenu({
   at,
@@ -26,8 +35,7 @@ export default function SnapshotMenu({
   className: string;
 }) {
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useDismissable(ref, open, () => setOpen(false));
+  const [ask, dialog] = useConfirm();
   const q = useSnapshots(open || at !== undefined);
   const list = q.data?.snapshots ?? [];
   const st = q.data?.status;
@@ -48,34 +56,28 @@ export default function SnapshotMenu({
     onError: (e) => setCloudNote(e instanceof Error ? e.message : "Restore failed to start"),
   });
 
+  // The small bordered buttons that sit at the end of a row.
+  const IN_ROW = "shrink-0 rounded border border-edge px-2 py-0.5 text-xs font-medium text-ink";
+
   return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        className={`${className} ${at ? "border-warn/30 text-warn" : ""}`}
-        title="Browse a snapshot"
-      >
-        ⏱ {current ? new Date(current.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "Today"} ▾
-      </button>
-      {open && (
-        <div role="menu" className="absolute left-0 top-full z-40 mt-1 w-80 rounded-lg border border-veil-edge bg-fog-900 py-1 text-xs shadow-2xl shadow-black/40">
-          <button
-            role="menuitem"
-            onClick={() => { onPick(null); setOpen(false); }}
-            className={`flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-fog-800 ${at ? "text-ink" : "font-semibold text-ink"}`}
-          >
-            <span>Today (live)</span>
-          </button>
-          <div className="my-1 border-t border-hair" />
+    <>
+      {/* Outside the menu, so answering it (which closes the menu) doesn't unmount it. */}
+      {dialog}
+      <DropdownMenu open={open} onOpenChange={setOpen}>
+        <DropdownMenuTrigger className={`${className} ${at ? "border-warn/30 text-warn" : ""}`} title="Browse a snapshot">
+          ⏱ {current ? new Date(current.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "Today"} ▾
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-80 text-xs">
+          <DropdownMenuItem onSelect={() => onPick(null)} className={`text-xs ${at ? "" : "font-semibold"}`}>
+            Today (live)
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
           {q.isPending ? (
-            <p className="flex items-center gap-2 px-3 py-2 text-ink-muted"><Spinner /> Reading snapshots…</p>
+            <p className="flex items-center gap-2 px-2 py-1.5 text-ink-muted"><Spinner /> Reading snapshots…</p>
           ) : q.isError ? (
-            <p className="px-3 py-2 text-warn">Could not read the snapshots.</p>
+            <p className="px-2 py-1.5 text-warn">Could not read the snapshots.</p>
           ) : list.length === 0 ? (
-            <p className="px-3 py-2 text-ink-muted">
+            <p className="px-2 py-1.5 text-ink-muted">
               {st?.enabled === false ? (
                 <>Drive backups are off. <Link to={paths.settings("storage/backups", "policy")} className="underline">Policy</Link></>
               ) : st?.hourUTC === null ? (
@@ -85,72 +87,71 @@ export default function SnapshotMenu({
               )}
             </p>
           ) : (
-            <ul className="max-h-72 overflow-y-auto">
+            <DropdownMenuGroup className="max-h-72 overflow-y-auto">
               {list.map((s) => (
-                <li key={s.id}>
-                  <button
-                    role="menuitem"
-                    onClick={() => { onPick(s); setOpen(false); }}
-                    className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left hover:bg-fog-800 ${s.id === at ? "font-semibold text-ink" : "text-ink"}`}
-                  >
-                    <span>
-                      {new Date(s.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-                      <span className="text-ink-muted"> · {timeAgo(s.createdAt)}</span>
-                    </span>
-                    <span className="shrink-0 text-ink-muted">
-                      {s.files.toLocaleString()} files · {formatBytes(s.bytes)}
-                      {s.mode === "mirror" ? " · mirror" : ""}
-                      {s.warnings > 0 ? ` · ${s.warnings} torn` : ""}
-                      {s.offsite === "stored" || s.offsite === "verified" ? <span title={s.offsite === "verified" ? "verified offsite" : "copied offsite"}> · ☁</span> : ""}
-                    </span>
-                  </button>
-                </li>
+                <DropdownMenuItem
+                  key={s.id}
+                  onSelect={() => onPick(s)}
+                  className={`justify-between gap-3 text-xs ${s.id === at ? "font-semibold" : ""}`}
+                >
+                  <span>
+                    {new Date(s.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                    <span className="text-ink-muted"> · {timeAgo(s.createdAt)}</span>
+                  </span>
+                  <span className="shrink-0 text-ink-muted">
+                    {s.files.toLocaleString()} files · {formatBytes(s.bytes)}
+                    {s.mode === "mirror" ? " · mirror" : ""}
+                    {s.warnings > 0 ? ` · ${s.warnings} torn` : ""}
+                    {s.offsite === "stored" || s.offsite === "verified" ? <span title={s.offsite === "verified" ? "verified offsite" : "copied offsite"}> · ☁</span> : ""}
+                  </span>
+                </DropdownMenuItem>
               ))}
-            </ul>
+            </DropdownMenuGroup>
           )}
           {cloudOnly.length > 0 && (
             <>
-              <div className="my-1 border-t border-hair" />
-              <p className="group-label px-3 pb-1 pt-1.5">In the locker only</p>
-              <ul className="max-h-40 overflow-y-auto">
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="group-label">In the locker only</DropdownMenuLabel>
+              <DropdownMenuGroup className="max-h-40 overflow-y-auto">
                 {cloudOnly.map((s) => (
-                  <li key={s.target + s.stamp} className="flex items-center justify-between gap-3 px-3 py-1.5 text-ink-muted">
+                  <div key={s.target + s.stamp} className="flex items-center justify-between gap-3 px-2 py-1.5 text-ink-muted">
                     <span>
                       ☁ {new Date(s.createdAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
                       <span className="text-ink-muted"> · {s.files.toLocaleString()} files · {formatBytes(s.bytes)} · {s.target}</span>
                     </span>
-                    <button
-                      role="menuitem"
+                    <DropdownMenuItem
                       disabled={restoreCloud.isPending}
-                      onClick={() => {
-                        if (confirm(`Restore every file from the ${s.target} copy of ${s.stamp} into Drive? Files that differ are overwritten; nothing is deleted.`)) {
-                          restoreCloud.mutate(s);
-                        }
+                      onSelect={async (e) => {
+                        e.preventDefault();
+                        const ok = await ask({
+                          title: `Restore everything from ${s.stamp}?`,
+                          body: `Every file in the ${s.target} copy comes back into Drive. Files that differ are overwritten; nothing is deleted.`,
+                          action: "Restore all",
+                          danger: true,
+                        });
+                        if (ok) restoreCloud.mutate(s);
                       }}
-                      className="shrink-0 rounded border border-edge px-2 py-0.5 font-medium text-ink hover:bg-fog-800 disabled:opacity-50"
+                      className={IN_ROW}
                     >
                       Restore all
-                    </button>
-                  </li>
+                    </DropdownMenuItem>
+                  </div>
                 ))}
-              </ul>
-              {cloudNote && <p className="px-3 py-1 text-ink-muted">{cloudNote}</p>}
+              </DropdownMenuGroup>
+              {cloudNote && <p className="px-2 py-1 text-ink-muted">{cloudNote}</p>}
             </>
           )}
-          <div className="my-1 border-t border-hair" />
-          <div className="flex items-center justify-between px-3 py-1.5">
-            <button
-              role="menuitem"
-              onClick={() => { onSnapshotNow(); setOpen(false); }}
-              disabled={!!st?.running || st?.enabled === false}
-              className="rounded border border-edge px-2 py-0.5 font-medium text-ink hover:bg-fog-800 disabled:opacity-50"
-            >
+          <DropdownMenuSeparator />
+          <div className="flex items-center justify-between px-2 py-1.5">
+            <DropdownMenuItem onSelect={onSnapshotNow} disabled={!!st?.running || st?.enabled === false} className={IN_ROW}>
               {st?.running ? "Snapshot running…" : "Snapshot now"}
-            </button>
-            <Link to={paths.settings("storage/backups")} className="text-ink-muted hover:text-ink">Backups ›</Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild className="px-1 py-0.5 text-xs text-ink-muted focus:text-ink">
+              <Link to={paths.settings("storage/backups")}>Backups ›</Link>
+            </DropdownMenuItem>
           </div>
-        </div>
-      )}
-    </div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
   );
 }

@@ -151,6 +151,7 @@ export function RepairHome({ agent, onReset }: { agent: AgentState | null; onRes
             <p className="text-sm font-medium text-ink">{a.title}</p>
             {REPAIR_HINTS[a.id] && <p className="mt-1 text-xs text-ink-muted">{REPAIR_HINTS[a.id]}</p>}
             <p className="mt-1 text-xs text-accent">Keeps: {a.keeps}</p>
+            {a.needs && <p className="mt-1 text-xs text-warn">Needs: {a.needs}</p>}
           </button>
         ))}
         {hasDisplay && (

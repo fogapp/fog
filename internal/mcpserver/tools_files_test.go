@@ -63,7 +63,7 @@ func newDriveHandler(t *testing.T, tok *store.MCPToken) (http.Handler, *files.Ma
 	if err := fm.Walk(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	inner := New(Deps{Store: st, Files: fm, Log: log})
+	inner := newHandler(Deps{Store: st, Files: fm, Log: log})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		inner.ServeHTTP(w, r.WithContext(WithToken(r.Context(), tok)))
 	}), fm

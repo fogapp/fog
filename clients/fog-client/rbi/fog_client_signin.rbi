@@ -74,6 +74,11 @@ module FogClient
 
       sig { returns(T.nilable(Time)) }
       def expires_at; end
+
+      # The subs this person had before their fog renewed its identity
+      # (fog_previous_sub), oldest first; never a visitor's.
+      sig { returns(T::Array[String]) }
+      def previous_subs; end
     end
 
     class Provider

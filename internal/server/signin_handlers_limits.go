@@ -80,10 +80,8 @@ type signinLimiters struct {
 	addressSuccess *auth.StrangerLimiter
 	sharedSuccess  *auth.RateLimiter
 	// sessionMint bounds how fast interactive sign-ins mint sessions for
-	// one person; deviceMint, how fast one browser session mints native
-	// device tokens (signin_handlers_device.go). Neither spends the other.
+	// one person.
 	sessionMint *auth.RateLimiter
-	deviceMint  *auth.RateLimiter
 	// Share-link passwords (signin_handlers_share.go): wrong ones per link
 	// and address, per address a day, per link a day; the operator's
 	// once-a-day alarm; right ones' grants.
@@ -124,13 +122,11 @@ var strangerBudgets = map[string]struct {
 }{
 	"setup-restore": {10, 15 * time.Minute},
 	"setup-claim":   {10, 15 * time.Minute},
-	"compute-join":  {10, 15 * time.Minute},
 	"fed-pair":      {10, 15 * time.Minute},
 	"oidc-client":   {120, time.Minute},
 	"userinfo":      {120, time.Minute},
 	"authorize":     {120, time.Minute},
 	"visit":         {120, time.Minute},
-	"chat-hook":     {120, time.Minute},
 	"mcp":           {120, time.Minute},
 	"share":         {120, time.Minute},
 	"dav":           {600, time.Minute},
@@ -223,7 +219,6 @@ func (s *Server) signinLimits() *signinLimiters {
 		l.addressSuccess.Known = s.householdAddr
 		l.sharedSuccess = auth.NewRateLimiter(addressSuccesses*sharedScale, failureWindow)
 		l.sessionMint = auth.NewRateLimiter(sessionMints, failureWindow)
-		l.deviceMint = auth.NewRateLimiter(deviceMints, failureWindow)
 		l.shareFailures = auth.NewStrangerLimiter(shareFailures, failureWindow)
 		l.shareStrikes = auth.NewStrangerLimiter(shareStrikes, shareDay)
 		l.shareAlarms = auth.NewRateLimiter(shareAlarm, shareDay)

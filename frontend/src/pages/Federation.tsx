@@ -22,10 +22,10 @@ import { LoadError, Loading } from "../components/Async";
 import Button from "../components/Button";
 import CopyButton from "../components/CopyButton";
 import Subheader, { Note } from "../components/Subheader";
-import { useTabParam } from "../components/Tabs";
+import { TabPanel, Tabs, useTabParam } from "../components/Tabs";
 import PeerShareComposer from "../components/files/PeerShareComposer";
 import { plural } from "../lib/format";
-import { FED_TABS, FED_TAB_LABELS, paths } from "../lib/paths";
+import { FED_TABS, FED_TAB_LABELS, paths, type FedTab } from "../lib/paths";
 import { GUTTER, Key, Pill } from "./app/cockpit";
 import { ActivityTab, ledgerTone } from "./federation/Activity";
 import { ConfigTab } from "./federation/Config";
@@ -129,18 +129,22 @@ export default function Federation() {
   const tabItems = FED_TABS.map((t) => ({
     id: t,
     label: FED_TAB_LABELS[t],
-    to: paths.federationView(t, selected ? { peer: String(selected) } : undefined),
     ...(t === "invites" && data.invites.length > 0 ? { count: data.invites.length } : {}),
     ...(t === "sharing" && offers.length > 0 ? { count: offers.length, hot: true } : {}),
     ...(t === "activity" && recentWarns > 0 ? { count: recentWarns, hot: true } : {}),
   }));
 
   return (
-    <div className="flex min-h-[calc(100vh-3.5rem)] flex-col">
+    <Tabs
+      value={tab}
+      // A tab switch is a step in history, as the links it replaced were;
+      // the selected peer comes along.
+      onChange={(t: FedTab) => navigate(paths.federationView(t, selected ? { peer: String(selected) } : undefined))}
+      className="flex min-h-[calc(100vh-3.5rem)] flex-col"
+    >
       <Subheader
         label="Connect views"
         items={tabItems}
-        active={tab}
         right={
           <>
             {unreachable > 0 && <Pill tone="warn">{plural(unreachable, "peer")} unreachable</Pill>}
@@ -174,7 +178,7 @@ export default function Federation() {
 
       {/* body */}
       <div className={`grid flex-1 ${showDetail ? "lg:grid-cols-[minmax(0,1fr)_340px]" : ""}`}>
-        <div className={`min-w-0 overflow-x-hidden ${GUTTER} py-[26px] pb-10`}>
+        <TabPanel value={tab} className={`min-w-0 overflow-x-hidden ${GUTTER} py-[26px] pb-10`}>
           {tab === "peers" && (
             <PeersTab info={data} facts={facts} selected={selected} onSelect={select} onSelf={openConfig} />
           )}
@@ -197,7 +201,7 @@ export default function Federation() {
             <ActivityTab entries={entries} loading={ledger.isLoading} error={ledger.error} onRetry={() => ledger.refetch()} />
           )}
           {tab === "config" && <ConfigTab info={data} />}
-        </div>
+        </TabPanel>
         {showDetail && current && (
           <PeerDetail
             facts={current}
@@ -234,6 +238,6 @@ export default function Federation() {
         <SubscriptionModal sub={subList.find((s) => s.id === modal.sub.id) ?? modal.sub}
           peer={peers.find((p) => p.id === modal.sub.peerId)} onClose={() => setModal(null)} />
       )}
-    </div>
+    </Tabs>
   );
 }

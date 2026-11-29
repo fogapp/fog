@@ -472,8 +472,8 @@ func (m *Manager) StartFilesRestore(targetName, stamp, to string) (jobs.Job, err
 		if err != nil {
 			return err
 		}
-		var snap FilesSnapshot
-		if err := r.Document(ctx, r.Layout.FilesSnapshot(stamp), &snap); err != nil {
+		var snap FilesSnapshot // its totals; RestoreFiles reads the list
+		if err := r.filesSnapshot(ctx, stamp, &snap, nil); err != nil {
 			return err
 		}
 		p.Set("starting", 0, snap.Bytes)

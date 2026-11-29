@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { post, postForm, type ArtifactPreview, type CatalogEntry } from "../../api";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatDateTime } from "../../lib/format";
 import { appsKey, useApps } from "../../lib/useApps";
 import AddressField from "../../components/AddressField";
 import AppIcon from "../../components/AppIcon";
@@ -350,7 +350,7 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
                   {artifact.app} artifact · {formatBytes(artifact.totalBytes)}
                 </p>
                 <p className="mt-1">
-                  {artifact.createdAt ? `Produced ${new Date(artifact.createdAt).toLocaleString()}` : "Produced (date unstated)"}
+                  {artifact.createdAt ? `Produced ${formatDateTime(artifact.createdAt)}` : "Produced (date unstated)"}
                   {artifact.gitSha && ` from ${artifact.gitSha.slice(0, 12)}`}
                 </p>
                 {artifact.excluded?.length > 0 && (

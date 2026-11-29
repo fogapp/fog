@@ -7,33 +7,49 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 
+	"gitea.lan/matthew/fog/internal/downstream"
 	"gitea.lan/matthew/fog/internal/execx"
 	"gitea.lan/matthew/fog/internal/signin"
 )
 
 type Builder struct {
 	DataDir string // builds live under <DataDir>/builds/<app>/
+	// Downstream holds the apps' local patches (internal/downstream). An
+	// app with patches builds its stack instead of the branch head; nil
+	// (tests, the catalog's registry) builds upstream as it is.
+	Downstream *downstream.Repos
 	// ensureBuilder stands in for the buildx builder check in tests.
 	ensureBuilder func(ctx context.Context, app string) error
 }
 
 func (b *Builder) appDir(app string) string { return filepath.Join(b.DataDir, "builds", app) }
 
+// CheckoutDir is the app's build checkout: upstream's history as the last
+// fetch brought it.
+func (b *Builder) CheckoutDir(app string) string { return filepath.Join(b.appDir(app), "repo") }
+
 // Remove deletes the app's build workspace — the checkout and the on-disk
-// copy of the deploy key. No-op for apps that never built.
-func (b *Builder) Remove(app string) error { return os.RemoveAll(b.appDir(app)) }
+// copy of the deploy key — and retires its downstream repository, whose
+// patches are kept aside rather than handed to a later app of the same
+// name. No-op for apps that never built.
+func (b *Builder) Remove(app string) error {
+	if err := b.Downstream.Retire(app); err != nil {
+		return err
+	}
+	return os.RemoveAll(b.appDir(app))
+}
 
 // GenerateDeployKey returns (privatePEM, publicOpenSSH). The private key is
 // stored in the vault as an app secret; the public half is pasted into
@@ -57,7 +73,49 @@ func GenerateDeployKey() (string, string, error) {
 // Fetch clones or updates the repo and checks out the branch head.
 // Returns the resolved commit sha.
 func (b *Builder) Fetch(ctx context.Context, app, repo, branch, deployKeyPEM string, log io.Writer) (string, error) {
-	return b.fetch(ctx, app, repo, branch, "", deployKeyPEM, log)
+	return b.fetch(ctx, app, repo, branch, "", deployKeyPEM, false, log)
+}
+
+// FetchLocal is Fetch and FetchCommit without the remote: the checkout fog
+// already has is put at commit, or with none at the branch head as of the
+// last fetch. It is what a deploy falls back to when the repository cannot
+// be reached (Unreachable), so a changed setting or a rollback still
+// applies with the Internet down. An app that was never fetched has
+// nothing to build from, and says so.
+func (b *Builder) FetchLocal(ctx context.Context, app, repo, branch, commit string, log io.Writer) (string, error) {
+	return b.fetch(ctx, app, repo, branch, commit, "", true, log)
+}
+
+// unreachableMarks are how git and ssh say the remote was never reached,
+// as opposed to reached and refused. Matched on git's own stderr: git is a
+// child process, and its exit code is 128 for all of these and for a wrong
+// key alike.
+var unreachableMarks = []string{
+	"could not resolve host", // git over https, and ssh ("Could not resolve hostname")
+	"temporary failure in name resolution",
+	"name or service not known",
+	"network is unreachable",
+	"no route to host",
+	"connection timed out",
+	"operation timed out",
+	"connection refused",
+	"failed to connect to",
+}
+
+// Unreachable reports whether a RemoteHead or LsRemote error says the
+// repository's host could not be reached at all — the Internet is down, or
+// the host is — rather than that it answered and refused.
+func Unreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, m := range unreachableMarks {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // FetchCommit brings the repo up to date the same way Fetch does, then
@@ -70,10 +128,10 @@ func (b *Builder) FetchCommit(ctx context.Context, app, repo, branch, commit, de
 	if commit == "" {
 		return "", fmt.Errorf("no commit given to check out")
 	}
-	return b.fetch(ctx, app, repo, branch, commit, deployKeyPEM, log)
+	return b.fetch(ctx, app, repo, branch, commit, deployKeyPEM, false, log)
 }
 
-func (b *Builder) fetch(ctx context.Context, app, repo, branch, commit, deployKeyPEM string, log io.Writer) (string, error) {
+func (b *Builder) fetch(ctx context.Context, app, repo, branch, commit, deployKeyPEM string, local bool, log io.Writer) (string, error) {
 	if branch == "" {
 		branch = "main"
 	}
@@ -127,13 +185,31 @@ func (b *Builder) fetch(ctx context.Context, app, repo, branch, commit, deployKe
 		return cmd.Run()
 	}
 
-	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); local {
+		if err != nil {
+			return "", fmt.Errorf("the repository can't be reached and %s has never been fetched, so there is no source to build from", app)
+		}
+		// The remote-tracking ref is the branch as the last fetch saw it.
+		if err := run([]string{"checkout", "--force", branch, "--"}, repoDir); err != nil {
+			return "", fmt.Errorf("git checkout failed")
+		}
+		if err := run([]string{"reset", "--hard", "origin/" + branch, "--"}, repoDir); err != nil {
+			return "", fmt.Errorf("git reset failed")
+		}
+	} else if err != nil {
 		// No .git means either a fresh workspace or the wreckage of a clone
 		// that died partway. Clear it either way: git refuses to clone into a
 		// non-empty directory, so leftovers would make every future attempt
 		// fail with "already exists and is not empty" — an app permanently
 		// stuck with no way out through the UI.
 		os.RemoveAll(repoDir)
+		// A full clone, deliberately: neither shallow nor blobless will do.
+		// A rollback checks out an old commit, Maintenance reads the history
+		// between commits, and the app's downstream repository fetches the
+		// whole of it from here — which git refuses from a partial clone
+		// (its upload-pack won't fetch missing objects lazily) and which a
+		// blobless one could only serve, like an old checkout, with the
+		// remote reachable. fog has to keep building offline.
 		fmt.Fprintf(log, "$ git clone --branch %s %s\n", branch, repo)
 		if err := run([]string{"clone", "--branch", branch, "--", repo, repoDir}, dir); err != nil {
 			os.RemoveAll(repoDir)
@@ -158,6 +234,10 @@ func (b *Builder) fetch(ctx context.Context, app, repo, branch, commit, deployKe
 		}
 	}
 
+	if err := b.overlay(ctx, app, repoDir, commit, run, log); err != nil {
+		return "", err
+	}
+
 	if commit != "" {
 		fmt.Fprintf(log, "$ git checkout --force %s\n", commit)
 		if err := run([]string{"checkout", "--force", commit, "--"}, repoDir); err != nil {
@@ -170,6 +250,81 @@ func (b *Builder) fetch(ctx context.Context, app, repo, branch, commit, deployKe
 		return "", fmt.Errorf("git rev-parse failed: %w", err)
 	}
 	return out, nil
+}
+
+// overlay lays the app's local patches over the upstream checkout: the
+// downstream repository learns what upstream has now, and an app with
+// patches checks out its stack instead of the branch head. A rollback
+// (commit set) only needs the stacks fog built before to be there to check
+// out.
+func (b *Builder) overlay(ctx context.Context, app, repoDir, commit string, run func([]string, string) error, log io.Writer) error {
+	d := b.Downstream.Get(app)
+	if d == nil {
+		return nil
+	}
+	defer b.Downstream.Lock(app)()
+	if err := d.FetchFrom(ctx, repoDir); err != nil {
+		return err
+	}
+	patched := d.Patched(ctx)
+	if !patched && commit == "" {
+		return nil
+	}
+	if err := run([]string{"fetch", "--quiet", "--no-tags", "--", d.Path(),
+		"+refs/heads/local:refs/fog/local", "+refs/fog/built/*:refs/fog/built/*"}, repoDir); err != nil {
+		return fmt.Errorf("fetching the app's local patches failed")
+	}
+	if commit != "" {
+		return nil
+	}
+	local := d.Local(ctx)
+	n := downstream.Count(ctx, d.Path(), d.Base(ctx), local)
+	fmt.Fprintf(log, "applying %d local patch%s on %.12s\n$ git checkout --force %.12s\n", n, plural(n, "", "es"), d.Base(ctx), local)
+	if err := run([]string{"checkout", "--force", local, "--"}, repoDir); err != nil {
+		return fmt.Errorf("checking out the app's local patches failed")
+	}
+	return d.MarkBuilt(ctx, local)
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// RefreshUpstream fetches the branch into the app's existing build
+// checkout without touching what is checked out, and tells the downstream
+// repository — the Maintenance page's "what's incoming" without a build.
+// An app that never built has no checkout to refresh.
+func (b *Builder) RefreshUpstream(ctx context.Context, app, repo, branch, deployKeyPEM string) error {
+	if branch == "" {
+		branch = "main"
+	}
+	if err := ValidateBranch(branch); err != nil {
+		return err
+	}
+	if err := validateRepoArg(repo); err != nil {
+		return err
+	}
+	repoDir := b.CheckoutDir(app)
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
+		return fmt.Errorf("%s has not been built yet", app)
+	}
+	env, err := b.sshEnv(app, deployKeyPEM)
+	if err != nil {
+		return err
+	}
+	cmd := execx.Command(ctx, "git", "-C", repoDir, "fetch", "--quiet", "--", "origin", branch)
+	cmd.Env = env
+	if _, err := execx.Run(cmd); err != nil {
+		return errors.New(redactRepo("fetching "+repo+" failed: "+err.Error(), repo))
+	}
+	if d := b.Downstream.Get(app); d != nil {
+		defer b.Downstream.Lock(app)()
+		return d.FetchFrom(ctx, repoDir)
+	}
+	return nil
 }
 
 // sshEnv prepares the git environment shared by Fetch and LsRemote: the
@@ -293,58 +448,64 @@ type RepoManifest struct {
 	// apps.DeclaredFrom gives it its shape, and fog records it at each
 	// deploy so the installed app keeps up with its repo.
 	Integrations map[string]any `yaml:"integrations"`
-	// Compute declares that the app hands work to fog's transcoders
-	// (docs/compute-contract.md). Recorded as JSON at each deploy.
-	Compute ComputeManifest `yaml:"compute"`
+	// Compute and InferenceRouter are blocks fog read while it had compute
+	// of its own. think has it now (an app connects think on its
+	// Integrations tab), and their contracts are no longer known: an app
+	// that still declares one is flagged, rather than quietly getting
+	// nothing.
+	Compute struct {
+		Contract string `yaml:"contract"`
+	} `yaml:"compute"`
+	InferenceRouter struct {
+		Contract string `yaml:"contract"`
+	} `yaml:"inferenceRouter"`
 	// Widgets declares that the app says what it has to show on a start page
 	// (docs/widgets-contract.md).
 	Widgets struct {
 		Contract string `yaml:"contract"` // "fog-widgets/1"
 	} `yaml:"widgets"`
-	// InferenceRouter declares that the app orders the machines for each
-	// inference request (docs/compute-contract.md).
-	InferenceRouter struct {
-		Contract string `yaml:"contract"` // "fog-inference-router/1"
-	} `yaml:"inferenceRouter"`
+	// Issues declares that the app says what is wrong with it
+	// (docs/issues-contract.md): fog asks, and files what it answers among
+	// its own issues.
+	Issues struct {
+		Contract string `yaml:"contract"` // "fog-issues/1"
+	} `yaml:"issues"`
+	// Extensions declares the app's extension seam (docs/maintenance.md): a
+	// directory of its repository it loads local additions from, which
+	// upstream leaves empty. A change made there never conflicts with an
+	// upstream release.
+	Extensions ExtensionsManifest `yaml:"extensions"`
+	// Shell declares the app's place in fog's own pages
+	// (docs/shell-contract.md): an entry, a count on it, an action on a
+	// person. Recorded as JSON at each deploy.
+	Shell ShellManifest `yaml:"shell"`
 }
 
-// ComputeManifest is fog.yaml's compute block.
-type ComputeManifest struct {
-	Contract string `yaml:"contract" json:"contract"` // "fog-compute/1"
-	Video    *struct {
-		Classes []string `yaml:"classes" json:"classes,omitempty"`
-		Blurb   string   `yaml:"blurb" json:"blurb,omitempty"`
-	} `yaml:"video" json:"video,omitempty"`
-	Inference *struct {
-		Blurb string `yaml:"blurb" json:"blurb,omitempty"`
-		// Locality "household" keeps the app's requests on machines whose
-		// model server is the machine itself.
-		Locality string `yaml:"locality" json:"locality,omitempty"`
-	} `yaml:"inference" json:"inference,omitempty"`
+// ExtensionsManifest is fog.yaml's extensions block.
+type ExtensionsManifest struct {
+	Contract string `yaml:"contract" json:"contract"` // "fog-extensions/1"
+	// Dir is the directory, relative to the repository root.
+	Dir string `yaml:"dir" json:"dir"`
+	// About says, for whoever writes an extension, how the app loads one.
+	About string `yaml:"about" json:"about,omitempty"`
 }
 
-// LocalityHousehold is the one locality a manifest can name.
-const LocalityHousehold = "household"
+// ExtensionsContract is what an app declares to take extensions.
+const ExtensionsContract = "fog-extensions/1"
 
-// UnknownLocality is a locality fog doesn't know, or "". fog holds such an app
-// to the household anyway; the deploy log says so.
-func (c ComputeManifest) UnknownLocality() string {
-	if c.Inference == nil || c.Inference.Locality == LocalityHousehold {
-		return ""
-	}
-	return c.Inference.Locality
+// Declared reports whether the block names the contract and a directory.
+func (x ExtensionsManifest) Declared() bool {
+	return strings.TrimSpace(x.Contract) == ExtensionsContract && x.DirPrefix() != ""
 }
 
-// JSON is the block as fog records it; "" when the app declares none.
-func (c ComputeManifest) JSON() string {
-	if strings.TrimSpace(c.Contract) == "" {
+// DirPrefix is the directory as a path prefix ("ext/"), "" when it is not
+// a plain relative directory.
+func (x ExtensionsManifest) DirPrefix() string {
+	d := strings.Trim(path.Clean("/"+strings.TrimSpace(x.Dir)), "/")
+	if d == "" || d == "." || strings.HasPrefix(d, ".git") {
 		return ""
 	}
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return ""
-	}
-	return string(raw)
+	return d + "/"
 }
 
 // KnownContracts is every fog contract fogd itself implements. A manifest that
@@ -352,22 +513,22 @@ func (c ComputeManifest) JSON() string {
 // a fogd newer than this one — either way the app won't get the behaviour it
 // asked for, so fog flags it rather than silently ignoring it.
 var KnownContracts = map[string]bool{
-	"fog-connect/1": true,
-	"fog-files/1":   true,
-	"fog-backup/1":  true,
-	"fog-backup/2":  true,
-	"fog-compute/1": true,
-	WidgetsContract: true,
-	RouterContract:  true,
-	signin.Contract: true,
+	"fog-connect/1":    true,
+	"fog-files/1":      true,
+	"fog-backup/1":     true,
+	"fog-backup/2":     true,
+	WidgetsContract:    true,
+	IssuesContract:     true,
+	ExtensionsContract: true,
+	ShellContract:      true,
+	signin.Contract:    true,
 }
-
-// RouterContract is what an app declares to order the machines for each
-// inference request; compute.RouterContract is the same name.
-const RouterContract = "fog-inference-router/1"
 
 // WidgetsContract is what an app declares to show on a start page.
 const WidgetsContract = "fog-widgets/1"
+
+// IssuesContract is what an app declares to report its own issues.
+const IssuesContract = "fog-issues/1"
 
 // Contracts lists the fog contracts the manifest declares. Never nil — a
 // manifest that declares a hostChange but no contract still marshals as [], so
@@ -390,6 +551,15 @@ func (m RepoManifest) Contracts() []string {
 		out = append(out, c)
 	}
 	if c := strings.TrimSpace(m.InferenceRouter.Contract); c != "" {
+		out = append(out, c)
+	}
+	if c := strings.TrimSpace(m.Issues.Contract); c != "" {
+		out = append(out, c)
+	}
+	if c := strings.TrimSpace(m.Extensions.Contract); c != "" {
+		out = append(out, c)
+	}
+	if c := strings.TrimSpace(m.Shell.Contract); c != "" {
 		out = append(out, c)
 	}
 	return out
@@ -433,6 +603,17 @@ func (b *Builder) ReadRepoManifest(app string) RepoManifest {
 
 // maxManifestBytes bounds fog.yaml: a manifest is a page of YAML.
 const maxManifestBytes = 1 << 20
+
+// ReadCheckoutFile reads one regular file from the root of a checkout
+// (CheckoutDir), with the same confinement and size bound as fog.yaml.
+func ReadCheckoutFile(checkout, name string) ([]byte, error) {
+	root, err := os.OpenRoot(checkout)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readRepoFile(root, name, maxManifestBytes)
+}
 
 // readRepoFile reads a regular file inside root, refusing one larger than max.
 func readRepoFile(root *os.Root, name string, max int64) ([]byte, error) {
@@ -509,4 +690,17 @@ func (b *Builder) Build(ctx context.Context, app, sha, dockerfile string, buildA
 		return "", fmt.Errorf("docker build failed")
 	}
 	return ref, nil
+}
+
+// FetchTags brings every tag of the app's remote into its build checkout:
+// fog's own entry in Maintenance follows releases, which are tags.
+func (b *Builder) FetchTags(ctx context.Context, app, deployKeyPEM string) error {
+	env, err := b.sshEnv(app, deployKeyPEM)
+	if err != nil {
+		return err
+	}
+	cmd := execx.Command(ctx, "git", "-C", b.CheckoutDir(app), "fetch", "--quiet", "--tags", "--force", "--", "origin")
+	cmd.Env = env
+	_, err = execx.Run(cmd)
+	return err
 }

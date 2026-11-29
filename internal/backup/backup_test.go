@@ -201,6 +201,65 @@ func TestKeepByHistory(t *testing.T) {
 	}
 }
 
+// With a healthy offsite copy, the local store gives up a backup only when
+// the bucket holds that very backup and its retention reaches at least as
+// far as the tier being shortened. Without one it keeps the whole history.
+// Either way the newest three stay.
+func TestLocalKeepFollowsOffsiteCover(t *testing.T) {
+	now := time.Now().UTC()
+	var list []store.Backup
+	for d := 0; d < 400; d++ {
+		list = append(list, store.Backup{ID: int64(1000 - d), CreatedAt: now.AddDate(0, 0, -d).Format(time.RFC3339)})
+	}
+	all := map[int64]bool{}
+	for _, b := range list {
+		all[b.ID] = true
+	}
+	p := PolicyFor("")
+	full := keepByHistory(list, p)
+	cover := func(c OffsiteCover, ok bool) *Manager {
+		return &Manager{OffsiteCover: func(string, []store.Backup) (OffsiteCover, bool) { return c, ok }}
+	}
+
+	if got := (&Manager{}).localKeep("hub", list, p); len(got) != len(full) {
+		t.Fatalf("no offsite wiring kept %d of %d", len(got), len(full))
+	}
+	if got := cover(OffsiteCover{Held: all, Recent: 1000, Monthly: 100}, false).localKeep("hub", list, p); len(got) != len(full) {
+		t.Fatalf("an unhealthy offsite kept %d of %d", len(got), len(full))
+	}
+
+	// A bucket that keeps more than the local setting on every tier, and
+	// holds everything: the short history.
+	got := cover(OffsiteCover{Held: all, Recent: 1000, Monthly: 100}, true).localKeep("hub", list, p)
+	if want := keepByHistory(list, offsiteBackedPolicy); len(got) != len(want) {
+		t.Fatalf("fully covered kept %d, want %d", len(got), len(want))
+	}
+	for _, b := range list[:keepNewest] {
+		if !got[b.ID] {
+			t.Fatal("one of the newest three was dropped")
+		}
+	}
+
+	// Nothing uploaded yet (a fresh offsite target with its queue still
+	// draining): nothing goes, however healthy the newest copy is.
+	if got := cover(OffsiteCover{Held: map[int64]bool{}, Recent: 1000, Monthly: 100}, true).localKeep("hub", list, p); len(got) != len(full) {
+		t.Fatalf("with nothing held, kept %d of %d", len(got), len(full))
+	}
+
+	// A bucket of 30 recent, 6 monthly reaches past the local 14 nights
+	// but not its 8 weeks or 12 months: only the nights shrink.
+	got = cover(OffsiteCover{Held: all, Recent: 30, Monthly: 6}, true).localKeep("hub", list, p)
+	want := keepByHistory(list, HistoryPolicy{offsiteBackedPolicy.Daily, p.Weekly, p.Monthly})
+	if len(got) != len(want) {
+		t.Fatalf("default bucket kept %d, want %d", len(got), len(want))
+	}
+	for id := range want {
+		if !got[id] {
+			t.Fatalf("default bucket dropped %d, which only the nights' trim should leave", id)
+		}
+	}
+}
+
 // A backup directory sitting under an unmounted NAS share must refuse writes
 // (backups would otherwise land silently on the local disk), and prune must
 // not forget snapshots whose share is currently away.

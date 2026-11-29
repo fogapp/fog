@@ -85,15 +85,9 @@ func TestLegacyFogRenewsToPairAnew(t *testing.T) {
 	if w := do(t, a.h, "POST", "/api/federation/join", fmt.Sprintf(`{"code":%q}`, code), withCookie(a.cookie)); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "renew") {
 		t.Fatalf("a legacy fog joining: %d %s", w.Code, w.Body)
 	}
-	// Nothing knows this fog by its old ID but its own chat rooms, if any;
-	// whatever there is, the renewal says so first.
+	// Nothing knows this fog by its old ID, so it renews without being
+	// asked to confirm.
 	status, body := a.renew(t, false)
-	if status == http.StatusConflict {
-		if !strings.Contains(body, "chat room") {
-			t.Fatalf("a refusal to renew that doesn't say why: %s", body)
-		}
-		status, body = a.renew(t, true)
-	}
 	if status != http.StatusOK || !a.keyBound(t) {
 		t.Fatalf("renewing: %d %s", status, body)
 	}

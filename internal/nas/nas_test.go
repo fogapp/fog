@@ -324,3 +324,23 @@ func TestEveryMountFiresTheHook(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+// With the Internet down, a missing mount helper is not sent for: apt would
+// wait out its timeouts, and the answer is known already.
+func TestMissingHelperIsNotInstalledWhileOffline(t *testing.T) {
+	old := helperInstalled
+	helperInstalled = func(string) bool { return false }
+	t.Cleanup(func() { helperInstalled = old })
+
+	m := &Manager{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Offline: func() bool { return true }}
+	done := make(chan error, 1)
+	go func() { done <- m.ensureHelper(context.Background(), "cifs") }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "cifs-utils") || !strings.Contains(err.Error(), "Internet is unreachable") {
+			t.Fatalf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the helper install was attempted while offline")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"context"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/ring"
 )
@@ -60,7 +61,10 @@ func (s *Sampler) Loop(ctx context.Context) {
 func (s *Sampler) take() {
 	smp := Sample{T: time.Now().Unix(), CPUPct: s.cpu.percent(), Load1: load1()}
 	smp.MemUsed, smp.MemTotal = memory()
-	smp.DiskUsed, smp.DiskTotal = disk(s.dataDir)
+	// The statfs figures /api/system already exposes.
+	if total, free, err := fsx.DiskSpace(s.dataDir); err == nil {
+		smp.DiskUsed, smp.DiskTotal = total-min(free, total), total
+	}
 
 	s.ring.Add(smp)
 	if s.OnSample != nil {

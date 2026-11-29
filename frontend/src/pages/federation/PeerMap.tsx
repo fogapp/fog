@@ -32,6 +32,7 @@ import { peerLabel, plural, versionLabel } from "../../lib/format";
 import { useTheme } from "../../theme";
 import { Dot } from "../app/cockpit";
 import { peerState, peerTone, rttText, subState, type PeerState } from "./data";
+import { Popover, PopoverContent, PopoverTrigger } from "@/fog-ui/ui/popover";
 import type { PeerFacts } from "./Peers";
 
 // Card boxes are fixed so a line can be trimmed to their borders with
@@ -208,7 +209,7 @@ type EdgeData = {
   // One open label at a time, held by the map so opening one closes the last.
   open: boolean;
   still: boolean;
-  onToggle: () => void;
+  onOpenChange: (open: boolean) => void;
 };
 
 function SelfNode({ data }: NodeProps<Node<SelfData, "self">>) {
@@ -403,31 +404,28 @@ function PairingEdge({
               transition: "opacity 150ms",
             }}
           >
-            <button
-              type="button"
-              aria-expanded={d.open}
-              aria-label={`What crosses between this fog and ${d.name}`}
-              onClick={(e) => {
+            <Popover open={d.open} onOpenChange={d.onOpenChange}>
+              <PopoverTrigger
+                aria-label={`What crosses between this fog and ${d.name}`}
                 // The pane behind clears the selection on click.
-                e.stopPropagation();
-                d.onToggle();
-              }}
-              className={`block rounded-md border bg-fog-950 px-2 py-1 text-left text-[11px] leading-[1.4] transition-colors duration-150 ${
-                d.open
-                  ? "border-edge-strong"
-                  : "border-veil-edge hover:border-edge-hover"
-              }`}
-            >
-              {d.flows.out.length > 0 && (
-                <FlowLine arrow="→" flows={d.flows.out} live={live} />
-              )}
-              {d.flows.in.length > 0 && (
-                <FlowLine arrow="←" flows={d.flows.in} live={live} />
-              )}
-            </button>
-            {/* The centre card sits at the origin: a label below it opens
-                upward rather than off the bottom of the frame. */}
-            {d.open && <FlowDetails d={d} above={labelY > 0} />}
+                onClick={(e) => e.stopPropagation()}
+                className={`block rounded-md border bg-fog-950 px-2 py-1 text-left text-[11px] leading-[1.4] transition-colors duration-150 ${
+                  d.open
+                    ? "border-edge-strong"
+                    : "border-veil-edge hover:border-edge-hover"
+                }`}
+              >
+                {d.flows.out.length > 0 && (
+                  <FlowLine arrow="→" flows={d.flows.out} live={live} />
+                )}
+                {d.flows.in.length > 0 && (
+                  <FlowLine arrow="←" flows={d.flows.in} live={live} />
+                )}
+              </PopoverTrigger>
+              {/* The centre card sits at the origin: a label below it opens
+                  upward rather than off the bottom of the frame. */}
+              <FlowDetails d={d} above={labelY > 0} />
+            </Popover>
           </div>
         </EdgeLabelRenderer>
       )}
@@ -456,27 +454,31 @@ function FlowLine({
 
 function FlowDetails({ d, above }: { d: EdgeData; above: boolean }) {
   return (
-    <div
+    // fog-ui's popover: it follows the label as the map pans and zooms, stays
+    // on screen, and closes on Escape or a click away.
+    <PopoverContent
+      side={above ? "top" : "bottom"}
+      sideOffset={6}
+      updatePositionStrategy="always"
+      aria-label={`Between ${d.self} and ${d.name}`}
       // Clicks inside are for reading, not for dismissing.
       onClick={(e) => e.stopPropagation()}
-      className={`absolute left-1/2 w-72 -translate-x-1/2 ${above ? "bottom-full pb-1.5" : "top-full pt-1.5"}`}
+      className="max-h-64 w-72 space-y-3 overflow-y-auto rounded-lg border-edge bg-fog-900 p-3 text-xs leading-snug shadow-xl shadow-black/30"
     >
-      <div className="max-h-64 space-y-3 overflow-y-auto rounded-lg border border-edge bg-fog-900 p-3 text-xs leading-snug shadow-xl shadow-black/30">
-        {d.state === "unreachable" && (
-          <p className="text-warn">
-            Our dials to {d.name} aren't answered. These terms stand; whatever
-            needs to reach it waits.
-          </p>
-        )}
-        {d.state === "off" && (
-          <p className="text-ink-muted">
-            {d.name} is quiet. These terms apply when it's back.
-          </p>
-        )}
-        <FlowSection title={`From ${d.self}`} flows={d.flows.out} />
-        <FlowSection title={`To ${d.self}`} flows={d.flows.in} />
-      </div>
-    </div>
+      {d.state === "unreachable" && (
+        <p className="text-warn">
+          Our dials to {d.name} aren't answered. These terms stand; whatever
+          needs to reach it waits.
+        </p>
+      )}
+      {d.state === "off" && (
+        <p className="text-ink-muted">
+          {d.name} is quiet. These terms apply when it's back.
+        </p>
+      )}
+      <FlowSection title={`From ${d.self}`} flows={d.flows.out} />
+      <FlowSection title={`To ${d.self}`} flows={d.flows.in} />
+    </PopoverContent>
   );
 }
 
@@ -586,9 +588,9 @@ function Map({ identity, facts, selected, onSelect, onSelf }: MapProps) {
             dim: selected !== null && selected !== p.id,
             open: openLabel === p.id,
             still,
-            onToggle: () => {
-              setOpenLabel((cur) => (cur === p.id ? null : p.id));
-              if (selected !== p.id) onSelect(p.id);
+            onOpenChange: (open: boolean) => {
+              setOpenLabel((cur) => (open ? p.id : cur === p.id ? null : cur));
+              if (open && selected !== p.id) onSelect(p.id);
             },
           },
         };

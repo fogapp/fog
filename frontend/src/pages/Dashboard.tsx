@@ -1,4 +1,3 @@
-import { useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { post, type AppStatus } from "../api";
@@ -6,11 +5,14 @@ import { LoadError, Loading, Spinner, StaleNote, errorText, phaseOf } from "../c
 import Button from "../components/Button";
 import { IconButton, OpenGlyph, PlayGlyph, StopGlyph } from "./app/Actions";
 import { SectionHead } from "../components/Section";
-import { useDismissable } from "../lib/useDismissable";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/fog-ui/ui/dropdown-menu";
 import { useFlash } from "../lib/useFlash";
 import MetricsRibbon from "../components/MetricsRibbon";
 import { appsKey, useApps } from "../lib/useApps";
 import { paths } from "../lib/paths";
+import { appOpenURL, useNamesDown } from "../lib/connectivity";
+import { Hint } from "@/fog-ui/fog/hint";
+import { DataTable, type Column } from "@/fog-ui/fog/data-table";
 
 // Home is the host and every app. What needs a human — errors, issues,
 // notices, a fog release — is the bell's job in the header, and saying it
@@ -33,8 +35,6 @@ export default function Dashboard() {
 // updated, or backed up right here — the app page is for digging in, and a
 // click on the row goes there.
 
-type SortKey = "name" | "state" | "image" | "cpu" | "mem";
-
 // The table is the page, so it runs to the window's edges like the ribbon
 // above it — <main> adds no padding — and the outer cells carry the page
 // gutter themselves so the columns still line up with everything else.
@@ -53,37 +53,11 @@ function stateRank(a: AppStatus): number {
 function AppsTable() {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const namesDown = useNamesDown();
   const [note, flash] = useFlash();
-  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
 
   const apps = useApps({ stats: true, refetchInterval: 5000 });
   const data = apps.data;
-
-  const rows = useMemo(() => {
-    const out = [...(data ?? [])];
-    if (!sort) return out;
-    const { key, dir } = sort;
-    out.sort((a, b) => {
-      switch (key) {
-        case "name":
-          return dir * a.name.localeCompare(b.name);
-        case "state":
-          return dir * (stateRank(a) - stateRank(b) || a.name.localeCompare(b.name));
-        case "image":
-          return dir * (a.image ?? "").localeCompare(b.image ?? "");
-        // Unmeasured rows sort as zero rather than jumping around: they carry
-        // no figure to rank, and NaN comparisons would scramble the order.
-        case "cpu":
-          return dir * ((a.cpuPercent ?? 0) - (b.cpuPercent ?? 0));
-        case "mem":
-          return dir * ((a.memUsage ?? 0) - (b.memUsage ?? 0));
-      }
-    });
-    return out;
-  }, [data, sort]);
-
-  const toggleSort = (key: SortKey) =>
-    setSort((s) => (s?.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
 
   // Awaited so a button stops saying "…" only once the row behind it has
   // actually been refetched — never a beat before. The whole ["apps"] prefix,
@@ -109,6 +83,146 @@ function AppsTable() {
   });
 
   const phase = phaseOf(apps, data?.length);
+
+  const columns: Column<AppStatus>[] = [
+    {
+      key: "name",
+      header: "App",
+      sortValue: (a) => a.name,
+      className: `pr-3 ${GUTTER_L}`,
+      cell: (a) => (
+        <>
+          <Link to={paths.app(a.name)} className="font-medium text-ink hover:underline">
+            {a.name}
+          </Link>
+          {a.updateAvailable && (
+            <span className="ml-2 rounded-full bg-accent/10 px-2 py-px text-[11px] font-medium text-accent">
+              Update
+            </span>
+          )}
+          {(a.openErrors ?? 0) > 0 && (
+            <Link
+              to={paths.app(a.name, "errors")}
+              className="ml-2 rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn hover:bg-warn/10"
+            >
+              {a.openErrors} error{a.openErrors === 1 ? "" : "s"}
+            </Link>
+          )}
+          {a.restorePending && (
+            <span className="ml-2 rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+              restore staged
+            </span>
+          )}
+        </>
+      ),
+    },
+    {
+      key: "state",
+      header: "Status",
+      // Ties keep the server's order, which is by name.
+      sortValue: stateRank,
+      cell: (a) =>
+        a.deploying ? (
+          <span className="flex items-center gap-1.5 text-xs font-medium text-accent">
+            <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-accent/30 border-t-transparent" />
+            deploying
+          </span>
+        ) : (
+          <StateLabel state={a.state} healthy={a.healthy} />
+        ),
+    },
+    {
+      key: "image",
+      header: "Image",
+      sortValue: (a) => a.image ?? "",
+      hideBelow: "3xl",
+      className: "max-w-48 truncate whitespace-nowrap text-xs text-ink-muted",
+      cell: (a) => a.image || "—",
+    },
+    // Unmeasured rows sort as zero rather than jumping around: they carry no
+    // figure to rank. A running app with no reading yet is "…", not 0% — the
+    // sampler simply hasn't got to it.
+    {
+      key: "cpu",
+      header: "CPU",
+      numeric: true,
+      sortValue: (a) => a.cpuPercent ?? 0,
+      className: "text-ink-muted",
+      cell: (a) => (a.state !== "running" ? "—" : a.cpuPercent === undefined ? "…" : `${a.cpuPercent.toFixed(1)}%`),
+    },
+    {
+      key: "mem",
+      header: "Mem",
+      numeric: true,
+      sortValue: (a) => a.memUsage ?? 0,
+      className: "text-ink-muted",
+      cell: (a) => (a.state !== "running" ? "—" : a.memUsage === undefined ? "…" : `${(a.memUsage / 1024 / 1024).toFixed(0)} MB`),
+    },
+    {
+      key: "actions",
+      header: "",
+      srHeader: "Actions",
+      className: `pl-3 ${GUTTER_R}`,
+      cell: (a) => {
+        const busy =
+          (action.isPending && action.variables?.name === a.name) ||
+          (update.isPending && update.variables === a.name);
+        const running = a.state === "running";
+        const openURL = appOpenURL(a.hosts?.[0], a.hostPort, namesDown);
+        return (
+          <div className="flex items-center justify-end gap-1" data-row-click="ignore">
+            {a.updateAvailable && !a.deploying && (
+              <Button size="sm" variant="info" onClick={() => update.mutate(a.name)} disabled={busy}>
+                Update
+              </Button>
+            )}
+            {/* The app page's pair: open it, and stop or start it. Both
+                cells stay put whatever the state, so the column never
+                shifts; a cell that can't act says why. */}
+            <span className="inline-flex divide-x divide-hair rounded-md border border-edge">
+              <IconButton
+                label={`Open ${a.name}`}
+                tooltip={openURL && running ? "Open app" : running ? "No web address" : "Not running"}
+                href={openURL && running ? openURL : undefined}
+                disabled={!openURL || !running}
+                tone="accent"
+                edge="start"
+              >
+                <OpenGlyph />
+              </IconButton>
+              <IconButton
+                label={`${running ? "Stop" : "Start"} ${a.name}`}
+                tooltip={a.deploying ? "Deploying…" : a.state === "new" ? "Not deployed yet" : running ? "Stop" : "Start"}
+                onClick={() => action.mutate({ name: a.name, action: running ? "stop" : "start" })}
+                disabled={busy || a.deploying || a.state === "new"}
+                edge="end"
+              >
+                {busy ? <Spinner size="h-3.5 w-3.5" tone="border-fog-300" /> : running ? <StopGlyph /> : <PlayGlyph />}
+              </IconButton>
+            </span>
+            <Kebab label={`More actions for ${a.name}`}>
+              {running && !a.deploying && (
+                <DropdownMenuItem onSelect={() => action.mutate({ name: a.name, action: "restart" })}>
+                  Restart
+                </DropdownMenuItem>
+              )}
+              {!a.deploying && a.state !== "new" && (
+                <DropdownMenuItem onSelect={() => action.mutate({ name: a.name, action: "deploy" })}>
+                  Redeploy
+                </DropdownMenuItem>
+              )}
+              {a.state !== "new" && (
+                <DropdownMenuItem onSelect={() => backup.mutate(a.name)} disabled={backup.isPending}>
+                  Back up now
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onSelect={() => navigate(paths.app(a.name, "logs"))}>Logs</DropdownMenuItem>
+            </Kebab>
+          </div>
+        );
+      },
+    },
+  ];
 
   return (
     <div className="min-w-0">
@@ -152,136 +266,15 @@ function AppsTable() {
           <p className="mt-1 text-sm text-ink-muted">Add your first app — a container image is all you need.</p>
         </div>
       ) : (
-        <table className="w-full text-left text-cell">
-          <thead>
-            <tr className="caps-label border-b border-hair-strong">
-              <Th label="App" k="name" sort={sort} onSort={toggleSort} className={`py-2.5 pr-3 ${GUTTER_L}`} />
-              <Th label="Status" k="state" sort={sort} onSort={toggleSort} className="px-3 py-2.5" />
-              <Th label="Image" k="image" sort={sort} onSort={toggleSort} className="hidden px-3 py-2.5 md:table-cell" />
-              <Th label="CPU" k="cpu" sort={sort} onSort={toggleSort} right className="px-3 py-2.5" />
-              <Th label="Mem" k="mem" sort={sort} onSort={toggleSort} right className="px-3 py-2.5" />
-              <th className={`py-2.5 pl-3 ${GUTTER_R}`} />
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((a) => {
-              const busy =
-                (action.isPending && action.variables?.name === a.name) ||
-                (update.isPending && update.variables === a.name);
-              const running = a.state === "running";
-              const host = a.hosts?.[0];
-              const openURL = host
-                ? `https://${host}`
-                : a.hostPort > 0
-                  ? `http://${window.location.hostname}:${a.hostPort}`
-                  : null;
-              return (
-                <tr
-                  key={a.name}
-                  onClick={() => navigate(paths.app(a.name))}
-                  className="cursor-pointer border-b border-divider last:border-0 hover:bg-hover"
-                >
-                  <td className={`py-2.5 pr-3 ${GUTTER_L}`}>
-                    <Link to={paths.app(a.name)} onClick={(e) => e.stopPropagation()} className="font-medium text-ink hover:underline">
-                      {a.name}
-                    </Link>
-                    {a.updateAvailable && (
-                      <span className="ml-2 rounded-full bg-accent/10 px-2 py-px text-[11px] font-medium text-accent">
-                        Update
-                      </span>
-                    )}
-                    {(a.openErrors ?? 0) > 0 && (
-                      <Link
-                        to={paths.app(a.name, "errors")}
-                        onClick={(e) => e.stopPropagation()}
-                        className="ml-2 rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn hover:bg-warn/10"
-                      >
-                        {a.openErrors} error{a.openErrors === 1 ? "" : "s"}
-                      </Link>
-                    )}
-                    {a.restorePending && (
-                      <span className="ml-2 rounded-full bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                        restore staged
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2.5">
-                    {a.deploying ? (
-                      <span className="flex items-center gap-1.5 text-xs font-medium text-accent">
-                        <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-accent/30 border-t-transparent" />
-                        deploying
-                      </span>
-                    ) : (
-                      <StateLabel state={a.state} healthy={a.healthy} />
-                    )}
-                  </td>
-                  <td className="hidden max-w-48 truncate px-3 py-2.5 text-xs text-ink-muted md:table-cell">
-                    {a.image || "—"}
-                  </td>
-                  {/* A running app with no reading yet is "…", not 0% — the
-                      sampler simply hasn't got to it. */}
-                  <td className="px-3 py-2.5 text-right tabular-nums text-ink-muted">
-                    {!running ? "—" : a.cpuPercent === undefined ? "…" : `${a.cpuPercent.toFixed(1)}%`}
-                  </td>
-                  <td className="px-3 py-2.5 text-right tabular-nums text-ink-muted">
-                    {!running ? "—" : a.memUsage === undefined ? "…" : `${(a.memUsage / 1024 / 1024).toFixed(0)} MB`}
-                  </td>
-                  <td className={`py-2.5 pl-3 ${GUTTER_R}`} onClick={(e) => e.stopPropagation()}>
-                    <div className="flex items-center justify-end gap-1">
-                      {a.updateAvailable && !a.deploying && (
-                        <Button size="sm" variant="info" onClick={() => update.mutate(a.name)} disabled={busy}>
-                          Update
-                        </Button>
-                      )}
-                      {/* The app page's pair: open it, and stop or start it.
-                          Both cells stay put whatever the state, so the
-                          column never shifts; a cell that can't act says why. */}
-                      <span className="inline-flex divide-x divide-hair rounded-md border border-edge">
-                        <IconButton
-                          label={`Open ${a.name}`}
-                          title={openURL && running ? "Open app" : running ? "No web address" : "Not running"}
-                          href={openURL && running ? openURL : undefined}
-                          disabled={!openURL || !running}
-                          tone="accent"
-                          edge="start"
-                        >
-                          <OpenGlyph />
-                        </IconButton>
-                        <IconButton
-                          label={`${running ? "Stop" : "Start"} ${a.name}`}
-                          title={a.deploying ? "Deploying…" : a.state === "new" ? "Not deployed yet" : running ? "Stop" : "Start"}
-                          onClick={() => action.mutate({ name: a.name, action: running ? "stop" : "start" })}
-                          disabled={busy || a.deploying || a.state === "new"}
-                          edge="end"
-                        >
-                          {busy ? <Spinner size="h-3.5 w-3.5" tone="border-fog-300" /> : running ? <StopGlyph /> : <PlayGlyph />}
-                        </IconButton>
-                      </span>
-                      <Kebab>
-                        {running && !a.deploying && (
-                          <MenuItem onClick={() => action.mutate({ name: a.name, action: "restart" })}>
-                            Restart
-                          </MenuItem>
-                        )}
-                        {!a.deploying && a.state !== "new" && (
-                          <MenuItem onClick={() => action.mutate({ name: a.name, action: "deploy" })}>
-                            Redeploy
-                          </MenuItem>
-                        )}
-                        {a.state !== "new" && (
-                          <MenuItem onClick={() => backup.mutate(a.name)} disabled={backup.isPending}>
-                            Back up now
-                          </MenuItem>
-                        )}
-                        <MenuItem onClick={() => navigate(paths.app(a.name, "logs"))}>Logs</MenuItem>
-                      </Kebab>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <DataTable
+          caption="Apps"
+          columns={columns}
+          rows={data ?? []}
+          rowKey={(a) => a.name}
+          onRowClick={(a) => navigate(paths.app(a.name))}
+          inset={false}
+          tableClassName="text-cell"
+        />
       )}
 
       {apps.isError && data && (
@@ -293,44 +286,23 @@ function AppsTable() {
   );
 }
 
-function Kebab({ children }: { children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useDismissable(ref, open, () => setOpen(false));
+// The row's other actions. fog-ui's dropdown menu: arrow keys walk it,
+// Escape or a click away closes it, and focus goes back to the ⋯.
+function Kebab({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div ref={ref} className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        aria-label="More actions"
-        className="rounded-md px-1.5 py-1 text-ink-muted hover:bg-fog-800 hover:text-ink"
-      >
-        ⋯
-      </button>
-      {open && (
-        <div
-          onClick={() => setOpen(false)}
-          className="absolute right-0 z-20 mt-1 w-44 overflow-hidden rounded-lg border border-veil-edge bg-fog-900 py-1 shadow-xl shadow-black/40"
+    <DropdownMenu>
+      <Hint text="More actions">
+        <DropdownMenuTrigger
+          aria-label={label}
+          className="rounded-md px-1.5 py-1 text-ink-muted hover:bg-fog-800 hover:text-ink data-[state=open]:bg-fog-800 data-[state=open]:text-ink"
         >
-          {children}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function MenuItem({ onClick, disabled, children }: {
-  onClick: () => void;
-  disabled?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      disabled={disabled}
-      className="block w-full px-3 py-1.5 text-left text-sm text-ink hover:bg-fog-800 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
-    >
-      {children}
-    </button>
+          ⋯
+        </DropdownMenuTrigger>
+      </Hint>
+      <DropdownMenuContent align="end" className="w-44">
+        {children}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -352,30 +324,5 @@ function StateLabel({ state, healthy }: { state: string; healthy?: boolean }) {
       <span aria-hidden>{icon}</span>
       {label}
     </span>
-  );
-}
-
-// A sortable header cell: click cycles ascending → descending. The arrow is
-// the only state indicator, so it rides right next to the label.
-function Th({ label, k, sort, onSort, right, className }: {
-  label: string;
-  k: SortKey;
-  sort: { key: SortKey; dir: 1 | -1 } | null;
-  onSort: (k: SortKey) => void;
-  right?: boolean;
-  className?: string;
-}) {
-  const active = sort?.key === k;
-  return (
-    <th className={`font-medium ${right ? "text-right" : "text-left"} ${className ?? ""}`}>
-      <button
-        onClick={() => onSort(k)}
-        className={`inline-flex items-center gap-1 hover:text-ink ${active ? "text-ink" : ""}`}
-        aria-label={`Sort by ${label}`}
-      >
-        {label}
-        {active && <span aria-hidden>{sort!.dir === 1 ? "▲" : "▼"}</span>}
-      </button>
-    </th>
   );
 }

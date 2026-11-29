@@ -17,7 +17,7 @@ const PostgresUpgradeActor = "postgres-upgrade"
 
 // filesApps names the running apps that mount a Files folder.
 func (e *Engine) filesApps() ([]string, error) {
-	list, err := WithSpecs(e.Store)
+	list, err := WithRunningSpecs(e.Store)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (e *Engine) RedeployFilesApps(ctx context.Context) {
 
 // appsUnder names the running apps with a volume on or below mountPoint.
 func (e *Engine) appsUnder(mountPoint string) ([]string, error) {
-	list, err := WithSpecs(e.Store)
+	list, err := WithRunningSpecs(e.Store)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +111,7 @@ func (e *Engine) DeployingAny() (string, bool) {
 // whatever is mounted inside it as of when its container was made. It
 // stops at the first failure, returning the ones already stopped.
 func (e *Engine) StopAppsUnder(ctx context.Context, path, actor string) ([]string, error) {
-	list, err := WithSpecs(e.Store)
+	list, err := WithRunningSpecs(e.Store)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +160,7 @@ func (e *Engine) StartApps(ctx context.Context, names []string, actor string) er
 // through StartPostgresApps. It stops at the first failure, returning the
 // apps already stopped with the error.
 func (e *Engine) StopPostgresApps(ctx context.Context) ([]string, error) {
-	list, err := WithSpecs(e.Store)
+	list, err := WithRunningSpecs(e.Store)
 	if err != nil {
 		return nil, err
 	}

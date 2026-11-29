@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 // install.sh resolves FOG_SOURCE the same way resolveManifest does — it has
@@ -134,7 +136,7 @@ func TestShellScriptsPinTheReleaseKeys(t *testing.T) {
 	t.Parallel()
 
 	var want []string
-	keys, err := pinnedKeys()
+	keys, err := release.PinnedKeys()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,6 +502,34 @@ func TestInstallShInstallsAVerifiedRelease(t *testing.T) {
 	}
 }
 
+// A release's compressed twins (<key>.zst, compressed.go) are entries of the
+// plain shape under keys of their own, right after the binary's, as
+// release.sh writes them: install.sh, which looks a key up by name, still
+// installs the plain binary.
+func TestInstallShIgnoresCompressedArtifacts(t *testing.T) {
+	t.Parallel()
+
+	skipShell(t)
+	f := newInstallFixture(t, "v1.0.0", "#!/bin/sh\nexit 0\n# fogd v1.0.0\n")
+	plain, _ := f.h.get("files.test/fog/latest.json")
+	twin := "compressed bytes install.sh must not install"
+	body := strings.Replace(plain, `,"fogd.service":`,
+		fmt.Sprintf(`,%q:{"url":"fogd-bin.zst","sha256":%q},"fogd.service":`, shellArch()+CompressedSuffix, sum(twin)), 1)
+	if body == plain {
+		t.Fatal("the fixture's manifest changed shape; the twin wasn't added")
+	}
+	f.h.set("files.test/fog/latest.json", body)
+	f.h.set("files.test/fog/latest.json.sig", f.s.sign(body))
+	f.h.set("files.test/fog/fogd-bin.zst", twin)
+	out, err := f.run(t)
+	if err != nil {
+		t.Fatalf("install.sh: %v\n%s", err, out)
+	}
+	if got := f.read(t, "usr/local/bin/fogd"); !strings.Contains(got, "fogd v1.0.0") {
+		t.Errorf("fogd = %q", got)
+	}
+}
+
 // A % in the source is a systemd specifier; it reaches the unit doubled, so
 // systemd hands fogd the URL as given.
 func TestInstallShEscapesTheSourceForSystemd(t *testing.T) {
@@ -603,7 +633,7 @@ func TestInstallShRefusesADowngrade(t *testing.T) {
 func TestTestSignerIsNotTheReleaseKey(t *testing.T) {
 	t.Parallel()
 
-	keys, _ := pinnedKeys()
+	keys, _ := release.PinnedKeys()
 	s := newSigner(t)
 	for _, k := range keys {
 		if ed25519.PublicKey(k).Equal(s.pub) {
@@ -710,7 +740,7 @@ eval "$(sed -n '/^semver_cmp() {/,/^}/p' ../../install.sh)"
 		switch f[0] {
 		case "cmp":
 			n++
-			want, err := CompareVersions(f[1], f[2])
+			want, err := release.CompareVersions(f[1], f[2])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -719,7 +749,7 @@ eval "$(sed -n '/^semver_cmp() {/,/^}/p' ../../install.sh)"
 			}
 		case "valid":
 			v := strings.TrimSuffix(strings.TrimSuffix(line[len("valid "):], " yes"), " no")
-			if got, want := strings.HasSuffix(line, " yes"), ValidVersion(v); got != want {
+			if got, want := strings.HasSuffix(line, " yes"), release.ValidVersion(v); got != want {
 				t.Errorf("shell semver_valid %q = %v, Go says %v", v, got, want)
 			}
 		}

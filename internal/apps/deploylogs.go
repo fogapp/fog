@@ -51,3 +51,26 @@ func (e *Engine) DeployLog(appID, deployID int64) (string, error) {
 	}
 	return build.RedactLog(log, e.deployLogSecrets(appID)), nil
 }
+
+// FailedDeploys is store.ListFailedDeploys with every log redacted.
+func (e *Engine) FailedDeploys(appID int64, since string, limit, tailBytes int) ([]store.Deploy, error) {
+	ds, err := e.Store.ListFailedDeploys(appID, since, limit, tailBytes)
+	if err != nil || len(ds) == 0 {
+		return ds, err
+	}
+	secrets := e.deployLogSecrets(appID)
+	for i := range ds {
+		ds[i].Log = build.RedactLog(ds[i].Log, secrets)
+	}
+	return ds, nil
+}
+
+// DeployRecord is one of the app's deploys with its whole log, redacted.
+func (e *Engine) DeployRecord(appID, deployID int64) (*store.Deploy, error) {
+	d, err := e.Store.DeployForApp(appID, deployID)
+	if err != nil {
+		return nil, err
+	}
+	d.Log = build.RedactLog(d.Log, e.deployLogSecrets(appID))
+	return d, nil
+}

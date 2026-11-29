@@ -7,12 +7,13 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, type ReachStatus } from "../../api";
 import Field from "../../components/Field";
-import { Loading, errorText } from "../../components/Async";
+import { ErrorLine, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
 import ReachStep, { useReach } from "./Reach";
 import { domainStatusKey, reachQuery, settingsQuery } from "../../queries";
+import { useErrorLine } from "../../lib/useErrorLine";
 
 interface CheckResult {
   domain: string;
@@ -51,6 +52,8 @@ export interface DomainStatus {
   desiredIp: string;
   proxyRunning: boolean;
   wildcardRecord?: "ok" | "stale" | "missing" | "unknown";
+  // The Internet is down: the record could not be read, and can't be changed.
+  offline?: boolean;
   // The address the stale record actually holds (only set when stale).
   wildcardRecordIp?: string;
   resolvedIps?: string[];
@@ -77,7 +80,7 @@ export default function Domain() {
   const [dnsResult, setDnsResult] = useState<string>("");
   const [applied, setApplied] = useState(false);
   const [verify, setVerify] = useState<VerifyResult | null>(null);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [open, setOpen] = useState(false);
 
   const current = settings.data?.base_domain ?? "";
@@ -110,34 +113,36 @@ export default function Domain() {
 
   const runCheck = useMutation({
     mutationFn: () => post<CheckResult>("/api/domain/check", { domain: effectiveDomain, token }),
+    onMutate: err.clear,
     onSuccess: (r) => {
       setCheck(r);
       setToken("");
       setDnsResult("");
       setApplied(false);
       setVerify(null);
-      setError("");
       qc.invalidateQueries({ queryKey: settingsQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "Check failed")),
+    onError: err.fail("Check failed"),
   });
   const runDNS = useMutation({
     mutationFn: () => post<{ action: string; record: string }>("/api/domain/dns"),
+    onMutate: err.clear,
     onSuccess: (r) => {
       setDnsResult(`${r.record} (${r.action})`);
       qc.invalidateQueries({ queryKey: reachQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "DNS step failed")),
+    onError: err.fail("DNS step failed"),
   });
   const [applyTime, setApplyTime] = useState<number | null>(null);
   const runApply = useMutation({
     mutationFn: () => post("/api/domain/apply"),
+    onMutate: err.clear,
     onSuccess: () => {
       setApplied(true);
       setApplyTime(Date.now());
       setVerify(null);
     },
-    onError: (e) => setError(errorText(e, "Proxy start failed")),
+    onError: err.fail("Proxy start failed"),
   });
 
   // Verification runs itself: poll every 5s from the moment the proxy starts
@@ -238,6 +243,12 @@ export default function Domain() {
                   {runDNS.isPending ? "Creating record…" : "Create DNS record"}
                 </Button>
                 {dnsResult && <span className="text-sm text-accent">✓ {dnsResult}</span>}
+                {!dnsResult && st?.offline && (
+                  <span className="text-sm text-warn">
+                    The Internet is unreachable, so the record can't be checked or changed right now. Fog looks at it
+                    again as soon as it is back.
+                  </span>
+                )}
                 {!dnsResult && st?.wildcardRecord === "stale" && (
                   <span className="text-sm text-warn">
                     ⚠ The record points at {st.wildcardRecordIp}, but{" "}
@@ -298,7 +309,7 @@ export default function Domain() {
             <ReachStep ready={dnsReady} domain={effectiveDomain} />
           </Step>
 
-          {error && <p className="text-sm text-warn">{error}</p>}
+          <ErrorLine error={err.error} />
         </div>
       )}
     </SettingsPage>

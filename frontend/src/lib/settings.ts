@@ -6,6 +6,8 @@
 // redirects from the old /system addresses land on these. Rename a page
 // here and every one of them follows.
 
+import { paths } from "./paths";
+
 export const SETTINGS_AREAS = [
   {
     id: "server",
@@ -15,7 +17,7 @@ export const SETTINGS_AREAS = [
       { id: "updates", label: "Updates", blurb: "Fog's own releases, and newer versions of every app.", terms: "self-update release upgrade apps" },
       { id: "docker", label: "Docker", blurb: "The engine every app runs in.", terms: "containers images engine" },
       { id: "power", label: "Power", blurb: "Reboot or shut down the machine.", terms: "reboot shutdown restart" },
-      { id: "compute", label: "Compute", blurb: "Other machines that lend fog their hardware: transcoding, AI models.", terms: "mac studio gpu transcode videotoolbox node fog-node inference" },
+      { id: "maintenance", label: "Maintenance", blurb: "An AI mechanic that investigates errors and proposes fixes for your approval.", terms: "mechanic anthropic claude api key glass investigate patches ai" },
       { id: "activity", label: "Activity log", blurb: "Who did what on this server, and when.", terms: "audit log history" },
     ],
   },
@@ -24,6 +26,7 @@ export const SETTINGS_AREAS = [
     label: "Network",
     pages: [
       { id: "domain", label: "Domain & HTTPS", blurb: "One domain gives every app a clean address with real HTTPS.", terms: "dns cloudflare certificate reachability port forwarding" },
+      { id: "dns", label: "DNS", blurb: "Fog as the house's DNS server: app names that work offline, and ad blocking.", terms: "adguard pihole blocklist rewrite resolver upstream ads queries" },
       { id: "proxy", label: "Proxy", blurb: "Caddy, the reverse proxy in front of every app.", terms: "caddy acme certificates" },
       { id: "tunnel", label: "Cloudflare Tunnel", blurb: "Reach chosen apps from the internet without opening ports.", terms: "cloudflared remote" },
       { id: "away", label: "Away access", blurb: "Reach this box from anywhere over your own tailnet.", terms: "tailscale vpn tailnet remote" },
@@ -58,7 +61,6 @@ export const SETTINGS_AREAS = [
     pages: [
       { id: "appearance", label: "Appearance", blurb: "How fog looks, and how much of it the household sees.", terms: "theme dark light palette basic advanced interface mode" },
       { id: "notifications", label: "Notifications", blurb: "How fog reaches your phone when something needs you.", terms: "ntfy push alerts" },
-      { id: "app-store", label: "App store", blurb: "Which apps are offered under Add app.", terms: "catalog store" },
     ],
   },
 ] as const;
@@ -122,7 +124,6 @@ const SYSTEM_MOVES: Record<string, { page: Dest; sections?: Record<string, Dest>
   people: { page: ["access/people"] },
   security: { page: ["access/signin"], sections: { ssh: ["access/ssh"] } },
   appearance: { page: ["preferences/appearance"], sections: { mode: ["preferences/appearance", "mode"], light: ["preferences/appearance", "light"], dark: ["preferences/appearance", "dark"] } },
-  "app-store": { page: ["preferences/app-store"] },
   ai: { page: ["access/ai"] },
   activity: { page: ["server/activity"] },
 };
@@ -133,7 +134,7 @@ const OLD_SETTINGS_TABS: Record<string, string> = {
   general: "/settings/server/about",
   advanced: "/settings",
   domain: "/settings/network/domain",
-  apps: "/settings/preferences/app-store",
+  apps: paths.storeSettings,
   updates: "/settings/server/updates",
   ai: "/settings/access/ai",
   activity: "/settings/server/activity",
@@ -143,6 +144,8 @@ const OLD_SETTINGS_TABS: Record<string, string> = {
 
 // The new address for /system/<page><#hash>.
 export function fromSystemPath(page: string, hash: string): string {
+  // The app store's settings left Settings for the store itself.
+  if (page === "app-store") return paths.storeSettings;
   const move = SYSTEM_MOVES[page];
   if (!move) return "/settings";
   const [to, anchor] = move.sections?.[hash.replace(/^#/, "")] ?? move.page;

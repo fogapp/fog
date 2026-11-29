@@ -14,6 +14,7 @@ import { formatBytes, formatWhen } from "../../lib/format";
 import { filesKey, rawUrl } from "../../lib/useFiles";
 import FileIcon from "../../components/FileIcon";
 import { displayName, FileName } from "../../lib/displayName";
+import { Hint } from "@/fog-ui/fog/hint";
 
 export default function QuickLook({
   entries,
@@ -79,7 +80,7 @@ export default function QuickLook({
             Download
           </a>
         )}
-        <button onClick={onClose} className="px-1 text-white/60 hover:text-white" title="Close">✕</button>
+        <Hint text="Close"><button onClick={onClose} className="px-1 text-white/60 hover:text-white" aria-label="Close">✕</button></Hint>
       </div>
       <div className="flex min-h-0 flex-1 items-center justify-center p-4" onClick={(e) => e.stopPropagation()}>
         <Preview n={n} at={at} />

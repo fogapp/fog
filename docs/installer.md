@@ -168,5 +168,5 @@ marked ignored.
 through the real wizard API, reboots into the installed disk, asserts the
 dashboard answers with the preseeded account, then boots the stick again
 beside that disk and asserts the installer recognizes the server it built.
-`FOG_RELEASE_IMAGE=1 ./scripts/release.sh vX.Y.Z` runs this gate before any
-image is published.
+`./scripts/release.sh vX.Y.Z` runs this gate before any image is published;
+every release carries the image unless cut with `FOG_RELEASE_IMAGE=0`.

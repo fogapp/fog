@@ -157,7 +157,7 @@ export default function Join() {
             )}
             {error && <p className="text-sm text-warn">{error}</p>}
             <p className="text-xs text-ink-muted">
-              Chat opens here once your household turns it on. You can close this page.
+              You are in. The apps this household shares with you open from here.
             </p>
           </div>
         )}

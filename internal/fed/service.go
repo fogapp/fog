@@ -50,7 +50,7 @@ const (
 )
 
 // Online reports whether p answered within OnlineWindow of now — the one
-// rule the Connect page, the apps directory and chat all show.
+// rule the Connect page, and the apps directory both show.
 func Online(p *store.FedPeer, now time.Time) bool {
 	if p.LastSeenAt == "" {
 		return false
@@ -73,9 +73,9 @@ type DirectoryApp struct {
 // input.
 type HeartbeatPayload struct {
 	FogVersion string `json:"fogVersion"`
-	// People is this household's chat directory as published to this peer
-	// (docs/chat-contract.md): handles, identity keys, devices. Empty
-	// unless the peer holds the chat grant.
+	// People is this household's directory as published to this peer
+	// (docs/signin-contract.md): addresses, handles, names. Empty unless
+	// the peer holds the people.directory grant.
 	People []DirectoryPerson `json:"people,omitempty"`
 	// URL is the sender's current advertised address. A non-empty value
 	// refreshes the stored peer URL on the receiving side, so address
@@ -94,17 +94,14 @@ type HeartbeatPayload struct {
 }
 
 // DirectoryPerson is one person in a household's advertised directory
-// (people.directory). Address is the person address that outlives a rename
-// (docs/signin-contract.md); identity keys and devices ride along only
-// when chat is granted too. The type has no field for email, sessions, app
-// roles or presence, so none can be sent by accident.
+// (people.directory, people.go). Address is the person address that outlives
+// a rename (docs/signin-contract.md). The type has no field for email,
+// sessions, app roles, keys or presence, so none can be sent by accident.
 type DirectoryPerson struct {
-	Address     string            `json:"address,omitempty"`
-	Handle      string            `json:"handle"`
-	DisplayName string            `json:"displayName"`
-	Role        string            `json:"role"`
-	IdentityKey string            `json:"identityKey,omitempty"`
-	Devices     []DirectoryDevice `json:"devices"`
+	Address     string `json:"address,omitempty"`
+	Handle      string `json:"handle"`
+	DisplayName string `json:"displayName"`
+	Role        string `json:"role"`
 }
 
 // Names reports whether ref — the second half of an address — is this
@@ -118,18 +115,6 @@ func (p DirectoryPerson) Names(ref string) bool {
 	}
 	i := strings.LastIndexByte(p.Address, '/')
 	return i >= 0 && p.Address[i+1:] == ref
-}
-
-// DirectoryDevice is one of a person's live devices: its key and whether the
-// person attested it. Key packages are never in the heartbeat; they are
-// fetched on demand so each is consumed once.
-type DirectoryDevice struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	DeviceKey   string `json:"deviceKey"`
-	Attestation string `json:"attestation,omitempty"`
-	Verified    bool   `json:"verified"`
 }
 
 // InstanceDoc is the identity document exchanged during pairing.
@@ -169,7 +154,7 @@ func (d *InstanceDoc) CheckEncBinding() error {
 // unreachability is raised as a persistent notice — provided the streak has
 // also lasted DialFailWindow. Every signed request counts, not only
 // heartbeats, so a count alone would say "unreachable" after a few seconds
-// of queued chat or a burst of typing indicators toward a peer that is
+// of queued flare events or a burst of file nudges toward a peer that is
 // merely restarting. The window is exactly how long five heartbeats take to
 // fail on their own, so a peer only heartbeats reach is judged as before;
 // busier traffic can't raise it sooner.
@@ -183,14 +168,16 @@ type Service struct {
 	Vault   *vault.Vault
 	Log     *slog.Logger
 	Version string
+	// Unreachable, when set, reports that an address cannot be reached
+	// because the Internet is down (connectivity.Monitor.Unreachable).
+	// Heartbeats and outbox deliveries to such a peer wait, and a dial
+	// that fails meanwhile says nothing about the peer.
+	Unreachable func(target string) bool
 	// HTTP is swappable for tests; nil gets a sane default.
 	HTTP *http.Client
 	// DirectoryFor computes the app directory published to one peer; nil
 	// (or a nil return) means an empty directory.
 	DirectoryFor func(peer *store.FedPeer) []DirectoryApp
-	// PeopleFor computes the chat directory published to one peer; nil (or
-	// a nil return) means none.
-	PeopleFor func(peer *store.FedPeer) []DirectoryPerson
 	// FeedbackFor is what the heartbeat tells a peer about the reports it
 	// relayed here; OnFeedback applies what a peer's verified payload says
 	// about the reports written here. Either may be nil.
@@ -308,10 +295,13 @@ func (s *Service) dialFails() *notify.FailStreak {
 // One raise per streak (FailStreak's Once), not a re-raise at every
 // multiple: failures arrive at whatever cadence the fed plane's callers
 // dial, so a multiple of them marks no particular stretch of time, and a
-// dismissed notice would be back within minutes of a busy chat.
+// dismissed notice would be back within minutes of a busy file sync.
 func (s *Service) noteDialResult(peer *store.FedPeer, err error) {
 	if peer.ID == 0 {
 		return // an address being paired with has no row to report on
+	}
+	if err != nil && s.Away(peer.URL) {
+		return // the Internet is down: this side's failure, not the peer's
 	}
 	if err == nil {
 		if s.dialFails().Success(peer.Name) {
@@ -327,6 +317,12 @@ func (s *Service) noteDialResult(peer *store.FedPeer, err error) {
 				"If that server (or this one) moved networks, its stored address is stale — edit the peer's address on the "+
 				"Connect page, or re-pair. Heartbeats the peer sends this way still work; only this side's dials are failing.")
 	}
+}
+
+// Away reports whether a peer's address is out of reach because the
+// Internet is down — as opposed to the peer being down, or moved.
+func (s *Service) Away(peerURL string) bool {
+	return s != nil && s.Unreachable != nil && s.Unreachable(peerURL)
 }
 
 // DialStatus reports a peer's current dial health: the last error and when
@@ -440,10 +436,7 @@ func (s *Service) PayloadFor(peer *store.FedPeer) (*HeartbeatPayload, error) {
 			dir = d
 		}
 	}
-	var people []DirectoryPerson
-	if s.PeopleFor != nil {
-		people = s.PeopleFor(peer)
-	}
+	people := s.People(peer)
 	var fb []store.FeedbackStatus
 	if s.FeedbackFor != nil {
 		fb = s.FeedbackFor(peer)
@@ -533,7 +526,7 @@ func (s *Service) HeartbeatAll(ctx context.Context) {
 	var g errgroup.Group
 	g.SetLimit(outboxFanout)
 	for _, p := range peers {
-		if p.URL == "" {
+		if p.URL == "" || s.Away(p.URL) {
 			continue
 		}
 		g.Go(func() error {
@@ -646,6 +639,12 @@ type reqOpts struct {
 	// the streaming client plus an idle watchdog — and the response body is
 	// the caller's to read and close.
 	stream bool
+	// decode, on a buffered exchange, takes a 2xx answer's body as it
+	// streams (within maxReplyBody) instead of it being held: a share's
+	// manifest is decoded without its JSON ever sitting whole in memory.
+	// Its error is the exchange's; the body is read to its end, and its
+	// digest checked, whatever decode leaves.
+	decode func(io.Reader) error
 	// sealTo and recipient stand in for the peer's encryption key and
 	// instance ID before there is a row to read them from: the pair hop,
 	// sealed to the key the invite carried.
@@ -760,7 +759,7 @@ func (s *Service) do(ctx context.Context, peer *store.FedPeer, method, path stri
 	req.Header.Set("Content-Type", "application/octet-stream")
 	target := req.URL.RequestURI()
 	ts := uniqueStamp()
-	wire, err := Seal(sealTo, RequestInfo("POST", target, id.InstanceID, recipient, ts), EncodeInnerRequest(method, path, innerHdr, body))
+	wire, err := sealInnerRequest(sealTo, RequestInfo("POST", target, id.InstanceID, recipient, ts), method, path, innerHdr, body)
 	if err != nil {
 		stop()
 		return nil, sent{}, err
@@ -853,6 +852,26 @@ func (s *Service) do(ctx context.Context, peer *store.FedPeer, method, path stri
 	case o.stream:
 		return answered(resp, head, body2), sn, nil
 
+	case o.decode != nil:
+		lim := &replyReader{r: body2, left: maxReplyBody}
+		derr := o.decode(lim)
+		if derr == nil && lim.err == nil && !lim.over {
+			// What decode left unread still counts toward the digest.
+			_, derr = io.Copy(io.Discard, lim)
+		}
+		stop()
+		src.Close()
+		switch {
+		case lim.err != nil:
+			s.noteDialResult(peer, fmt.Errorf("%w (%v)", errUnprovenAnswer, lim.err))
+			return nil, sn, lim.err
+		case lim.over:
+			return nil, sn, fmt.Errorf("peer's answer to %s exceeds %d bytes", path, maxReplyBody)
+		case derr != nil:
+			return nil, sn, derr
+		}
+		return answered(resp, head, http.NoBody), sn, nil
+
 	default:
 		plain, err := io.ReadAll(io.LimitReader(body2, maxReplyBody+1))
 		stop()
@@ -864,8 +883,51 @@ func (s *Service) do(ctx context.Context, peer *store.FedPeer, method, path stri
 		if len(plain) > maxReplyBody {
 			return nil, sn, fmt.Errorf("peer's answer to %s exceeds %d bytes", path, maxReplyBody)
 		}
-		return answered(resp, head, io.NopCloser(bytes.NewReader(plain))), sn, nil
+		return answered(resp, head, &heldBody{Reader: bytes.NewReader(plain), b: plain}), sn, nil
 	}
+}
+
+// heldBody is a buffered answer's body: exchange takes its bytes as they
+// are rather than reading out a second copy.
+type heldBody struct {
+	*bytes.Reader
+	b []byte
+}
+
+func (*heldBody) Close() error { return nil }
+
+// replyReader is a decoded answer's body, held to left bytes: one byte past
+// it marks the answer too large (over); a read error from below — a body
+// that fails its digest, a dropped connection — is kept apart from
+// whatever the decoder makes of it.
+type replyReader struct {
+	r    io.Reader
+	left int64
+	over bool
+	err  error
+}
+
+var errReplyTooLarge = errors.New("reply too large")
+
+func (l *replyReader) Read(p []byte) (int, error) {
+	if l.over {
+		return 0, errReplyTooLarge
+	}
+	if l.err != nil {
+		return 0, l.err
+	}
+	if int64(len(p)) > l.left+1 {
+		p = p[:l.left+1]
+	}
+	n, err := l.r.Read(p)
+	if l.left -= int64(n); l.left < 0 {
+		l.over = true
+		return 0, errReplyTooLarge
+	}
+	if err != nil && err != io.EOF {
+		l.err = err
+	}
+	return n, err
 }
 
 // callerGaveUp reports whether ctx ended — cancelled, or past its deadline
@@ -980,8 +1042,10 @@ func (s *Service) exchange(ctx context.Context, peer *store.FedPeer, method, pat
 		return nil, err
 	}
 	defer resp.Body.Close()
-	plain, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var plain []byte
+	if held, ok := resp.Body.(*heldBody); ok {
+		plain = held.b
+	} else if plain, err = io.ReadAll(resp.Body); err != nil {
 		return nil, err
 	}
 	r := &reply{status: resp.StatusCode, header: resp.Header, body: plain, target: sn.target}
@@ -1000,12 +1064,6 @@ func (s *Service) SignedPost(ctx context.Context, peer *store.FedPeer, path, con
 		return nil, err
 	}
 	return r.body, nil
-}
-
-// SignedPostVerified is SignedPost. Every answer is verified now; the name
-// stays for the callers that asked for it when that was a choice.
-func (s *Service) SignedPostVerified(ctx context.Context, peer *store.FedPeer, path, contentType string, body []byte) ([]byte, error) {
-	return s.SignedPost(ctx, peer, path, contentType, body)
 }
 
 // SignedDo sends one sealed, signed request of any method and returns the
@@ -1057,20 +1115,42 @@ func (b *progressBody) Close() error {
 // SignedGetJSON is a GET whose answer, verified and opened, is decoded into
 // out. ifNoneMatch, when set, is sent as If-None-Match; a 304 returns
 // ErrNotModified.
+//
+// The answer is decoded as it arrives, never held whole: a share's
+// manifest can run to tens of megabytes. Like json.Unmarshal, anything
+// but whitespace after the document is an error.
 func (s *Service) SignedGetJSON(ctx context.Context, peer *store.FedPeer, path, ifNoneMatch string, out any) (etag string, err error) {
-	r, err := s.exchange(ctx, peer, "GET", path, nil, reqOpts{ifNoneMatch: ifNoneMatch})
+	o := reqOpts{ifNoneMatch: ifNoneMatch}
+	if out != nil {
+		o.decode = func(body io.Reader) error { return decodeJSON(body, out) }
+	}
+	r, err := s.exchange(ctx, peer, "GET", path, nil, o)
 	if errors.Is(err, ErrNotModified) {
 		return ifNoneMatch, err
 	}
 	if err != nil {
 		return "", err
 	}
-	if out != nil {
-		if err := json.Unmarshal(r.body, out); err != nil {
-			return "", err
-		}
-	}
 	return r.header.Get("ETag"), nil
+}
+
+// decodeJSON decodes the one JSON document src holds into out, reading to
+// its end.
+func decodeJSON(src io.Reader, out any) error {
+	dec := json.NewDecoder(src)
+	if err := dec.Decode(out); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF // an empty answer, as json.Unmarshal says it
+		}
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			err = errors.New("invalid character after top-level value")
+		}
+		return err
+	}
+	return nil
 }
 
 // ErrNotModified: the peer answered 304 to a conditional GET.
@@ -1129,13 +1209,6 @@ func ParseInvite(code string) (Invite, error) {
 		return Invite{}, errors.New("invite code is garbled")
 	}
 	return Invite{URL: v.U, Secret: v.S, Name: v.N, EncKey: v.K}, nil
-}
-
-// ParseInviteCode is the URL+secret view of ParseInvite, kept for callers that
-// only need to dial.
-func ParseInviteCode(code string) (url, secret string, err error) {
-	inv, err := ParseInvite(code)
-	return inv.URL, inv.Secret, err
 }
 
 // PairSign binds a pairing response to both the invite secret and the

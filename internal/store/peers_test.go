@@ -165,7 +165,7 @@ func TestOutboxLifecycle(t *testing.T) {
 	p, _ := s.CreatePairedPeer("01OUT", "dave", "https://x", "k")
 	other, _ := s.CreatePairedPeer("01OUT2", "erin", "https://y", "k2")
 	for i := 0; i < 3; i++ {
-		if err := s.EnqueueFedOutbox(p.ID, "flare", "manor", fmt.Sprintf(`{"n":%d}`, i)); err != nil {
+		if _, err := s.EnqueueFedOutbox(p.ID, "flare", "manor", fmt.Sprintf(`{"n":%d}`, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +206,7 @@ func TestOutboxCapDropsOldest(t *testing.T) {
 	s := testStore(t)
 	p, _ := s.CreatePairedPeer("01CAP", "dave", "https://x", "k")
 	for i := 0; i < outboxCap+20; i++ {
-		if err := s.EnqueueFedOutbox(p.ID, "flare", "manor", fmt.Sprintf(`{"n":%d}`, i)); err != nil {
+		if _, err := s.EnqueueFedOutbox(p.ID, "flare", "manor", fmt.Sprintf(`{"n":%d}`, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -394,5 +394,21 @@ func TestUseConsentReachesQueuedRows(t *testing.T) {
 	set(CapFeedbackIngest, `{"mode":"full"}`, true)
 	if ds, _ = s.FeedbackDeliveries(fb.ID); ds[0].Mode != "note" {
 		t.Fatal("widening upgraded a report written under narrower consent")
+	}
+}
+
+// Past its cap a queue drops its oldest, and says how many each time.
+func TestOutboxReportsWhatTheCapDrops(t *testing.T) {
+	t.Parallel()
+
+	s := testStore(t)
+	p, _ := s.CreatePairedPeer("01CAP", "dave", "https://x", "k")
+	for i := 0; i < outboxCap; i++ {
+		if dropped, err := s.EnqueueFedOutbox(p.ID, "flare", "manor", `{}`); err != nil || dropped != 0 {
+			t.Fatalf("row %d: dropped %d, err %v", i, dropped, err)
+		}
+	}
+	if dropped, err := s.EnqueueFedOutbox(p.ID, "flare", "manor", `{}`); err != nil || dropped != 1 {
+		t.Fatalf("one past the cap: dropped %d, err %v; want 1", dropped, err)
 	}
 }

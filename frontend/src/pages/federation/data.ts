@@ -37,7 +37,7 @@ export function useLedger(limit = 60) {
 // An offer: a folder a peer shares that this box holds no subscription to.
 // Catalogs are read from each peer that grants file shares and can be
 // dialled; a peer that can't be read simply contributes no offers.
-export interface Offer extends FileFedCatalogEntry {
+export interface PeerOffer extends FileFedCatalogEntry {
   peer: FedPeer;
 }
 
@@ -51,7 +51,7 @@ export function useOffers(peers: FedPeer[], subs: FileFedSubscription[]) {
       refetchInterval: 60_000,
     })),
   });
-  const offers: Offer[] = [];
+  const offers: PeerOffer[] = [];
   catalogs.forEach((q, i) => {
     const peer = readable[i];
     for (const c of q.data?.shares ?? []) {

@@ -29,6 +29,7 @@ func TestTemplateStoreMatchesAFreshOne(t *testing.T) {
 		`PRAGMA journal_mode`,
 		`PRAGMA foreign_keys`,
 		`PRAGMA user_version`,
+		`PRAGMA auto_vacuum`,
 	} {
 		if a, b := rows(t, fresh, q), rows(t, copied, q); !reflect.DeepEqual(a, b) {
 			t.Errorf("%s\nfresh:  %q\ncopied: %q", q, a, b)

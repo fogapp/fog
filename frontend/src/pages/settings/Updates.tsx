@@ -7,20 +7,22 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { get, post, put, type AppUpdateStatus, type SelfUpdateStatus, type UpdateCheckResponse } from "../../api";
+import { get, post, put, type AppUpdateStatus, type UpdateCheckResponse } from "../../api";
 import Button from "../../components/Button";
 import Field from "../../components/Field";
 import Modal from "../../components/Modal";
 import { Section } from "../../components/Section";
-import { LoadError, Loading, StaleNote, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, StaleNote, errorText, phaseOf } from "../../components/Async";
 import { timeAgo } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { appsKey, useApps } from "../../lib/useApps";
 import { useFlash } from "../../lib/useFlash";
-import { usePollUntilRestart } from "../../lib/usePollUntilRestart";
+import { queuedText, useFogUpdate } from "../../lib/useFogUpdate";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { SettingsPage } from "./Frame";
 import { useSettingsForm } from "./useSettingsForm";
-import { settingsQuery } from "../../queries";
+import { selfUpdateQuery, settingsQuery } from "../../queries";
+import { DataTable } from "@/fog-ui/fog/data-table";
 
 export default function Updates() {
   return (
@@ -140,61 +142,69 @@ function AppsSection() {
       ) : phase === "empty" ? (
         <p className="text-sm text-ink-muted">No apps yet.</p>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-veil-edge bg-veil">
-          <table className="w-full text-left text-cell">
-            <thead>
-              <tr className="caps-label border-b border-hair-strong">
-                <th className="px-4 py-2.5 font-medium">App</th>
-                <th className="px-3 py-2.5 font-medium">Status</th>
-                <th className="hidden px-3 py-2.5 font-medium md:table-cell">Running</th>
-                <th className="hidden px-3 py-2.5 font-medium md:table-cell">Available</th>
-                <th className="px-3 py-2.5 font-medium">Policy</th>
-                <th className="hidden px-3 py-2.5 font-medium lg:table-cell">Checked</th>
-                <th className="px-3 py-2.5" />
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => {
-                const busy = (update.isPending && update.variables === r.app) || deploying(r.app);
-                return (
-                  <tr key={r.app} className="border-b border-divider last:border-0">
-                    <td className="px-4 py-2.5">
-                      <Link to={paths.app(r.app)} className="font-medium text-ink hover:underline">{r.app}</Link>
-                      <span className="ml-2 text-xs text-ink-muted">{r.source}</span>
-                    </td>
-                    <td className="px-3 py-2.5 text-xs">
-                      {deploying(r.app) ? (
-                        <span className="text-accent">deploying…</span>
-                      ) : r.updateAvailable ? (
-                        <span className="rounded-full bg-accent/10 px-2 py-0.5 font-medium text-accent">update available</span>
-                      ) : !r.checkedAt ? (
-                        <span className="text-ink-muted">not checked yet</span>
-                      ) : !r.comparable ? (
-                        <span className="text-ink-muted">nothing to compare yet</span>
-                      ) : (
-                        <span className="text-accent">up to date</span>
-                      )}
-                    </td>
-                    <td className="hidden px-3 py-2.5 font-mono text-xs text-ink-muted md:table-cell">{r.current || "—"}</td>
-                    <td className="hidden px-3 py-2.5 font-mono text-xs text-ink-muted md:table-cell">{r.available || "—"}</td>
-                    <td className="px-3 py-2.5 text-xs text-ink-muted">
-                      <Link to={paths.app(r.app, "config")} className="hover:underline" title="Edit under Config → Runtime">
-                        {POLICY_LABEL[r.policy] ?? r.policy}
-                      </Link>
-                    </td>
-                    <td className="hidden px-3 py-2.5 text-xs text-ink-muted lg:table-cell">{r.checkedAt ? timeAgo(r.checkedAt) : "—"}</td>
-                    <td className="px-3 py-2.5 text-right">
-                      {r.updateAvailable && (
-                        <Button size="sm" variant="info" onClick={() => update.mutate(r.app)} disabled={busy || applyingAll}>
-                          {busy ? "…" : "Update"}
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
+          <DataTable
+            caption="App updates"
+            rowKey={(r) => r.app}
+            rows={rows}
+            tableClassName="text-cell"
+            columns={[
+              {
+                key: "app",
+                header: "App",
+                cell: (r) => (
+                  <>
+                    <Link to={paths.app(r.app)} className="font-medium text-ink hover:underline">{r.app}</Link>
+                    <span className="ml-2 text-xs text-ink-muted">{r.source}</span>
+                  </>
+                ),
+              },
+              {
+                key: "status",
+                header: "Status",
+                className: "text-xs",
+                cell: (r) =>
+                  deploying(r.app) ? (
+                    <span className="text-accent">deploying…</span>
+                  ) : r.updateAvailable ? (
+                    <span className="rounded-full bg-accent/10 px-2 py-0.5 font-medium text-accent">update available</span>
+                  ) : !r.checkedAt ? (
+                    <span className="text-ink-muted">not checked yet</span>
+                  ) : !r.comparable ? (
+                    <span className="text-ink-muted">nothing to compare yet</span>
+                  ) : (
+                    <span className="text-accent">up to date</span>
+                  ),
+              },
+              { key: "current", header: "Running", hideBelow: "2xl", className: "font-mono text-xs text-ink-muted", cell: (r) => r.current || "—" },
+              { key: "available", header: "Available", hideBelow: "2xl", className: "font-mono text-xs text-ink-muted", cell: (r) => r.available || "—" },
+              {
+                key: "policy",
+                header: "Policy",
+                className: "text-xs text-ink-muted",
+                cell: (r) => (
+                  <Link to={paths.app(r.app, "config")} className="hover:underline" title="Edit under Config → Runtime">
+                    {POLICY_LABEL[r.policy] ?? r.policy}
+                  </Link>
+                ),
+              },
+              { key: "checked", header: "Checked", hideBelow: "4xl", className: "text-xs text-ink-muted", cell: (r) => (r.checkedAt ? timeAgo(r.checkedAt) : "—") },
+              {
+                key: "actions",
+                header: "",
+                srHeader: "Actions",
+                align: "right",
+                cell: (r) => {
+                  const busy = (update.isPending && update.variables === r.app) || deploying(r.app);
+                  return r.updateAvailable ? (
+                    <Button size="sm" variant="info" onClick={() => update.mutate(r.app)} disabled={busy || applyingAll}>
+                      {busy ? "…" : "Update"}
+                    </Button>
+                  ) : null;
+                },
+              },
+            ]}
+          />
         </div>
       )}
       {status.isError && status.data && <StaleNote what="this table" />}
@@ -202,7 +212,6 @@ function AppsSection() {
   );
 }
 
-const selfUpdateKey = ["self-update"] as const;
 const secretsKey = ["system-secrets"] as const;
 
 // Fog's own release. The check runs on arrival: the section's whole
@@ -212,13 +221,9 @@ const secretsKey = ["system-secrets"] as const;
 // release has just landed.
 function FogSection() {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [msg, setMsg] = useState("");
-  const restart = usePollUntilRestart();
-  const updating = restart.waiting;
 
   const check = useQuery({
-    queryKey: selfUpdateKey,
-    queryFn: () => get<SelfUpdateStatus>("/api/system/self-update"),
+    ...selfUpdateQuery,
     // Every call is a round trip to the release repository, so a remount
     // or a refocus within the minute answers from the last one instead.
     staleTime: 60_000,
@@ -226,6 +231,10 @@ function FogSection() {
     retry: false,
   });
   const status = check.data;
+  const fog = useFogUpdate(status?.currentVersion, status?.queued);
+  const restart = fog.restart;
+  const updating = restart.waiting;
+  const queued = fog.queued;
   const checking = check.isFetching;
   // A transport failure and a check that came back carrying an error are
   // different answers; neither may read as "up to date".
@@ -236,21 +245,6 @@ function FogSection() {
   // is the other half — so an empty one says nothing rather than "unset".
   const settings = useQuery(settingsQuery);
   const repo = (settings.data?.update_base_url ?? "").trim();
-
-  async function apply() {
-    const oldVersion = status?.currentVersion;
-    setMsg("");
-    try {
-      await post("/api/system/self-update");
-    } catch (e) {
-      setMsg(errorText(e, "Update failed"));
-      return;
-    }
-    // Poll until the server is back on a different version, then reload so
-    // the browser picks up the new UI. Past the deadline the page says so —
-    // reloading blind would show whatever is running as if it were the update.
-    restart.begin({ isUp: (s) => !!s.version && s.version !== oldVersion });
-  }
 
   return (
     <Section
@@ -269,20 +263,41 @@ function FogSection() {
           {checking && <Loading label="asking the release repository…" />}
           {!checking && failed && <span className="text-sm text-warn">{failed}</span>}
           {!checking && !failed && status && !updating && (
-            <span className={`text-sm ${status.error ? "text-warn" : "text-accent"}`}>
-              {status.error
+            <span className={`text-sm ${status.error || status.offline ? "text-warn" : "text-accent"}`}>
+              {status.offline
+                ? `The Internet is unreachable, so the release source can't be asked. Running ${status.currentVersion}${
+                    status.updateAvailable ? `; ${status.latestVersion} was available at the last check` : ""
+                  }.`
+                : status.error
                 ? status.error
                 : status.updateAvailable
                   ? `${status.latestVersion} available (running ${status.currentVersion})`
                   : `Up to date (${status.currentVersion})`}
             </span>
           )}
-          {status?.updateAvailable && !updating && !checking && (
-            <Button variant="primary" onClick={apply}>
-              Update &amp; restart
+          {status?.updateAvailable && !updating && !checking && !queued && (
+            <Button variant="primary" onClick={() => void fog.apply()} disabled={fog.starting}>
+              {fog.starting ? "Starting…" : "Update & restart"}
             </Button>
           )}
         </div>
+        {queued && !updating && (
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="flex items-center gap-2 text-sm text-ink">
+              <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-fog-300 border-t-transparent" />
+              {queuedText(queued)}
+            </p>
+            <Button size="sm" onClick={() => void fog.cancel()} disabled={fog.cancelling}>
+              {fog.cancelling ? "Cancelling…" : "Cancel"}
+            </Button>
+          </div>
+        )}
+        {queued?.lastError && !updating && (
+          <p className="text-sm text-warn">The last attempt failed and will be retried: {queued.lastError}</p>
+        )}
+        {fog.gaveUp && !queued && (
+          <p className="text-sm text-warn">The queued update couldn't be installed: {fog.gaveUp}</p>
+        )}
         {updating && (
           <p className="flex items-center gap-2 text-sm text-warn">
             <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-warn/30 border-t-transparent" />
@@ -295,7 +310,7 @@ function FogSection() {
             failed; check again in a minute.
           </p>
         )}
-        {msg && !updating && <p className="text-sm text-warn">{msg}</p>}
+        {fog.error && !updating && <p className="text-sm text-warn">{fog.error}</p>}
         {updating && <p className="text-xs text-ink-muted">This page reloads automatically when the new version is up.</p>}
       </div>
       {settingsOpen && (
@@ -318,7 +333,7 @@ function UpdateSourceModal({ onClose, onSaved }: { onClose: () => void; onSaved:
   const secretsKnown = !!secrets.data;
   const hasToken = secrets.data?.keys.includes("update_basic_auth") ?? false;
   const [authToken, setAuthToken] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const save = useMutation({
     mutationFn: async () => {
@@ -328,6 +343,7 @@ function UpdateSourceModal({ onClose, onSaved }: { onClose: () => void; onSaved:
         await put("/api/system/secrets", { key: "update_basic_auth", value: authToken.trim() });
       }
     },
+    onMutate: err.clear,
     onSuccess: async () => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: settingsQuery.queryKey }),
@@ -337,7 +353,7 @@ function UpdateSourceModal({ onClose, onSaved }: { onClose: () => void; onSaved:
       onSaved();
       onClose();
     },
-    onError: (e) => setError(errorText(e, "Couldn't save the update source")),
+    onError: err.fail("Couldn't save the update source"),
   });
 
   return (
@@ -364,7 +380,7 @@ function UpdateSourceModal({ onClose, onSaved }: { onClose: () => void; onSaved:
           A token is only ever sent to the source it was saved for, and only over https. Moving the source to
           another host deletes it — paste a token for the new host after saving.
         </p>
-        {error && <p className="text-sm text-warn">{error}</p>}
+        <ErrorLine error={err.error} />
         <div className="flex items-center gap-3">
           {/* Disabled until the settings land: saving from an unloaded form
               would write a blank over the stored URL. */}

@@ -15,10 +15,12 @@ import (
 
 func TestReachesFromUsesAndEnvURLs(t *testing.T) {
 	installed := func(n string) bool {
-		return slices.Contains([]string{"glass", "ntfy", "gotenberg", "immich", "victim", "chat"}, n)
+		return slices.Contains([]string{"glass", "ntfy", "gotenberg", "immich", "victim", "home"}, n)
 	}
 	s := &AppSpec{
-		Uses:  []string{"immich", "events", "chat", "notinstalled"},
+		// A grant on fog's own surface is not an app, even if one somehow
+		// carries its name.
+		Uses:  []string{"immich", "events", "home", "notinstalled"},
 		Reach: []string{"glass", "ntfy", "gotenberg"},
 		Env: map[string]string{
 			"GLASS_URL":     "http://glass",

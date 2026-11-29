@@ -6,11 +6,12 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError, post, put, type FederationInfo } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import CopyButton from "../../components/CopyButton";
 import Field from "../../components/Field";
 import { versionLabel } from "../../lib/format";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { Dot, Group, Veil } from "../app/cockpit";
 import SettingsLink from "../../components/SettingsLink";
 import { federationQuery } from "../../queries";
@@ -43,14 +44,12 @@ function Identity({ info }: { info: FederationInfo }) {
   const id = info.identity;
   const r = info.reachability;
   const [url, setUrl] = useState(id.url ?? "");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const saveURL = useMutation({
     mutationFn: (u: string) => put("/api/federation/identity", { url: u }),
-    onSuccess: () => {
-      setError("");
-      return qc.invalidateQueries({ queryKey: federationQuery.queryKey });
-    },
-    onError: (e) => setError(errorText(e, "Couldn't save the address")),
+    onMutate: err.clear,
+    onSuccess: () => qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
+    onError: err.fail("Couldn't save the address"),
   });
   const dirty = url.trim() !== (id.url ?? "");
 
@@ -78,8 +77,8 @@ function Identity({ info }: { info: FederationInfo }) {
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           placeholder="https://fog.your.domain"
-          hint={error || (id.url ? "Heartbeats carry it, so peers learn a change without re-pairing." : "No address yet — peers can't dial this fog, but a peer this fog dials keeps both sides fresh.")}
-          aria-invalid={!!error}
+          hint={err.error || (id.url ? "Heartbeats carry it, so peers learn a change without re-pairing." : "No address yet — peers can't dial this fog, but a peer this fog dials keeps both sides fresh.")}
+          aria-invalid={!!err.error}
         />
         {dirty && (
           <div className="mt-2 flex justify-end gap-2">
@@ -108,12 +107,12 @@ function Identity({ info }: { info: FederationInfo }) {
 function Renew() {
   const qc = useQueryClient();
   const [warning, setWarning] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const renew = useMutation({
     mutationFn: (breakPairings: boolean) => post("/api/federation/identity/renew", { breakPairings }),
+    onMutate: err.clear,
     onSuccess: () => {
       setWarning("");
-      setError("");
       return qc.invalidateQueries({ queryKey: federationQuery.queryKey });
     },
     onError: (e) => {
@@ -121,7 +120,7 @@ function Renew() {
         setWarning(e.message);
         return;
       }
-      setError(errorText(e, "Couldn't renew the identity"));
+      err.set(errorText(e, "Couldn't renew the identity"));
     },
   });
   return (
@@ -130,7 +129,7 @@ function Renew() {
         This fog's identity predates key-bound instance IDs, so it can't pair with a new household until it is renewed. Households already paired keep working.
       </p>
       {warning && <p className="text-hint leading-relaxed text-ink">{warning}</p>}
-      {error && <p className="text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="text-hint text-warn" />
       <div className="flex justify-end gap-2">
         {warning && <Button size="sm" variant="ghost" type="button" onClick={() => setWarning("")}>Cancel</Button>}
         <Button size="sm" variant={warning ? "danger" : "primary"} type="button" disabled={renew.isPending} onClick={() => renew.mutate(!!warning)}>

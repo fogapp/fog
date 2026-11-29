@@ -308,7 +308,9 @@ func (s *Service) Unsubscribe(id int64, adopt bool, force bool) error {
 		// What was only listed cannot be adopted: nothing could fetch it.
 		s.dropDehydrated(sub)
 	}
-	if err := s.deleteSubscription(id); err != nil {
+	err = s.deleteSubscription(id)
+	s.stoppedSync(id)
+	if err != nil {
 		return err
 	}
 	for _, kind := range []string{NoticeRevoked, NoticeQuota} {
@@ -347,9 +349,12 @@ func (s *Service) PeerUnpaired(ctx context.Context, peer *store.FedPeer) {
 			go s.sendEvent(context.WithoutCancel(ctx), peer, contributed, "withdrawn")
 		}
 		for _, sub := range subs {
+			// The pull stops first, as in Unsubscribe: one still placing
+			// files would put the copy straight back after it was removed.
+			s.stopSync(sub.ID)
 			s.removeCopy(&sub, true)
 			s.deleteSubscription(sub.ID)
-			s.stopSync(sub.ID)
+			s.stoppedSync(sub.ID)
 			for _, kind := range []string{NoticeRevoked, NoticeQuota} {
 				s.Store.DismissNoticeByKind(kind, strconv.FormatInt(sub.ID, 10))
 			}
@@ -458,6 +463,31 @@ func clip(s string, n int) string {
 
 // ---- the pull ----
 
+// Resume clears the backoff on every shared folder and asks for a pull of
+// each: after an outage the failures behind those backoffs say nothing
+// about the peers, and waiting them out would leave folders stale for up
+// to a day after the Internet is back.
+func (s *Service) Resume() {
+	subs, err := s.Store.ListFileFedSubscriptions(0)
+	if err != nil {
+		return
+	}
+	for i := range subs {
+		sub := &subs[i]
+		if sub.Status != StatusActive && sub.Status != StatusError {
+			continue
+		}
+		if sub.NextAttemptAt != "" {
+			sub.NextAttemptAt = ""
+			if err := s.updateSubscription(sub); err != nil {
+				s.Log.Warn("files: clearing a backoff after the outage", "subscription", sub.ID, "err", err)
+				continue
+			}
+		}
+		s.SyncSoon(sub.ID)
+	}
+}
+
 // SyncSoon asks for a pull within nudgeSoon.
 func (s *Service) SyncSoon(id int64) {
 	s.syncMu.Lock()
@@ -482,6 +512,10 @@ type runningSync struct {
 func (s *Service) stopSync(id int64) {
 	s.syncMu.Lock()
 	run := s.syncing[id]
+	if s.stopping == nil {
+		s.stopping = map[int64]bool{}
+	}
+	s.stopping[id] = true
 	s.syncMu.Unlock()
 	if run == nil {
 		return
@@ -492,6 +526,15 @@ func (s *Service) stopSync(id int64) {
 	case <-time.After(30 * time.Second):
 		s.Log.Warn("files federation: a pull did not stop in time; removing its copy anyway", "subscription", id)
 	}
+}
+
+// stoppedSync lets pulls of id start again, once its row is gone (a pull
+// then finds nothing to pull) or stayed after a failed delete. SQLite
+// reuses a deleted row's ID, so the mark can't outlive the row.
+func (s *Service) stoppedSync(id int64) {
+	s.syncMu.Lock()
+	delete(s.stopping, id)
+	s.syncMu.Unlock()
 }
 
 // SyncNow runs a pull as a job, refusing to stack.
@@ -514,6 +557,10 @@ func (s *Service) SyncNow(id int64) (jobs.Job, error) {
 // Sync is one pull. p may be nil.
 func (s *Service) Sync(ctx context.Context, id int64, p *jobs.Progress) error {
 	s.syncMu.Lock()
+	if s.stopping[id] {
+		s.syncMu.Unlock()
+		return ErrNotActive
+	}
 	if s.syncing[id] != nil {
 		s.syncMu.Unlock()
 		return ErrSyncBusy
@@ -1454,6 +1501,11 @@ func (s *Service) SyncLoop(ctx context.Context) {
 	last := map[int64]time.Time{}
 	sem := make(chan struct{}, syncsAtOnce)
 	loop.Every(ctx, 10*time.Second, 10*time.Second, func(ctx context.Context) {
+		// Shared folders come from other households. With the Internet
+		// down a pull can only fail and push its next attempt further out.
+		if s.Offline != nil && s.Offline() {
+			return
+		}
 		now := time.Now()
 		subs, err := s.Store.ListFileFedSubscriptions(0)
 		if err != nil {
@@ -1529,7 +1581,9 @@ func (s *Service) Guard(rel string) error {
 		return fmt.Errorf("added by %s — theirs to change; make a copy to edit, or reject it", name)
 	}
 	subs, err := s.subscriptions()
-	if err != nil {
+	if err != nil || len(subs) == 0 {
+		// No replica folder to be inside: nothing below needs the name the
+		// disk gives rel, which costs a listing of every directory above it.
 		return nil
 	}
 	// The write is judged by the name the disk gives what it reaches: on a

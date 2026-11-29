@@ -10,7 +10,7 @@ func (s *Store) SetAppAPITokenDigest(appID int64, digest string) error {
 }
 
 func (s *Store) AppByAPITokenDigest(digest string) (*App, error) {
-	appID, err := queryOne(s.db, scanValue[int64], `SELECT app_id FROM app_api_tokens WHERE digest = ?`, digest)
+	appID, err := queryOne(s.rdb, scanValue[int64], `SELECT app_id FROM app_api_tokens WHERE digest = ?`, digest)
 	if err != nil {
 		return nil, err
 	}

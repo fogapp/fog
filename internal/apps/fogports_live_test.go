@@ -25,6 +25,9 @@ func TestLiveReclaimFogPorts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live")
 	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed")
+	}
 	livetest.Lock(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
@@ -49,7 +52,7 @@ func TestLiveReclaimFogPorts(t *testing.T) {
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", evil, fog).Run() })
 	if out, err := docker("run", "-d", "--name", evil, "--restart", "unless-stopped",
 		"--label", "fog.app=evil"+sfx, "-p", pub, liveNetImage, "sleep", "3600"); err != nil {
-		t.Fatalf("app: %s", out)
+		t.Fatalf("app: %v: %s", err, out)
 	}
 	// fog's own container, wanting the port: refused while the app holds it.
 	if out, err := docker("run", "-d", "--name", fog, "-p", pub, liveNetImage, "sleep", "3600"); err == nil {

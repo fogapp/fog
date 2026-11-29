@@ -8,7 +8,6 @@ import (
 	"gitea.lan/matthew/fog/internal/appevents"
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/catalog"
-	"gitea.lan/matthew/fog/internal/chat"
 	"gitea.lan/matthew/fog/internal/config"
 	"gitea.lan/matthew/fog/internal/fed"
 	"gitea.lan/matthew/fog/internal/feedback"
@@ -52,8 +51,8 @@ func newServerForTest(cfg config.Config, st *store.Store, deps Deps, log *slog.L
 	if deps.Keys == nil {
 		deps.Keys = &signing.Keyring{Store: st, Vault: deps.Vault}
 	}
-	if deps.Chat == nil {
-		deps.Chat = NewChatService(cfg, st, deps.Fed, log)
+	if deps.Push == nil {
+		deps.Push = NewPushSender(st, deps.Vault, nil, log)
 	}
 	srv := New(cfg, st, deps, log)
 	// The store reads fog's own catalogs from the catalog package's
@@ -61,12 +60,8 @@ func newServerForTest(cfg config.Config, st *store.Store, deps Deps, log *slog.L
 	srv.catalogs.Seed = os.DirFS(filepath.Join("..", "catalog", "testdata", "catalogs"))
 	srv.catalogs.SetRemotes(catalog.DefaultRemotes)
 	hooks := srv.Hooks()
-	deps.Fed.PeopleFor = deps.Chat.Fed.PeopleFor
 	deps.Fed.FeedbackFor = hooks.FeedbackFor
 	deps.Fed.OnFeedback = hooks.OnFeedback
 	deps.FilesFed.AppNotify = hooks.FilesChanged
-	if deps.Chat.Notify == nil {
-		deps.Chat.Notify = &chat.Notifier{Svc: deps.Chat, Vault: deps.Vault, NameFor: hooks.DisplayName}
-	}
 	return srv
 }

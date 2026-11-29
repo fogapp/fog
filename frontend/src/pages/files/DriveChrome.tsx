@@ -12,6 +12,7 @@ import { APPS_DIR, CONTENT_DIR } from "../../lib/volumePlacement";
 import { DRIVE_GUTTER } from "./gutter";
 import { buttonClass } from "../../components/Button";
 import { displayName } from "../../lib/displayName";
+import { Hint } from "@/fog-ui/fog/hint";
 
 export const tool = buttonClass();
 
@@ -96,8 +97,8 @@ export function PathBar({ rel, at, tail, history }: {
   return (
     <nav aria-label="Folder path" className={`flex shrink-0 items-center gap-1 overflow-x-auto border-b border-hair py-1.5 text-[11px] text-ink-muted ${DRIVE_GUTTER}`}>
       <span className="mr-1.5 flex shrink-0 overflow-hidden rounded-md border border-edge" role="group" aria-label="History">
-        <button type="button" onClick={history.back} disabled={!history.canBack} className={navBtn} title="Back" aria-label="Back">‹</button>
-        <button type="button" onClick={history.forward} disabled={!history.canForward} className={`${navBtn} border-l border-edge`} title="Forward" aria-label="Forward">›</button>
+        <Hint text="Back"><button type="button" onClick={history.back} disabled={!history.canBack} className={navBtn} aria-label="Back">‹</button></Hint>
+        <Hint text="Forward"><button type="button" onClick={history.forward} disabled={!history.canForward} className={`${navBtn} border-l border-edge`} aria-label="Forward">›</button></Hint>
       </span>
       <FileIcon category="folder" className="h-3.5 w-3.5 shrink-0 opacity-70" />
       {crumbs.length === 0 ? (

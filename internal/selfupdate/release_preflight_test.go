@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 // release.sh's preflight, run for real against a scratch repo: it must
@@ -253,7 +255,7 @@ func TestReleaseVersionRuleIsTheGoParsers(t *testing.T) {
 		"v1.0.0-.", "v1.0.0-rc..1", "v1.0.0-", "v01.0.0", "v1.0.00", "v1.0.0-rc.01", "v1.0.0-rc_1", "v1.0", "1.0.0",
 		"v1.0.0-rc.1;id", "v1234567890.0.0", "v1.0.0+build",
 	} {
-		goOK := ValidVersion(v) && !strings.Contains(v, "+")
+		goOK := release.ValidVersion(v) && !strings.Contains(v, "+")
 		if got := re.MatchString(v); got != goOK {
 			t.Errorf("release.sh's pattern on %q: %v, the Go parser: %v", v, got, goOK)
 		}

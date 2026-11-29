@@ -14,11 +14,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/chunkstore"
 	"gitea.lan/matthew/fog/internal/fsx"
+	"gitea.lan/matthew/fog/internal/notify"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -89,6 +89,52 @@ func PolicyFor(v string) HistoryPolicy {
 	return HistoryPolicy{14, 8, 12}
 }
 
+// offsiteBackedPolicy is the most history the local store keeps of an app
+// whose backups the bucket provably holds: a week of nights, a month of
+// weeks and a quarter of months is what a restore reaches for, and the
+// rest only takes disk the apps need.
+var offsiteBackedPolicy = HistoryPolicy{7, 4, 3}
+
+// localKeep picks the backups (newest first) the local store keeps of one
+// app. Without a healthy offsite copy (OffsiteCover) that is the setting's
+// whole history: the local store is then the only history there is.
+//
+// With one, a tier shrinks toward offsiteBackedPolicy only where the
+// bucket's own retention reaches at least as far: its newest Recent cover
+// the nights (and, at one a night, the weeks) the setting keeps, its
+// Monthly the months. And even then a backup the full history keeps goes
+// only when the bucket stores that very backup and keeps it — so trimming
+// never drops one still waiting in the upload queue, nor one the bucket's
+// retention would not keep as long as the local store would have.
+func (m *Manager) localKeep(app string, list []store.Backup, p HistoryPolicy) map[int64]bool {
+	full := keepByHistory(list, p)
+	if m.OffsiteCover == nil || app == "" {
+		return full
+	}
+	cover, ok := m.OffsiteCover(app, list)
+	if !ok {
+		return full
+	}
+	short := p
+	if cover.Recent >= p.Daily {
+		short.Daily = min(p.Daily, offsiteBackedPolicy.Daily)
+	}
+	if cover.Recent >= 7*p.Weekly {
+		short.Weekly = min(p.Weekly, offsiteBackedPolicy.Weekly)
+	}
+	if cover.Monthly >= p.Monthly {
+		short.Monthly = min(p.Monthly, offsiteBackedPolicy.Monthly)
+	}
+	trimmed := keepByHistory(list, short)
+	keep := map[int64]bool{}
+	for id := range full {
+		if trimmed[id] || !cover.Held[id] {
+			keep[id] = true
+		}
+	}
+	return keep
+}
+
 // keepByHistory picks the backups (newest first) a policy keeps; the newest
 // keepNewest are always among them.
 func keepByHistory(list []store.Backup, p HistoryPolicy) map[int64]bool {
@@ -145,6 +191,9 @@ func HasFiles(b *store.Backup) bool { return hasClassic(b) || b.StoreSnapshot !=
 // rebuilt into a scratch directory beside the store, every file verified as
 // it is written. release removes the scratch copy.
 func (m *Manager) BackupFiles(ctx context.Context, b *store.Backup) (dir string, release func(), err error) {
+	if b, err = m.settled(ctx, b); err != nil {
+		return "", nil, err
+	}
 	if hasClassic(b) {
 		return b.Path, func() {}, nil
 	}
@@ -184,6 +233,10 @@ type BackupFile struct {
 
 // ListBackupFiles names a backup's files.
 func (m *Manager) ListBackupFiles(b *store.Backup) ([]BackupFile, error) {
+	b, err := m.settled(context.Background(), b)
+	if err != nil {
+		return nil, err
+	}
 	if hasClassic(b) {
 		ents, err := os.ReadDir(b.Path)
 		if err != nil {
@@ -214,6 +267,10 @@ func (m *Manager) ListBackupFiles(b *store.Backup) ([]BackupFile, error) {
 // OpenBackupFile streams one file of a backup, from its directory or from
 // the store (verified as it is read; a mismatch is the stream's error).
 func (m *Manager) OpenBackupFile(b *store.Backup, name string) (io.ReadCloser, int64, error) {
+	b, err := m.settled(context.Background(), b)
+	if err != nil {
+		return nil, 0, err
+	}
 	if hasClassic(b) {
 		f, err := os.Open(filepath.Join(b.Path, filepath.Base(name)))
 		if err != nil {
@@ -340,20 +397,115 @@ func (m *Manager) importClassic(ctx context.Context, budget time.Duration) {
 // ---- space ----
 
 func diskUse(dir string) (used, total uint64, ok bool) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dir, &st); err != nil {
+	total, free, err := fsx.DiskSpace(dir)
+	if err != nil || total == 0 {
 		return 0, 0, false
 	}
-	total = st.Blocks * uint64(st.Bsize)
-	free := st.Bavail * uint64(st.Bsize)
-	if total == 0 {
-		return 0, 0, false
-	}
-	return total - free, total, true
+	return total - min(free, total), total, true
 }
 
 // diskUseSeam lets tests fill the disk.
 var diskUseSeam = diskUse
+
+// MinFreeBytes and MinFreeFrac: a backup — an app's or Drive's — stops
+// before it leaves the backup disk with less than the larger of these
+// free, so one that has outgrown its disk fails one run instead of filling
+// the disk the apps, their backups and the offsite spool all share.
+const (
+	MinFreeBytes = 2 << 30
+	MinFreeFrac  = 0.05
+)
+
+// FreeFloor is the free space a backup leaves untouched on a disk of total
+// bytes.
+func FreeFloor(total int64) int64 {
+	return max(int64(MinFreeBytes), int64(float64(total)*MinFreeFrac))
+}
+
+// ErrBackupDiskFull is a backup refused before it started writing, for
+// want of room on the backup disk.
+var ErrBackupDiskFull = errors.New("the backup disk is nearly full")
+
+// defaultBackupNeed is what an app's first backup is assumed to take: with
+// nothing to go by, enough that a disk on its last gigabyte is not filled.
+const defaultBackupNeed = 1 << 30
+
+// packScratch is what the store holds in tmp/ while it writes: a pack's
+// spool and the pack being written from it.
+const packScratch = 2 * chunkstore.DefaultPackSize
+
+// storeAdds estimates what writing a backup of size bytes into the store
+// adds to it: as much as the app's last store copy added (New), never more
+// than the backup itself; the whole backup when there is no copy to go by.
+// skip is a backup id not to go by (the one about to be written).
+func (m *Manager) storeAdds(appID, skip, size int64) int64 {
+	list, err := m.Store.ListBackups(appID, 5)
+	if err != nil {
+		return size
+	}
+	for _, b := range list {
+		if b.ID == skip || b.StoreSnapshot == "" || b.StoreError != "" {
+			continue
+		}
+		cs, err := m.ChunkStore()
+		if err != nil {
+			return size
+		}
+		snap, err := cs.Snapshot(b.StoreSnapshot)
+		if err != nil {
+			continue
+		}
+		return min(snap.New, size)
+	}
+	return size
+}
+
+// backupNeed estimates the room an app's next backup takes on the backup
+// disk: its snapshot directory, as big as the last one was, and what the
+// store copy of that adds. The directory is retired once the store holds
+// it, but both are on the disk at once.
+func (m *Manager) backupNeed(appName string) int64 {
+	app, err := m.Store.AppByName(appName)
+	if err != nil {
+		return defaultBackupNeed + packScratch
+	}
+	list, err := m.Store.ListBackups(app.ID, 1)
+	if err != nil || len(list) == 0 || list[0].SizeBytes <= 0 {
+		return defaultBackupNeed + packScratch
+	}
+	size := list[0].SizeBytes
+	return size + m.storeAdds(app.ID, 0, size) + packScratch
+}
+
+// ensureRoom makes sure the backup disk can take need more bytes and still
+// keep its free floor. Short of that, it clears what the store has let go
+// and thins the oldest history (makeRoom) before anything is written; if
+// that is still not enough the write is refused, with what it needed —
+// filling the disk would fail it anyway, part way, and take every other
+// writer on that disk down with it. what names the write for the message.
+func (m *Manager) ensureRoom(ctx context.Context, what string, need int64) error {
+	root := m.baseDir()
+	fits := func() (avail, floor int64, ok bool) {
+		used, total, known := diskUseSeam(root)
+		if !known {
+			return 0, 0, true // can't tell; the write itself will say
+		}
+		avail, floor = int64(total)-int64(used), FreeFloor(int64(total))
+		return avail, floor, avail-need >= floor
+	}
+	if _, _, ok := fits(); ok {
+		return nil
+	}
+	if cs, err := m.ChunkStore(); err == nil {
+		m.makeRoom(ctx, cs, need)
+	}
+	avail, floor, ok := fits()
+	if ok {
+		return nil
+	}
+	return fmt.Errorf("%w: %s free on %s, and %s needs about %s while %s must stay free, even after clearing what the backup store could spare. Not writing it rather than fill the disk — free some space there or give backups a bigger disk in Settings → Storage → Drive",
+		ErrBackupDiskFull, fsx.HumanBytes(avail), root, what, fsx.HumanBytes(need), fsx.HumanBytes(floor))
+}
 
 // guardSpace makes room when the backup disk is nearly full, so tonight's
 // backups still land. First it collects what is already unreferenced —
@@ -363,17 +515,50 @@ var diskUseSeam = diskUse
 // newest keepNewest nor its newest verified one, collecting after each
 // round. It says what it did in plain words.
 func (m *Manager) guardSpace(ctx context.Context, cs *chunkstore.Store) {
+	m.makeRoom(ctx, cs, 0)
+}
+
+// makeRoom is guardSpace for a write of need bytes about to land (0 for
+// none): besides a nearly full disk, it acts when the disk is short of
+// need above its free floor (FreeFloor), and it stops thinning as soon as
+// the write fits and the disk is back under the line — not at the lower
+// target a nearly full disk is brought down to, since a backup that is
+// merely short of room needs only its own room.
+func (m *Manager) makeRoom(ctx context.Context, cs *chunkstore.Store, need int64) {
 	root := m.baseDir()
 	used, total, ok := diskUseSeam(root)
-	if !ok || float64(used) < spaceHigh*float64(total) {
+	if !ok {
 		return
+	}
+	short := func(used, total uint64) bool {
+		return need > 0 && int64(total)-int64(used)-need < FreeFloor(int64(total))
+	}
+	high := float64(used) >= spaceHigh*float64(total)
+	if !high && !short(used, total) {
+		m.roomLatch().Clear()
+		return
+	}
+	stopAt := spaceHigh
+	if high {
+		stopAt = spaceTarget
+	}
+	enough := func() bool {
+		used, total, ok := diskUseSeam(root)
+		return !ok || (float64(used) < stopAt*float64(total) && !short(used, total))
 	}
 	// Collecting and thinning only help when the store is what fills the
 	// disk: a backup folder sharing a disk with Drive or media must not give
 	// up its backups for space it never held. (What is deleted but not yet
 	// collected still counts as the store's.)
-	if st, err := cs.Stats(); err == nil && float64(st.Bytes) < 0.1*float64(used) {
-		m.notifyNoRoom("The disk the backups are on is nearly full, but the backups take little of it, so fog is keeping them all. New backups may fail until there is more room — Settings → Storage → Drive.")
+	// A write about to land still has what is already let go collected for
+	// it: that gives up no history, whatever else fills the disk.
+	little := func() bool {
+		st, err := cs.Stats()
+		return err == nil && float64(st.Bytes) < 0.1*float64(used)
+	}
+	const littleMsg = "The disk the backups are on is nearly full, but the backups take little of it, so fog is keeping them all. New backups may fail until there is more room — Settings → Storage → Drive."
+	if need == 0 && little() {
+		m.notifyNoRoom(littleMsg)
 		return
 	}
 	// A collection that cannot run frees nothing, so nothing is thinned
@@ -383,7 +568,11 @@ func (m *Manager) guardSpace(ctx context.Context, cs *chunkstore.Store) {
 		m.notifyNoRoom("Fog could not clear space in the backup store, so it is keeping every backup. New backups may fail until there is more room — Settings → Storage → Drive.")
 		return
 	}
-	if used, total, ok = diskUseSeam(root); !ok || float64(used) < spaceTarget*float64(total) {
+	if enough() {
+		return
+	}
+	if little() {
+		m.notifyNoRoom(littleMsg)
 		return
 	}
 	candidates := m.thinnable()
@@ -416,13 +605,14 @@ func (m *Manager) guardSpace(ctx context.Context, cs *chunkstore.Store) {
 		if !collect() {
 			break
 		}
-		if used, total, ok = diskUseSeam(root); !ok || float64(used) < spaceTarget*float64(total) {
+		if enough() {
 			break
 		}
 	}
 	if thinned > 0 {
-		m.Notify("Backup disk was nearly full",
-			fmt.Sprintf("Fog removed the %d oldest backups to make room for new ones. Your recent history is untouched; to keep more, give backups a bigger disk in Settings → Storage → Drive.", thinned), false)
+		msg := fmt.Sprintf("Fog removed the %d oldest backups to make room for new ones. Your recent history is untouched; to keep more, give backups a bigger disk in Settings → Storage → Drive.", thinned)
+		m.Store.CreateNotice(NoticeThinned, "", "Old backups were removed to make room", msg)
+		m.Notify("Backup disk was nearly full", msg, false)
 		m.Store.Audit("system", "backup.thin", "", fmt.Sprintf(`{"removed":%d}`, thinned))
 	} else {
 		m.notifyNoRoom("There is no older history left to remove. New backups may fail until the backup disk has more room — Settings → Storage → Drive.")
@@ -447,9 +637,17 @@ func (m *Manager) collectNow(ctx context.Context, cs *chunkstore.Store) bool {
 	return true
 }
 
+// roomLatch is the Inbox notice notifyNoRoom keeps up while the disk is
+// short: the push is once a day and may not arrive at all.
+func (m *Manager) roomLatch() *notify.Latch {
+	m.roomOnce.Do(func() { m.room = &notify.Latch{Store: m.Store, Kind: NoticeDiskFull} })
+	return m.room
+}
+
 // notifyNoRoom says the backup disk is nearly full and fog can do no more
 // about it — once a day: guardSpace looks again every hour.
 func (m *Manager) notifyNoRoom(msg string) {
+	m.roomLatch().Raise("The backup disk is nearly full", msg)
 	if m.spaceAlerts.Allow("backup-disk", 24*time.Hour, time.Now()) {
 		m.Notify("Backup disk is nearly full", msg, false)
 	}

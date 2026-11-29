@@ -5,7 +5,7 @@
 
 export { Spinner, Loading, LoadError, StaleNote } from "./components/Async";
 export { default as AppFolderChoices } from "./components/AppFolderChoices";
-export { default as AvatarMenu } from "./components/AvatarMenu";
+export { default as Dock } from "./components/Dock";
 export { default as Badge } from "./components/Badge";
 export { default as Button } from "./components/Button";
 export { default as CommandPalette } from "./components/CommandPalette";
@@ -16,7 +16,7 @@ export { default as Field, Select, TextArea, FilterInput } from "./components/Fi
 export { default as FileIcon } from "./components/FileIcon";
 export { default as GitAccess } from "./components/GitAccess";
 export { default as FeedbackButton } from "./components/FeedbackButton";
-export { default as InboxBell } from "./components/InboxBell";
+export { InboxBellTrigger, InboxPopover } from "./components/InboxBell";
 export { default as Layout } from "./components/Layout";
 export { default as Logo } from "./components/Logo";
 export { default as Markdown } from "./components/MarkdownImpl";
@@ -32,7 +32,7 @@ export { default as SetupPanel } from "./components/SetupPanel";
 export { default as Sidebar } from "./components/Sidebar";
 export { default as SpecEditor } from "./components/SpecEditor";
 export { default as StateBadge, StateDot } from "./components/StateBadge";
-export { default as Tabs } from "./components/Tabs";
+export { Tabs, TabList, TabPanel } from "./components/Tabs";
 export { default as Terminal } from "./components/Terminal";
 export { default as Toggle } from "./components/Toggle";
 export { default as PeerShareComposer } from "./components/files/PeerShareComposer";

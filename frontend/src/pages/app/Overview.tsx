@@ -1,5 +1,6 @@
 // The overview tab's left column: the app in its own words — the fog.yaml
-// notes and the markdown in its repo root — under a deploy in progress.
+// notes and the markdown in its repo root — under a line saying a deploy is
+// in progress, when one is (its log is on the Updates tab).
 // What needs you heads the right column (useNeeds, NeedsGroup), above the
 // standing facts (version, container, Drive, federation), so the readme
 // opens the page and nothing here is a second editor. Also the
@@ -17,6 +18,7 @@ import { Loading, Spinner } from "../../components/Async";
 import Button from "../../components/Button";
 import CancelDeploy from "../../components/CancelDeploy";
 import Markdown from "../../components/Markdown";
+import { TabList, TabPanel, Tabs } from "../../components/Tabs";
 import { formatBytes } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import type { AppVolume } from "../../lib/useAppData";
@@ -188,10 +190,10 @@ export function useNeeds({ name, detail, status, container, deployStatus, volume
 
 // The findings as the standing column's first group. The column is narrow,
 // so each finding stacks: its words, then its fixes under them.
-export function NeedsGroup({ needs, gap }: { needs: Need[]; gap: string }) {
+export function NeedsGroup({ needs, gap, first = true }: { needs: Need[]; gap: string; first?: boolean }) {
   if (needs.length === 0) return null;
   return (
-    <Group title="Needs you" first gap={gap}>
+    <Group title="Needs you" first={first} gap={gap}>
       <div className="flex flex-col gap-2">
         {needs.map((n) => (
           <div key={n.key} className="rounded-lg border border-warn/30 bg-warn/10 px-3.5 py-3">
@@ -220,16 +222,17 @@ export function Overview({ name, detail, deployStatus }: {
 
   return (
     <div>
+      {/* The deploy itself — stage and log — lives on the Updates tab; here
+          it is one highlighted line saying it's happening, with the way out. */}
       {deploying && deployStatus?.current && (
-        <Group title="Deploying" first right={<CancelDeploy name={name} stage={deployStatus.current.stage} />}>
-          <div className="rounded-lg border border-veil-edge bg-veil px-4 py-3">
-            <p className="flex items-center gap-2 text-cell text-ink">
-              <Spinner />
-              {deployStatus.current.stage || "working"}…
-            </p>
-            <pre className="mt-2 max-h-40 overflow-y-auto rounded border border-hair bg-code p-2 font-mono text-xs text-ink-muted">{deployStatus.current.log}</pre>
-          </div>
-        </Group>
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent/[.07] px-4 py-3">
+          <p className="flex min-w-0 items-center gap-2 text-cell text-ink">
+            <Spinner />
+            <span>Deploy in progress…</span>
+            <Link to={paths.app(name, "updates")} className="text-hint text-accent hover:text-accent-hover">View on Updates</Link>
+          </p>
+          <CancelDeploy name={name} stage={deployStatus.current.stage} />
+        </div>
       )}
 
       {/* No heading: the readme pills are the top of the page. */}
@@ -257,25 +260,8 @@ function Docs({ name, notes, fromRepo, docs }: { name: string; notes?: string; f
   const doc = useAppDoc(name, active?.file);
 
   if (!active) return null;
-  return (
-    <div>
-      {tabs.length > 1 && (
-        <div className="mb-4 flex flex-wrap gap-1.5">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setPicked(t.id)}
-              aria-pressed={t.id === active.id}
-              className={`whitespace-nowrap rounded-full border px-2.5 py-[3px] text-xs transition-colors ${
-                t.id === active.id ? "border-accent/30 bg-accent/10 text-accent" : "border-veil-edge text-ink-muted hover:text-ink"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-      )}
+  const panel = (
+    <>
       {!active.file ? (
         <Description key="fog" text={notes ?? ""} hint={fromRepo ? "From fog.yaml in the app's repository." : undefined} />
       ) : !doc.data ? (
@@ -289,7 +275,16 @@ function Docs({ name, notes, fromRepo, docs }: { name: string; notes?: string; f
           hint={`${active.file} in the app's repository.${doc.data.truncated ? " Only the first part is shown." : ""}`}
         />
       )}
-    </div>
+    </>
+  );
+  if (tabs.length < 2) return <div>{panel}</div>;
+  return (
+    <Tabs value={active.id} onChange={setPicked}>
+      <div className="mb-4">
+        <TabList variant="chips" label="Documentation" items={tabs} />
+      </div>
+      <TabPanel value={active.id}>{panel}</TabPanel>
+    </Tabs>
   );
 }
 

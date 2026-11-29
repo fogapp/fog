@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"gitea.lan/matthew/fog/internal/fsx"
 )
 
 // reservedSubdirs are the directories fog keeps under ReservedDir.
@@ -55,7 +57,7 @@ func prepareReserved(root, res string) error {
 	// The reserved directory is fog's; keep other uids out of staging.
 	os.Chmod(res, 0o700)
 	for _, name := range reservedSubdirs {
-		if err := probeWrite(filepath.Join(res, name)); err != nil {
+		if err := fsx.CanWrite(filepath.Join(res, name)); err != nil {
 			return err
 		}
 	}
@@ -141,17 +143,4 @@ func pathOwner(path string) (uid int, ok bool) {
 		return 0, false
 	}
 	return int(st.Uid), true
-}
-
-// probeWrite creates and removes one file of fog's own, named so that an
-// operator who ever sees one knows whose it is.
-func probeWrite(dir string) error {
-	f, err := os.CreateTemp(dir, ".fog-probe-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	f.Close()
-	os.Remove(name)
-	return nil
 }

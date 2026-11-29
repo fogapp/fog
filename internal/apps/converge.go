@@ -3,6 +3,7 @@ package apps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/execx"
+	"gitea.lan/matthew/fog/internal/glass"
 )
 
 // converge brings containers to the new spec. Strategy "swap" (default, when
@@ -64,8 +66,11 @@ func (e *Engine) converge(ctx context.Context, name string, spec *AppSpec, logBu
 	io.WriteString(logBuf, "blue-green: starting new replica\n")
 	// --no-deps: sidecars are converged after the swap (below); recreating a
 	// changed sidecar here would take it down while both replicas need it.
-	if err := composeStep("starting the new replica", "up", "-d", "--no-recreate", "--no-deps", "--pull", "missing",
-		"--scale", name+"=2", name); err != nil {
+	_, started := glass.StartSpan(ctx, "custom", "converge: start new replica", "")
+	err := composeStep("starting the new replica", "up", "-d", "--no-recreate", "--no-deps", "--pull", "missing",
+		"--scale", name+"=2", name)
+	started.End(err)
+	if err != nil {
 		return err
 	}
 
@@ -90,7 +95,14 @@ func (e *Engine) converge(ctx context.Context, name string, spec *AppSpec, logBu
 	}
 	newID := candidates[0]
 
-	if healthy := e.waitHealthy(ctx, newID, spec, 120*time.Second); !healthy {
+	_, waited := glass.StartSpan(ctx, "custom", "converge: wait for health", "")
+	healthy := e.waitHealthy(ctx, newID, spec, 120*time.Second)
+	if !healthy {
+		waited.End(errors.New("never became healthy"))
+	} else {
+		waited.End(nil)
+	}
+	if !healthy {
 		io.WriteString(logBuf, "new replica failed health check; rolling back\n")
 		// The rollback must survive a cancelled deploy — otherwise a timeout
 		// strands two replicas of the app, one of them known-bad.
@@ -108,6 +120,7 @@ func (e *Engine) converge(ctx context.Context, name string, spec *AppSpec, logBu
 	// for the next swap to trip over.
 	drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancelDrain()
+	_, drained := glass.StartSpan(ctx, "custom", "converge: drain old replica", "")
 	for _, network := range oldNetworks {
 		e.Docker.NetworkDisconnect(drainCtx, network, old, false)
 	}
@@ -117,9 +130,13 @@ func (e *Engine) converge(ctx context.Context, name string, spec *AppSpec, logBu
 	if err := e.Docker.Remove(drainCtx, old, false); err != nil {
 		e.Log.Warn("blue-green drain: rm failed, old replica left behind", "app", name, "container", old, "err", err)
 	}
+	drained.End(nil)
 
 	// Recreate/refresh worker processes and prune leftovers.
-	return composeStep("converging worker processes", "up", "-d", "--remove-orphans")
+	_, workers := glass.StartSpan(ctx, "custom", "converge: worker processes", "")
+	err = composeStep("converging worker processes", "up", "-d", "--remove-orphans")
+	workers.End(err)
+	return err
 }
 
 // servingNetworks are the networks of fog's own that c answers on. A swap asks
@@ -245,9 +262,40 @@ func (e *Engine) waitHealthy(ctx context.Context, id string, spec *AppSpec, time
 				}
 			}
 		}
-		if !sleep(2 * time.Second) {
+		// Often: the probe is one local HTTP GET, and every moment between
+		// the replica coming up and fog noticing is a moment the deploy waits.
+		if !sleep(healthPoll) {
 			return false
 		}
 	}
 	return false
+}
+
+// healthPoll is how often waitHealthy probes a booting replica.
+const healthPoll = 500 * time.Millisecond
+
+// pullMissing downloads the images app's rendered compose file names that
+// are not on this machine yet, ahead of the steps that would otherwise pull
+// them while holding something others wait on. Only a pull that ran out
+// its time fails the deploy: any other failure is left for the step that
+// needs the image to meet and report in full, as it always has — which
+// also covers a Compose too old to know the flag.
+func (e *Engine) pullMissing(ctx context.Context, name string, log io.Writer) error {
+	pctx, cancel := context.WithTimeout(ctx, convergeTimeout)
+	defer cancel()
+	cmd := e.Mat.ComposeCmd(pctx, name, "pull", "--policy", "missing", "--quiet")
+	cmd.Stdout = log
+	cmd.Stderr = log
+	err := execx.Step(pctx, convergeTimeout, "downloading images", cmd)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if pctx.Err() != nil {
+		return fmt.Errorf("downloading the app's images did not finish in %s, so nothing was changed", convergeTimeout)
+	}
+	fmt.Fprintf(log, "note: could not download images ahead of the switchover (%v); carrying on\n", err)
+	return nil
 }

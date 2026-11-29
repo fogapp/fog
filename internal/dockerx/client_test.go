@@ -42,6 +42,35 @@ func TestLogsErrorCarriesTheDaemonMessage(t *testing.T) {
 	}
 }
 
+// LogsSince asks for stamped lines after the cursor and hands back the
+// demultiplexed text.
+func TestLogsSinceAsksForStampedLinesAfterTheCursor(t *testing.T) {
+	var query string
+	c := engineClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+		payload := "2026-11-28T03:36:16.5Z {\"msg\":\"Request\"}\n"
+		frame := []byte{1, 0, 0, 0, 0, 0, 0, byte(len(payload))}
+		w.Write(append(frame, payload...))
+	}))
+	rc, err := c.LogsSince(context.Background(), "abc", "1795842976.000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	b, _ := io.ReadAll(rc)
+	if string(b) != "2026-11-28T03:36:16.5Z {\"msg\":\"Request\"}\n" {
+		t.Errorf("body = %q", b)
+	}
+	for _, want := range []string{"since=1795842976.000000001", "timestamps=1", "stdout=1", "stderr=1"} {
+		if !strings.Contains(query, want) {
+			t.Errorf("query %q lacks %q", query, want)
+		}
+	}
+	if strings.Contains(query, "follow") || strings.Contains(query, "tail") {
+		t.Errorf("query %q should neither follow nor tail", query)
+	}
+}
+
 // networkEngine answers the network lookup with lookup, the create with
 // create, and counts the creates.
 type networkEngine struct {

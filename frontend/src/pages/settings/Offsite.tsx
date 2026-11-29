@@ -15,11 +15,12 @@ import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
 import Field, { Select } from "../../components/Field";
 import Toggle from "../../components/Toggle";
-import { LoadError, Loading, errorText, phaseOf } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, errorText, phaseOf } from "../../components/Async";
 import { formatBytes, timeAgo } from "../../lib/format";
 import { useJob } from "../../lib/useJob";
 import { Link } from "react-router-dom";
 import { paths } from "../../lib/paths";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { SettingsPage } from "./Frame";
 import { useSettingsForm } from "./useSettingsForm";
 
@@ -50,7 +51,7 @@ export default function Offsite() {
   const [editing, setEditing] = useState<string | null>(null);
   const [form, setForm] = useState<Form>(EMPTY);
   const [advanced, setAdvanced] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [result, setResult] = useState<{ name: string; probe: OffsiteProbe; setup?: B2SetupReport } | null>(null);
   // B2 targets default to fog making the bucket and key; "manual" is the
   // existing-bucket form.
@@ -71,14 +72,14 @@ export default function Offsite() {
   const preset = presets.data?.presets.find((p) => p.id === form.provider);
 
   const closeForm = () => {
-    setAdding(false); setEditing(null); setForm(EMPTY); setError(""); setAdvanced(false); setManual(false); setObjectLock(true);
+    setAdding(false); setEditing(null); setForm(EMPTY); err.clear(); setAdvanced(false); setManual(false); setObjectLock(true);
   };
   const openAdd = () => {
     const p = presets.data?.presets.find((x) => x.id === "b2");
     setForm({ ...EMPTY, name: list.length ? "" : "backblaze", bucket: suggestBucket(), region: p?.region ?? "", pricePerTb: String(p?.pricePerTb ?? 6.95), pathStyle: p?.pathStyle ?? true });
     setAdding(true);
     setEditing(null);
-    setError("");
+    err.clear();
   };
   const choosePreset = (id: string) => {
     const p = presets.data?.presets.find((x) => x.id === id);
@@ -92,53 +93,59 @@ export default function Offsite() {
     });
     setEditing(t.name);
     setAdding(false);
-    setError("");
+    err.clear();
   };
 
   const add = useMutation({
     mutationFn: () => post<OffsiteSaved>("/api/offsite/targets", toSpec(form)),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       await refresh();
       setResult({ name: res.target.name, probe: res.probe });
       closeForm();
     },
-    onError: (e) => setError(errorText(e, "Adding the target failed")),
+    onError: err.fail("Adding the target failed"),
   });
   const setup = useMutation({
     mutationFn: () => post<OffsiteSaved>("/api/offsite/b2/setup", {
       name: form.name, keyId: form.keyId, secret: form.secret, bucket: form.bucket, prefix: form.prefix,
       objectLock, pricePerTb: Number(form.pricePerTb) || 0,
     }),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       await refresh();
       setResult({ name: res.target.name, probe: res.probe, setup: res.setup });
       closeForm();
     },
-    onError: (e) => setError(errorText(e, "Setting up the bucket failed")),
+    onError: err.fail("Setting up the bucket failed"),
   });
   const update = useMutation({
     mutationFn: (name: string) => put<OffsiteSaved>(`/api/offsite/targets/${name}`, toSpec(form)),
+    onMutate: err.clear,
     onSuccess: async (res) => {
       await refresh();
       setResult({ name: res.target.name, probe: res.probe });
       closeForm();
     },
-    onError: (e) => setError(errorText(e, "Saving the target failed")),
+    onError: err.fail("Saving the target failed"),
   });
   const probe = useMutation({
     mutationFn: (name: string) => post<OffsiteSaved>(`/api/offsite/targets/${name}/probe`),
-    onSuccess: async (res) => { await refresh(); setResult({ name: res.target.name, probe: res.probe }); setError(""); },
-    onError: (e) => { setError(errorText(e, "Check failed")); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: async (res) => { await refresh(); setResult({ name: res.target.name, probe: res.probe }); },
+    onError: (e) => { err.set(errorText(e, "Check failed")); return refresh(); },
   });
   const remove = useMutation({
     mutationFn: (name: string) => del(`/api/offsite/targets/${name}`),
-    onSuccess: () => { setError(""); setResult(null); return refresh(); },
-    onError: (e) => setError(errorText(e, "Remove failed")),
+    onMutate: err.clear,
+    onSuccess: () => { setResult(null); return refresh(); },
+    onError: err.fail("Remove failed"),
   });
   const sync = useMutation({
     mutationFn: (name: string) => post(`/api/offsite/targets/${name}/sync`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => { setError(errorText(e, "Sync failed to start")); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: (e) => { err.set(errorText(e, "Sync failed to start")); return refresh(); },
   });
   // Recover everything: the second half of a full-server recovery. The
   // job's report card is polled until it lands.
@@ -146,7 +153,8 @@ export default function Offsite() {
   const recover = useMutation({
     mutationFn: (v: { name: string; fromListing?: boolean }) =>
       post<OffsiteJobStarted>("/api/offsite/recover", { target: v.name, fromListing: !!v.fromListing }),
-    onSuccess: (res) => { setError(""); setRecoverJob(res.job.id); return refresh(); },
+    onMutate: err.clear,
+    onSuccess: (res) => { setRecoverJob(res.job.id); return refresh(); },
     onError: async (e, v) => {
       // The index fog last wrote to this locker is gone or will not open:
       // recovering from the bucket's own listing needs a deliberate yes.
@@ -164,18 +172,20 @@ export default function Offsite() {
         if (ok) recover.mutate({ name: v.name, fromListing: true });
         return;
       }
-      setError(errorText(e, "Recovery failed to start"));
+      err.set(errorText(e, "Recovery failed to start"));
     },
   });
   const copy = useMutation({
     mutationFn: (v: { from: string; to: string }) => post(`/api/offsite/targets/${v.from}/copy-to/${v.to}`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => setError(errorText(e, "Copy failed to start")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("Copy failed to start"),
   });
   const role = useMutation({
     mutationFn: (v: { name: string; action: "retire" | "activate" }) => post(`/api/offsite/targets/${v.name}/${v.action}`),
-    onSuccess: () => { setError(""); return refresh(); },
-    onError: (e) => setError(errorText(e, "Change failed")),
+    onMutate: err.clear,
+    onSuccess: () => refresh(),
+    onError: err.fail("Change failed"),
   });
   const recoverStatus = useJob<OffsiteJob & { result?: RecoverResult }>("offsite", recoverJob, { interval: 2000 });
 
@@ -430,7 +440,7 @@ export default function Offsite() {
           </div>
         </div>
       )}
-      {error && <p className="max-w-3xl break-words text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="max-w-3xl break-words text-sm text-warn" />
       {dialog}
     </SettingsPage>
   );
@@ -461,7 +471,7 @@ function RetentionForm() {
     <div className="max-w-3xl space-y-3 rounded-lg border border-veil-edge bg-veil p-4">
       <p className="text-sm font-medium text-ink">What the locker keeps</p>
       <p className="text-xs text-ink-muted">
-        Counted in backups, not days — nightly backups make 30 recent a month; weekly backups make it seven months.
+        Counted in backups, not days — nightly backups make 14 recent two weeks; weekly backups make it over three months.
         Beyond the recent set, the first backup of each month, then of each year, stays. Nothing is destroyed:
         what falls out of the policy is hidden, and the bucket's lifecycle rule frees the space later.
       </p>
@@ -469,9 +479,9 @@ function RetentionForm() {
         <Loading label="Loading settings…" />
       ) : (
         <div className="grid grid-cols-3 gap-4">
-          <Field label="Recent" value={value("offsite_keep_recent")} onChange={set("offsite_keep_recent")} placeholder="30" hint="newest backups" />
-          <Field label="Monthly" value={value("offsite_keep_monthly")} onChange={set("offsite_keep_monthly")} placeholder="6" hint="first of each month" />
-          <Field label="Yearly" value={value("offsite_keep_yearly")} onChange={set("offsite_keep_yearly")} placeholder="3" hint="first of each year" />
+          <Field label="Recent" value={value("offsite_keep_recent")} onChange={set("offsite_keep_recent")} placeholder="14" hint="newest backups" />
+          <Field label="Monthly" value={value("offsite_keep_monthly")} onChange={set("offsite_keep_monthly")} placeholder="3" hint="first of each month" />
+          <Field label="Yearly" value={value("offsite_keep_yearly")} onChange={set("offsite_keep_yearly")} placeholder="1" hint="first of each year" />
         </div>
       )}
       {SaveButton}

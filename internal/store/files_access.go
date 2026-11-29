@@ -58,7 +58,7 @@ func scanFilesAccessToken(sc scanner) (FilesAccessToken, error) {
 // use, throttled like MCP tokens: WebDAV clients make dozens of requests
 // a second and the store has one connection.
 func (s *Store) FilesAccessTokenByDigest(digest string) (*FilesAccessToken, error) {
-	t, err := ptr(queryOne(s.db, scanFilesAccessToken, `SELECT `+filesAccessTokenCols+` FROM files_access_tokens WHERE digest = ?`, digest))
+	t, err := ptr(queryOne(s.rdb, scanFilesAccessToken, `SELECT `+filesAccessTokenCols+` FROM files_access_tokens WHERE digest = ?`, digest))
 	if err != nil {
 		return nil, err
 	}

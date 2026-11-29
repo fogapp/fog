@@ -98,7 +98,7 @@ Unknown: `border-veil-edge text-ink-faint`. Dots are 6px `rounded-full`: live
 ## Type
 
 Plus Jakarta Sans does all the reading; IBM Plex Mono is kept for machine
-strings. Both are self-hosted (OFL) in `frontend/public/fonts/` and ship
+strings. Both are self-hosted (OFL) in `frontend/src/fonts/` and ship
 inside the binary — fog never loads a font from a CDN.
 
 | Role | Spec | Class |

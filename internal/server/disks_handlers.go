@@ -13,6 +13,7 @@ import (
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/files"
+	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/nas"
 )
 
@@ -362,7 +363,7 @@ func (s *Server) handleSystemDisks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"disks":   assembleDisks(p, shares, nas.MountedPoints(), diskUsage, sized, at),
+		"disks":   assembleDisks(p, shares, nas.MountedPoints(), fsx.DiskSpace, sized, at),
 		"helpers": nas.HelpersInstalled(),
 		// Non-empty when no share can ever be mounted by fogd itself —
 		// shown on the form before the first attempt rather than after.

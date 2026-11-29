@@ -188,7 +188,6 @@ func TestCapabilityConfigShapesAreChecked(t *testing.T) {
 		{"apps.introduce", "grant", `{"apps":["feed"]}`},
 		{"people.directory", "grant", `{"people":"members"}`},
 		{"people.visit", "grant", `{"people":["sam"]}`},
-		{"chat", "grant", `{"acceptThirdHouseholds":false}`},
 		{"flare.ingest", "use", `{"mode":"redacted"}`},
 		{"files.share", "use", `{"bandwidthBps":1000000}`},
 	} {

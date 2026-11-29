@@ -1,7 +1,6 @@
 package chunkstore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +31,11 @@ func (r CheckReport) OK() bool { return len(r.BadPacks) == 0 && len(r.BadChunks)
 // it is re-read on a rolling schedule (limit ≤ 0 reads everything).
 func (s *Store) CheckPacks(ctx context.Context, limit int) (CheckReport, error) {
 	var rep CheckReport
+	done, err := s.pin()
+	if err != nil {
+		return rep, err
+	}
+	defer done()
 	packs, err := s.ix.packs()
 	if err != nil {
 		return rep, err
@@ -118,6 +122,11 @@ func (s *Store) checkPack(name string) (bad []string, n int, err error) {
 // Missing lists the chunks a snapshot uses that the index does not have —
 // a cheap whole-snapshot check that reads no pack.
 func (s *Store) Missing(snap *Snapshot) ([]string, error) {
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	var out []string
 	check := func(hex string) error {
 		id, err := ParseChunkID(hex)
@@ -140,7 +149,7 @@ func (s *Store) Missing(snap *Snapshot) ([]string, error) {
 	if len(out) > 0 {
 		return out, nil
 	}
-	err := s.Walk(snap, func(e Entry) error {
+	err = s.Walk(snap, func(e Entry) error {
 		for _, id := range e.Chunks {
 			if err := check(id); err != nil {
 				return err
@@ -180,9 +189,15 @@ func (s *Store) VerifySnapshot(ctx context.Context, snap *Snapshot) error {
 // damaged pack, once nothing points into it, is collected as usual. It
 // returns the ids it could not heal.
 func (s *Store) Heal(ctx context.Context, ids []string, fetch func(ChunkID) ([]byte, error)) ([]string, error) {
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	s.gate.RLock()
 	defer s.gate.RUnlock()
 	pw := s.newPackWriter()
+	defer pw.discard()
 	var failed []string
 	for _, hexID := range ids {
 		if err := ctx.Err(); err != nil {
@@ -201,7 +216,10 @@ func (s *Store) Heal(ctx context.Context, ids []string, fetch func(ChunkID) ([]b
 			failed = append(failed, hexID)
 			continue
 		}
-		pw.add(id, bytes.Clone(b))
+		// add copies b into the spool, so fetch may reuse its buffer.
+		if err := pw.add(id, b); err != nil {
+			return failed, err
+		}
 		if pw.full() {
 			if err := s.flushReplace(pw); err != nil {
 				return failed, err
@@ -226,6 +244,11 @@ func (s *Store) flushReplace(pw *packWriter) error {
 // places them now — what another copy of the store needs in order to read
 // the snapshot back.
 func (s *Store) PacksOf(snap *Snapshot) ([]string, error) {
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	set := map[string]bool{}
 	add := func(hexID string) error {
 		id, err := ParseChunkID(hexID)
@@ -247,7 +270,7 @@ func (s *Store) PacksOf(snap *Snapshot) ([]string, error) {
 			return nil, err
 		}
 	}
-	err := s.Walk(snap, func(e Entry) error {
+	err = s.Walk(snap, func(e Entry) error {
 		for _, id := range e.Chunks {
 			if err := add(id); err != nil {
 				return err
@@ -275,6 +298,11 @@ func (s *Store) PackOf(hexID string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	done, err := s.pin()
+	if err != nil {
+		return "", false, err
+	}
+	defer done()
 	loc, ok, err := s.ix.lookup(id)
 	return loc.Pack, ok, err
 }
@@ -283,6 +311,11 @@ func (s *Store) PackOf(hexID string) (string, bool, error) {
 // (fetched from elsewhere), checking the copy is the pack its name says and
 // the chunk is the one its id names.
 func (s *Store) ChunkFromPackFile(path, name string, id ChunkID) ([]byte, error) {
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err

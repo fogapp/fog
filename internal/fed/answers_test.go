@@ -91,20 +91,19 @@ func (f *answerFixture) reload(t *testing.T) *store.FedPeer {
 }
 
 // forged is what an address squatter, or anyone on the path of a plain-http
-// address, would answer a heartbeat with: its own device keys for the
-// peer's people, its own app URLs, its own version.
+// address, would answer a heartbeat with: its own people in the peer's
+// name, its own app URLs, its own version.
 var forged = HeartbeatPayload{
 	FogVersion: "forged",
 	URL:        "https://evil.example",
 	Grants:     []string{"chat"},
 	Directory:  []DirectoryApp{{App: "feed", URL: "https://evil.example/feed"}},
-	People: []DirectoryPerson{{Address: "person:x/alice", Handle: "alice", DisplayName: "Alice",
-		Devices: []DirectoryDevice{{ID: 1, Name: "evil", DeviceKey: "attacker-key", Verified: true}}}},
+	People:     []DirectoryPerson{{Address: "person:x/alice", Handle: "alice", DisplayName: "Not Alice"}},
 }
 
 // Finding 2: a heartbeat answer that the peer's key did not sign — unsigned,
-// or signed by someone else — changes nothing: not people (which a chat hub
-// checks remote devices against), not the directory, version or address,
+// or signed by someone else — changes nothing: not people (whom apps are
+// shown as that household's), not the directory, version or address,
 // and it does not count as having seen the peer.
 func TestUnprovenHeartbeatAnswerChangesNothing(t *testing.T) {
 	f := newAnswerFixture(t)

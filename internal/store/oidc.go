@@ -347,7 +347,7 @@ func (s *Store) UpdateSessionAssurance(sessionID int64, amr []string) error {
 
 // SetPersonEmail sets (or clears) a person's optional, unverified email.
 func (s *Store) SetPersonEmail(personID int64, email string) error {
-	_, err := s.db.Exec(`UPDATE people SET email = ?, email_verified_at = NULL WHERE id = ?`, email, personID)
+	_, err := s.db.Exec(`UPDATE people SET email = ? WHERE id = ?`, email, personID)
 	return err
 }
 

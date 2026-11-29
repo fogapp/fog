@@ -157,3 +157,39 @@ func TestEndOpReleasesContext(t *testing.T) {
 		t.Fatal("operation context still live after EndOp")
 	}
 }
+
+// A snapshot standing alone can be called off — an app whose producer died
+// would otherwise hold the app busy for the whole backup timeout. Joined to
+// an operation that can't be cancelled, it stays that operation's.
+func TestJoinCancellableOp(t *testing.T) {
+	e := &Engine{}
+	ctx, done := e.JoinCancellableOp(context.Background(), "app", "taking a snapshot")
+	if err := e.CancelOp("app", "admin"); err != nil {
+		t.Fatalf("cancel of a standalone snapshot: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("cancel did not reach the snapshot")
+	}
+	if by := e.CancelledBy("app"); by != "admin" {
+		t.Fatalf("CancelledBy = %q", by)
+	}
+	done()
+	if e.Deploying("app") {
+		t.Fatal("app still busy after the snapshot unwound")
+	}
+
+	if !e.BeginOp("app", "restoring from a snapshot") {
+		t.Fatal("BeginOp refused on an idle app")
+	}
+	ctx, done = e.JoinCancellableOp(context.Background(), "app", "taking a snapshot")
+	if err := e.CancelOp("app", "admin"); err == nil {
+		t.Fatal("a snapshot inside a restore must not make the restore cancellable")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the nested snapshot's context was cancelled")
+	}
+	done()
+	e.EndOp("app")
+}

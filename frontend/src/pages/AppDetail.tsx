@@ -25,6 +25,7 @@ import { StandingColumn } from "./app/Standing";
 import { GUTTER } from "./app/cockpit";
 import { settingsQuery } from "../queries";
 import { useHotkeys } from "../lib/useHotkeys";
+import { appOpenURL, useNamesDown } from "../lib/connectivity";
 
 // Overview is where the page opens; every other tab downloads on first
 // open. The terminal is the only place that needs the xterm emulator, and
@@ -50,6 +51,7 @@ export default function AppDetail() {
   // Sections are URL segments (/apps/:name/:section) so the sidebar can link
   // to them and a refresh lands where you were. No section means overview.
   const { name = "", section } = useParams();
+  const namesDown = useNamesDown();
   const location = useLocation();
   const navigate = useNavigate();
   const tab: Tab = SECTIONS.includes(section ?? "") ? (section as Tab) : "overview";
@@ -123,11 +125,7 @@ export default function AppDetail() {
   const routes = detail.data.spec.routes ?? [];
   const primaryHost = status?.hosts?.[0] ?? (routes.length > 0 ? routeHost(name, routes[0].host, settings.data?.base_domain) : null);
   // Prefer the HTTPS hostname; fall back to the direct port on the server.
-  const openURL = primaryHost
-    ? `https://${primaryHost}`
-    : status?.hostPort
-      ? `http://${window.location.hostname}:${status.hostPort}`
-      : null;
+  const openURL = appOpenURL(primaryHost, status?.hostPort, namesDown);
   const openable = status?.state === "running" && !!openURL;
   const driveFolders = volumes.flatMap((v) => (v.rel !== undefined ? [v.rel] : []));
   const statusStale = statuses.isError && !!statuses.data;
@@ -143,6 +141,7 @@ export default function AppDetail() {
     <div className={`flex ${fill ? "h-[calc(100dvh-3.5rem)]" : "min-h-[calc(100vh-3.5rem)]"} flex-col`}>
       {!neverDeployed && (
         <AppSubheader
+          name={name}
           openURL={openable ? openURL : null}
           status={status}
           statusKnown={!!statuses.data}
@@ -156,6 +155,7 @@ export default function AppDetail() {
             to: paths.app(name, t === "overview" ? undefined : t),
             end: t === "overview",
             ...(t === "errors" && status?.openErrors ? { count: status.openErrors, hot: true } : {}),
+            ...(t === "updates" && deploying ? { busy: true } : {}),
           }))}
         />
       )}
@@ -200,6 +200,7 @@ export default function AppDetail() {
                 )}
                 {tab === "updates" && (
                   <Updates key={name} name={name} detail={detail.data} status={status} actions={actions}
+                    deployStatus={deployStatus.data}
                     onUpdate={() => setModal("update")}
                     onRollback={(v) => { setRollbackTo(v); setModal("rollback"); }} />
                 )}

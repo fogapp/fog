@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -93,9 +94,12 @@ func seed(t *testing.T, m *Manager) (map[string]int64, *Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	conn, err := m.Provision(ctx, "feed", 1, []string{"feed_production", "feed_production_cache"}, []string{"vector", "pg_trgm", "citext"})
+	conn, err := m.Provision(ctx, "feed", 1, []string{"feed_production", "feed_production_cache"}, []string{"vector", "pg_trgm", "citext"}, 0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if out, err := m.psql(ctx, "postgres", `SELECT rolconnlimit FROM pg_roles WHERE rolname = 'feed';`, "-A", "-t"); err != nil || strings.TrimSpace(out) != strconv.Itoa(DefaultConnLimit) {
+		t.Fatalf("feed's connection limit = %q, %v; want %d", out, err, DefaultConnLimit)
 	}
 	if st, err := m.Inspect(); err != nil || st.Major != 16 || st.Layout != LayoutLegacy {
 		t.Fatalf("expected a legacy 16 cluster, got %+v, %v", st, err)
@@ -196,7 +200,7 @@ func upgradeSucceeds(t *testing.T, m *Manager, u *Upgrader) {
 	}
 	// The app's role still logs in with its vault-stored password, the
 	// server really is the target major, and the vector index answers.
-	conn, err = m.Provision(ctx, "feed", 1, []string{"feed_production", "feed_production_cache"}, []string{"vector", "pg_trgm", "citext"})
+	conn, err = m.Provision(ctx, "feed", 1, []string{"feed_production", "feed_production_cache"}, []string{"vector", "pg_trgm", "citext"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +597,7 @@ func upgradeDumpCancelStopsContainer(t *testing.T, m *Manager, u *Upgrader) {
 func provisionSealsUntilReady(t *testing.T, m *Manager, u *Upgrader) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	if _, err := m.Provision(ctx, "feed", 1, []string{"feed_production"}, []string{"pg_trgm"}); err != nil {
+	if _, err := m.Provision(ctx, "feed", 1, []string{"feed_production"}, []string{"pg_trgm"}, 0); err != nil {
 		t.Fatal(err)
 	}
 	rs, err := m.psqlRows(ctx, "postgres", `SELECT rolcanlogin::text FROM pg_roles WHERE rolname = 'feed';

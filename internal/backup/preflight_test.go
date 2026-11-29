@@ -110,11 +110,10 @@ func TestArtifactRefusesDuplicateEntries(t *testing.T) {
 			if _, err := extractEntry(mustOpen(t, path), "db/primary.dump", t.TempDir(), 1<<40); err == nil || !strings.Contains(err.Error(), "more than one") {
 				t.Errorf("extractEntry: want a duplicate-entry refusal, got %v", err)
 			}
-			// readManifest refuses a second manifest.json.
-			if name == "duplicate manifest" {
-				if _, err := readManifest(path); err == nil || !strings.Contains(err.Error(), "more than one") {
-					t.Errorf("readManifest: want a duplicate-manifest refusal, got %v", err)
-				}
+			// readManifest (taking the backup) refuses it too: a backup a
+			// restore would refuse must not be recorded as one.
+			if _, err := readManifest(path); err == nil || !strings.Contains(err.Error(), "more than one") {
+				t.Errorf("readManifest: want a duplicate-entry refusal, got %v", err)
 			}
 		})
 	}

@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -104,22 +105,30 @@ func New(cfg Config) (*Client, error) {
 			MaxIdleConnsPerHost:   8,
 			TLSHandshakeTimeout:   30 * time.Second,
 		}
+		// The dial is bounded and so is silence: without these a transfer
+		// started as the Internet went away sat on a dead connection for
+		// as long as the kernel cared to keep it — a quarter of an hour
+		// and more — holding the sync, or a recovery, with it.
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		hc = &http.Client{Transport: tr}
 		if cfg.DialControl != nil {
 			// A proxy would dial on our behalf where the Control cannot see
 			// the real address, so it is turned off for a guarded client.
 			tr.Proxy = nil
-			tr.DialContext = (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-				Control:   func(network, address string, _ syscall.RawConn) error { return cfg.DialControl(network, address) },
-			}).DialContext
+			dialer.Control = func(network, address string, _ syscall.RawConn) error { return cfg.DialControl(network, address) }
 			hc.CheckRedirect = func(_ *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")
 				}
 				return nil // each hop dials anew, so DialControl re-checks it
 			}
+		}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &stallConn{Conn: c, idle: stallAfter}, nil
 		}
 	}
 	return &Client{cfg: cfg, base: u, http: hc, now: time.Now, retries: 4}, nil
@@ -864,4 +873,48 @@ func (c *Client) PutRetention(ctx context.Context, key, versionID, mode string, 
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// stallAfter is how long a connection may carry nothing in either
+// direction before the transfer on it is given up. The same two minutes a
+// response's headers are waited for.
+const stallAfter = 2 * time.Minute
+
+// stallConn fails a read or write once the connection has been silent for
+// idle — in both directions: a multi-gigabyte upload reads nothing back
+// for many minutes and is not stalled while its bytes are still going out.
+type stallConn struct {
+	net.Conn
+	idle time.Duration
+	last atomic.Int64 // unix nanos of the last byte either way
+}
+
+func (c *stallConn) touch() { c.last.Store(time.Now().UnixNano()) }
+
+func (c *stallConn) quietFor() time.Duration {
+	return time.Since(time.Unix(0, c.last.Load()))
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	for {
+		c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+		n, err := c.Conn.Read(p)
+		if n > 0 {
+			c.touch()
+		}
+		var ne net.Error
+		if n == 0 && errors.As(err, &ne) && ne.Timeout() && c.last.Load() != 0 && c.quietFor() < c.idle {
+			continue // nothing to read yet, but the other direction is moving
+		}
+		return n, err
+	}
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.touch()
+	}
+	return n, err
 }

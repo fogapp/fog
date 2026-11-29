@@ -1,15 +1,15 @@
 // The counts that ride beside a Settings entry because the number is the
 // reason to open it: apps overdue for a backup, and apps with something
 // newer. Both read the same queries their pages do, so a badge can never
-// say what the page then denies. The sidebar puts them on an area, the
-// settings submenu on the page itself.
+// say what the page then denies. The settings submenu puts them on the
+// page itself; the dock's cog sums them up as a dot (useSettingsAttention).
 
 import { useQuery } from "@tanstack/react-query";
 import { useApps } from "../lib/useApps";
 import { backupsStatusQuery } from "../queries";
 import Badge from "./Badge";
 
-export function StaleBackupsBadge() {
+function StaleBackupsBadge() {
   const status = useQuery({
     ...backupsStatusQuery,
     refetchInterval: 60_000,
@@ -18,7 +18,7 @@ export function StaleBackupsBadge() {
   return <Badge count={stale} hot label="apps overdue for a backup" />;
 }
 
-export function AppUpdatesBadge() {
+function AppUpdatesBadge() {
   const apps = useApps({ refetchInterval: 15000 });
   const n = apps.data?.filter((a) => a.updateAvailable).length ?? 0;
   return <Badge count={n} label="apps with updates" />;

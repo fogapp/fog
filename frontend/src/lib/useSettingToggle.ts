@@ -1,8 +1,7 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { put, type Settings } from "../api";
-import { errorText } from "../components/Async";
 import { settingsQuery } from "../queries";
+import { useErrorLine } from "./useErrorLine";
 
 // A setting that applies on click — the Basic/Advanced switch, the peer-push
 // checkbox — rather than sitting behind a form's Save button. Each lived in
@@ -18,16 +17,16 @@ export function useSettingToggle<K extends keyof Settings>(
 ) {
   const qc = useQueryClient();
   const settings = useQuery(settingsQuery);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const save = useMutation({
     mutationFn: (v: string) => put("/api/settings", { [key]: v }),
+    onMutate: err.clear,
     onSuccess: async () => {
-      setError("");
       await qc.invalidateQueries({ queryKey: settingsQuery.queryKey });
       opts.onSaved?.();
     },
-    onError: (e) => setError(errorText(e, opts.errorLabel ?? "Couldn't save the setting")),
+    onError: err.fail(opts.errorLabel ?? "Couldn't save the setting"),
   });
 
   return {
@@ -35,6 +34,6 @@ export function useSettingToggle<K extends keyof Settings>(
     value: settings.data?.[key] as string | undefined,
     set: (v: string) => save.mutate(v),
     isPending: save.isPending,
-    error,
+    error: err.error,
   };
 }

@@ -159,7 +159,7 @@ garbage. A collection:
    records it in `gc.json` the first time; deletes it once a later
    collection, at least the grace period after the first, still finds it
    unreferenced — index rows first, then the file;
-5. rewrites packs whose live share has fallen under half into new packs, and
+5. rewrites packs whose live share has fallen under 70% into new packs, and
    points the index at the copies; the old packs then go the way of step 4.
 
 Readers need no lock: nothing a live snapshot uses is deleted, and a pack a

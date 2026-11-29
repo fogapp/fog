@@ -83,7 +83,7 @@ func TestLiveBuildersCannotReachEachOther(t *testing.T) {
 
 	// The victim's builder, made now; then the attacker's build, which
 	// replaces its old builder first.
-	if err := ensureBuilder(ctx, victim); err != nil {
+	if err := ensureBuilder(ctx, victim, filepath.Join(t.TempDir(), "buildkitd.toml")); err != nil {
 		t.Fatal(err)
 	}
 	victimIP := ip("buildx_buildkit_" + BuilderName(victim) + "0")

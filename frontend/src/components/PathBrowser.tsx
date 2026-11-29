@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, type FsEntry, type FsListing } from "../api";
-import { LoadError, Loading, errorText } from "./Async";
+import { ErrorLine, LoadError, Loading } from "./Async";
 import { formatBytes } from "../lib/format";
+import { useErrorLine } from "../lib/useErrorLine";
 import Modal from "./Modal";
 import { control } from "./Field";
 
@@ -29,7 +30,7 @@ export default function PathBrowser({ title, initial, defaultOwner, onSelect, on
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [newOwner, setNewOwner] = useState(defaultOwner ?? "");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const qc = useQueryClient();
 
   const listing = useQuery({
@@ -52,14 +53,14 @@ export default function PathBrowser({ title, initial, defaultOwner, onSelect, on
         path: `${path === "/" ? "" : path}/${newName.trim()}`,
         owner: newOwner.trim() || undefined,
       }),
+    onMutate: err.clear,
     onSuccess: (ent) => {
       setCreating(false);
       setNewName("");
-      setError("");
       qc.invalidateQueries({ queryKey: ["fs"] });
       setPath(ent.path);
     },
-    onError: (e) => setError(errorText(e, "Couldn't create the folder")),
+    onError: err.fail("Couldn't create the folder"),
   });
 
   const d = listing.data;
@@ -153,7 +154,7 @@ export default function PathBrowser({ title, initial, defaultOwner, onSelect, on
               className={`${btn} bg-accent text-accent-on hover:bg-accent-hover disabled:opacity-50`}>
               {mkdir.isPending ? "Creating…" : "Create"}
             </button>
-            <button onClick={() => { setCreating(false); setError(""); }}
+            <button onClick={() => { setCreating(false); err.clear(); }}
               className={`${btn} border border-edge text-ink-muted hover:bg-fog-800`}>
               Cancel
             </button>
@@ -163,7 +164,7 @@ export default function PathBrowser({ title, initial, defaultOwner, onSelect, on
             + New folder
           </button>
         )}
-        {error && <p className="mt-1 break-words text-xs text-warn">{error}</p>}
+        <ErrorLine error={err.error} className="mt-1 break-words text-xs text-warn" />
       </div>
 
       {/* Footer */}

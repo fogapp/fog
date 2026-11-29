@@ -1,6 +1,6 @@
 [Unit]
 Description=Fog - home server control plane
-Documentation=https://gitea.lan/matthew/fog
+Documentation=https://github.com/fogapp/fog
 After=network-online.target fogd.socket
 Wants=network-online.target fogd.socket
 
@@ -19,6 +19,22 @@ RestartSec=3
 # Under memory pressure the kernel kills an app container before the control
 # plane: fogd is what restarts apps and reports the outage.
 OOMScoreAdjust=-900
+# Go's heap grows to twice what is live before it collects, so a burst (a
+# big thumbnail, a restore) left fogd holding a gigabyte it no longer used.
+# GOMEMLIMIT makes the collector work harder as the heap nears 512 MiB; it
+# is a target, not a cap, so fogd never fails for reaching it. fogd sets
+# the same limit itself when started without this (cmd/fogd/memlimit.go);
+# a drop-in setting GOMEMLIMIT (or GOMEMLIMIT=off) overrides both.
+Environment=GOMEMLIMIT=512MiB
+# MemoryHigh throttles and reclaims this cgroup above 2G rather than
+# killing anything. The cgroup is more than fogd: the tailscaled and
+# cloudflared it runs, and the ffmpeg it starts for thumbnails of large
+# photos and videos (each allowed up to 64 MP), so the line sits well above
+# fogd's own 512 MiB target — a backstop against runaway growth, not a
+# squeeze that would stall the control plane during a burst of thumbnails.
+# There is deliberately no MemoryMax: an OOM kill here is the outage
+# OOMScoreAdjust exists to prevent.
+MemoryHigh=2G
 # Stop signals fogd alone; it stops its own children (tailscaled, cloudflared)
 # in order — away access withdraws its route while tailscaled is still up.
 # The default control-group mode would SIGTERM them alongside fogd, racing

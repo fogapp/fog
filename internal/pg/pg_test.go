@@ -112,6 +112,26 @@ func TestComposeDocJoinsTheSealedNetwork(t *testing.T) {
 	}
 }
 
+// Docker's 64 MB /dev/shm can't hold a parallel HNSW index build, so a
+// restore of any pgvector app fails without a larger one.
+func TestComposeDocSetsShmSize(t *testing.T) {
+	raw, err := composeDoc("fog", "", 18, LayoutNested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			ShmSize string `yaml:"shm_size"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Services["postgres"].ShmSize; got != ShmSize {
+		t.Errorf("shm_size = %q, want %q:\n%s", got, ShmSize, raw)
+	}
+}
+
 func TestComposeDocLayouts(t *testing.T) {
 	legacy, err := composeDoc("fog", "", 16, LayoutLegacy)
 	if err != nil {
@@ -141,7 +161,7 @@ func TestComposeDocLayouts(t *testing.T) {
 	}
 	// Both layouts run the server with the shared-cluster settings.
 	for _, doc := range [][]byte{legacy, nested} {
-		for _, want := range []string{"max_connections=400", "tcp_keepalives_idle=60"} {
+		for _, want := range []string{"max_connections=800", "tcp_keepalives_idle=60"} {
 			if !strings.Contains(string(doc), want) {
 				t.Errorf("compose lacks %q:\n%s", want, doc)
 			}

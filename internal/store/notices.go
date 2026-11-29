@@ -33,16 +33,42 @@ type Notice struct {
 func (s *Store) CreateNotice(kind, app, title, body string) error {
 	_, err := s.db.Exec(`INSERT INTO notices (created_at, kind, app, title, body) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (kind, app) WHERE dismissed_at IS NULL
-		DO UPDATE SET title = excluded.title, body = excluded.body, created_at = excluded.created_at`,
+		DO UPDATE SET title = excluded.title, body = excluded.body, created_at = excluded.created_at, viewed_at = NULL`,
 		now(), kind, app, title, body)
+	if err == nil {
+		if fn := s.onNotice.Load(); fn != nil {
+			(*fn)(kind, app, title, body)
+		}
+	}
 	return err
+}
+
+// OnNotice sets what hears of each notice posted to the Inbox, after it is
+// stored: main publishes them to the household event stream. The store
+// itself knows nothing of who listens. fn must not block.
+func (s *Store) OnNotice(fn func(kind, app, title, body string)) {
+	s.onNotice.Store(&fn)
 }
 
 // CountActiveNotices is len(ActiveNotices()) without reading them.
 func (s *Store) CountActiveNotices() (int64, error) {
 	var n int64
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM notices WHERE dismissed_at IS NULL`).Scan(&n)
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM notices WHERE dismissed_at IS NULL`).Scan(&n)
 	return n, err
+}
+
+// CountUnviewedNotices counts the active notices nobody has opened since
+// they were last posted: what the bell counts.
+func (s *Store) CountUnviewedNotices() (int64, error) {
+	var n int64
+	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM notices WHERE dismissed_at IS NULL AND viewed_at IS NULL`).Scan(&n)
+	return n, err
+}
+
+// MarkNoticeViewed records that someone opened the notice.
+func (s *Store) MarkNoticeViewed(id int64) error {
+	_, err := s.db.Exec(`UPDATE notices SET viewed_at = COALESCE(viewed_at, ?) WHERE id = ?`, now(), id)
+	return err
 }
 
 func (s *Store) ActiveNotices() ([]Notice, error) {
@@ -64,4 +90,12 @@ func (s *Store) DismissNotice(id int64) error {
 func (s *Store) DismissNoticeByKind(kind, app string) error {
 	_, err := s.db.Exec(`UPDATE notices SET dismissed_at = ? WHERE kind = ? AND app = ? AND dismissed_at IS NULL`, now(), kind, app)
 	return err
+}
+
+// PruneDismissedNotices deletes notices dismissed before the cutoff
+// (RFC3339). Dismissal is final — a condition raised again is a new row —
+// so a dismissed notice is only history that nothing lists. Active notices stay,
+// whatever their age. Returns rows deleted.
+func (s *Store) PruneDismissedNotices(cutoff string) (int64, error) {
+	return s.pruneBatched("notices", "dismissed_at IS NOT NULL AND dismissed_at < ?", cutoff)
 }

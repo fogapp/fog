@@ -12,11 +12,13 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/loop"
+	"gitea.lan/matthew/fog/internal/neterr"
 	"gitea.lan/matthew/fog/internal/objstore"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -58,6 +60,9 @@ func (m *Manager) verifyDue(ctx context.Context) {
 		if m.jobs().Running(syncKind(t.Name)) {
 			continue // the sync owns the bucket for now; next tick
 		}
+		if m.away(t.Endpoint) {
+			continue // nothing can be checked, and nothing is concluded
+		}
 		// locker.json is unsealed and has no Object Lock, and fog otherwise
 		// caches its keys for the life of the process — so a bucket writer
 		// could hide or rewrite the key wraps and nightly verify would keep
@@ -74,6 +79,67 @@ func (m *Manager) verifyDue(ctx context.Context) {
 			m.Log.Error("offsite verify", "target", t.Name, "err", err)
 		}
 	}
+}
+
+// AppCover says what the bucket holds of an app's local backups, for the
+// local store's shorter history (backup.Manager.OffsiteCover). It counts
+// only targets where the app's backups are safely offsite right now: a copy
+// of its series landed within the last two days, and one was fetched back
+// and verified within a verification cycle (plus two days' slack for a
+// missed night). Without such a target ok is false and the local store
+// keeps its whole history.
+//
+// Held names each local backup such a target stores and its retention
+// keeps as of now; Recent and Monthly are that retention, so the local
+// store gives up only the tiers the bucket reaches at least as far on.
+func (m *Manager) AppCover(app string, list []store.Backup) (backup.OffsiteCover, bool) {
+	targets, err := m.Store.ListOffsiteTargets()
+	if err != nil {
+		return backup.OffsiteCover{}, false
+	}
+	policy := ReadPolicy(m.Store)
+	now := m.now()
+	recent := func(at string, within time.Duration) bool {
+		t, err := time.Parse(time.RFC3339, at)
+		return err == nil && now.Sub(t) <= within
+	}
+	local := map[string]int64{}
+	for _, b := range list {
+		local[strconv.FormatInt(b.ID, 10)] = b.ID
+	}
+	cover := backup.OffsiteCover{Held: map[int64]bool{}, Recent: policy.Recent, Monthly: policy.Monthly}
+	healthy := false
+	for i := range targets {
+		t := &targets[i]
+		copies, err := m.Store.ListOffsiteCopiesSlim(t.ID, store.OffsiteKindApp, store.OffsiteStored)
+		if err != nil {
+			continue
+		}
+		layout := LayoutOf(t)
+		landed, verified := false, false
+		var items []Item
+		subjectOf := map[string]string{}
+		for _, c := range copies {
+			s, at, ok := seriesOf(layout, &c)
+			if !ok || s != "app:"+app {
+				continue
+			}
+			landed = landed || recent(c.UploadedAt, 48*time.Hour)
+			verified = verified || recent(c.VerifiedAt, backup.ReverifyAfter+48*time.Hour)
+			items = append(items, Item{Name: c.Key, At: at})
+			subjectOf[c.Key] = c.Subject
+		}
+		if !landed || !verified {
+			continue
+		}
+		healthy = true
+		for key := range policy.Retain(items, now) {
+			if id, ok := local[subjectOf[key]]; ok {
+				cover.Held[id] = true
+			}
+		}
+	}
+	return cover, healthy
 }
 
 func (m *Manager) due(c *store.OffsiteCopy) bool {
@@ -180,6 +246,12 @@ func (m *Manager) recheckKits(ctx context.Context, t *store.OffsiteTarget) error
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if neterr.Transport(err) {
+				// The bucket could not be reached, which says nothing
+				// about the kits in it. Whatever the last real check
+				// found stays standing.
+				return fmt.Errorf("the recovery kits in %s could not be checked: %w", t.Name, err)
+			}
 			problems = append(problems, "No recovery kit in the bucket opens and checks out, so a recovery from it would fail: "+err.Error())
 		case haveRec && (kit.Name != rec.Name || kit.SHA256 != rec.SHA256):
 			problems = append(problems, fmt.Sprintf("A recovery from this bucket would restore kit %s, not %s — the newest one fog uploaded. The newer kit is missing or does not match what fog sent; a recovery would roll this machine back to older secrets.", kit.Name, rec.Name))
@@ -244,6 +316,9 @@ func (m *Manager) verifyTarget(ctx context.Context, t *store.OffsiteTarget) erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if m.away(t.Endpoint) {
+			return errors.New("the Internet went down during the check; the rest waits for it")
+		}
 		if r == nil {
 			if r, err = m.Reader(ctx, t); err != nil {
 				return err
@@ -272,6 +347,12 @@ func (m *Manager) verifyTarget(ctx context.Context, t *store.OffsiteTarget) erro
 			continue
 		}
 		m.Store.DismissNoticeByKind(NoticeVerifyNoRoom, subject)
+		if verr != nil && neterr.Transport(verr) {
+			// The network, not the copy: nothing was learned about it, and
+			// every series after this one would fail the same way. The
+			// copy's last real result stays standing and the pass ends.
+			return fmt.Errorf("%s: could not be checked: %w", series, verr)
+		}
 		if verr != nil {
 			errs = append(errs, series+": "+verr.Error())
 			m.Store.CreateNotice(NoticeVerifyFailed, subject, fmt.Sprintf("The offsite copy of %s failed verification", subject),

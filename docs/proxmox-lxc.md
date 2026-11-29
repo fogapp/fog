@@ -79,7 +79,7 @@ dashboard is ready to sign in to when the script finishes:
 FOG_ADMIN_PASSWORD='a long passphrase' \
   ./proxmox-lxc.sh --yes --ctid 210 --hostname mist \
     --ipv4 192.168.1.60/24 --gateway 192.168.1.1 \
-    --disk 64 --ram 8192 --admin-user matthew --base-domain home.example.com
+    --disk 64 --ram 8192 --admin-user admin --base-domain home.example.com
 ```
 
 Passwords on the command line are visible in the node's process list — pass

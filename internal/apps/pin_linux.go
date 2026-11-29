@@ -14,9 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// pinSupported: this system can pin bind sources.
-const pinSupported = true
-
 // openNoFollow opens rel under root as an O_PATH descriptor — a folder, or
 // at its last component a file (a config file, /etc/localtime's zone) —
 // following no symbolic link anywhere in rel: openat2 with

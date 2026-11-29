@@ -45,6 +45,11 @@ type Manager struct {
 	// and that apps waiting for it can start.
 	OnLateMount func(sh store.NasShare)
 
+	// Offline, when set, reports that the Internet is down
+	// (connectivity.Monitor.Offline): a missing mount helper is then not
+	// installed, since apt would only wait out its timeouts.
+	Offline func() bool
+
 	mu      sync.Mutex
 	lastErr map[string]string // share name -> most recent mount/unmount error
 
@@ -621,6 +626,9 @@ func (m *Manager) ensureHelper(ctx context.Context, proto string) error {
 	pkg, bin := helperPkg(proto)
 	if helperInstalled(bin) {
 		return nil
+	}
+	if m.Offline != nil && m.Offline() {
+		return fmt.Errorf("mounting needs the %s package, which is not installed, and the Internet is unreachable — retry once it is back", pkg)
 	}
 	m.Log.Info("nas: installing mount helper", "pkg", pkg)
 	err := hostpkg.Install(ctx, hostRun, pkg)

@@ -2,7 +2,6 @@ package selfupdate
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/notify"
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
@@ -33,7 +33,7 @@ func TestUpdaterRefusesAnOldSignedRelease(t *testing.T) {
 	t.Parallel()
 
 	s := newSigner(t)
-	old := time.Now().Add(-MaxManifestAge - 24*time.Hour)
+	old := time.Now().Add(-release.MaxManifestAge - 24*time.Hour)
 	for _, tc := range []struct {
 		name   string
 		issued time.Time
@@ -44,7 +44,7 @@ func TestUpdaterRefusesAnOldSignedRelease(t *testing.T) {
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 			_, err := s.updater().resolveManifest(context.Background(), srv.URL+"/latest.json")
-			var stale *StaleError
+			var stale *release.StaleError
 			if !errors.As(err, &stale) {
 				t.Fatalf("err = %v, want a StaleError", err)
 			}
@@ -163,46 +163,54 @@ func TestFlashRefusesAnOldRelease(t *testing.T) {
 	}
 }
 
-// SignedManifest (what fogd hands paired machines) holds the same age rule:
-// an old signed manifest is passed over for a current one, and refused when
-// it is all the source has.
-func TestSignedManifestRefusesAnOldRelease(t *testing.T) {
-	s := newSigner(t)
-	old := datedManifest("v1.0.0", time.Now().Add(-MaxManifestAge-24*time.Hour))
-	fresh := datedManifest("v1.1.0", time.Now())
+// A clock that has run far ahead makes a current release look old. The
+// source's own time says so, and the Inbox blames the clock, not the
+// source; set right, the notice comes down.
+func TestUpdaterBlamesAClockThatRanAhead(t *testing.T) {
+	t.Parallel()
 
+	s := newSigner(t)
+	body := datedManifest("v1.1.0", time.Now())
 	mux := http.NewServeMux()
-	s.serve(mux, "/me/fog/raw/branch/main/release/latest.json", old)
+	mux.HandleFunc("/latest.json", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
+	mux.HandleFunc("/latest.json.sig", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(s.sign(body))) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	dir := t.TempDir()
-	st, err := storetest.Open(filepath.Join(dir, "fog.db"))
+
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	st.SetSetting(SettingUpdateBaseURL, srv.URL+"/me/fog")
+	st.SetSetting(SettingUpdateBaseURL, srv.URL+"/latest.json")
 	u := s.updater()
-	u.Store = st
-
-	_, _, err = u.SignedManifest(context.Background())
-	var stale *StaleError
-	if !errors.As(err, &stale) {
-		t.Fatalf("err = %v, want a StaleError for a source with only an old release", err)
+	u.Store, u.version = st, "v1.0.0"
+	ahead := 400 * 24 * time.Hour
+	u.clock = func() time.Time { return time.Now().Add(ahead) }
+	streak := &notify.FailStreak{Store: st, Kind: "selfupdate-unreachable", Threshold: 3}
+	var sent []string
+	send := func(title, msg string, ok bool) { sent = append(sent, title) }
+	active := func(kind string) bool {
+		ns, _ := st.ActiveNotices()
+		for _, n := range ns {
+			if n.Kind == kind {
+				return true
+			}
+		}
+		return false
 	}
 
-	s.serve(mux, "/me/fog/latest.json", fresh)
-	body, sig, err := u.SignedManifest(context.Background())
-	if err != nil || string(body) != fresh {
-		t.Fatalf("body %q, err %v; want the current manifest", body, err)
+	u.checkOnce(context.Background(), streak, send)
+	if !active(clockNoticeKind) {
+		t.Fatal("no notice about the clock, 400 days ahead of the source's")
 	}
-	keys := ReleaseKeys
-	ReleaseKeys = []string{base64.StdEncoding.EncodeToString(s.pub)}
-	defer func() { ReleaseKeys = keys }()
-	if err := VerifyReleaseManifest(body, sig); err != nil {
-		t.Errorf("VerifyReleaseManifest(current): %v", err)
+	if active(staleNoticeKind) || len(sent) != 0 {
+		t.Errorf("the source was blamed for this server's clock: freeze notice %v, pushes %v", active(staleNoticeKind), sent)
 	}
-	if err := VerifyReleaseManifest([]byte(old), []byte(s.sign(old))); !errors.As(err, &stale) {
-		t.Errorf("VerifyReleaseManifest(old) = %v, want a StaleError", err)
+
+	ahead = 0
+	u.checkOnce(context.Background(), streak, send)
+	if active(clockNoticeKind) {
+		t.Error("the clock notice stayed up after the clock was set right")
 	}
 }

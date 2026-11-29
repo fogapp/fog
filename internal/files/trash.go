@@ -100,11 +100,7 @@ func (m *Manager) trashOneAs(root *os.Root, ix *Index, rel string, owned bool, o
 		nf(root).Remove(dir)
 		return TrashItem{}, mapOSError(err)
 	}
-	b, _ := json.Marshal(it)
-	if err := nf(root).MkdirAll(trashDir, 0o700); err == nil {
-		err = nf(root).WriteFile(m.trashMetaPath(it.ID), b, 0o600)
-	}
-	if err != nil {
+	if err := writeTrashReceipt(root, m.trashMetaPath(it.ID), it); err != nil {
 		// Without the receipt the entry would be unrestorable; put it back.
 		nf(root).RenameNoReplace(m.trashItemPath(it), rel)
 		nf(root).Remove(dir)
@@ -117,6 +113,16 @@ func (m *Manager) trashOneAs(root *os.Root, ix *Index, rel string, owned bool, o
 	}
 	m.refreshDir(root, ix, parent, false)
 	return it, nil
+}
+
+// writeTrashReceipt records what a trashed entry was. A var so a test can
+// fail it.
+var writeTrashReceipt = func(root *os.Root, path string, it TrashItem) error {
+	b, _ := json.Marshal(it)
+	if err := nf(root).MkdirAll(trashDir, 0o700); err != nil {
+		return err
+	}
+	return nf(root).WriteFile(path, b, 0o600)
 }
 
 // Trash moves entries into the trash.

@@ -2,8 +2,8 @@
 // dangling images superseded by re-pulls, unbounded build cache, abandoned
 // backup uploads, and orphaned directories left behind by deleted apps or
 // edited specs.
-// Deletion of orphans is never automatic — the janitor reports, the
-// operator decides.
+// Orphans are reported for the operator to reclaim, and the few that are
+// provably safe to lose go on their own after a grace period (reclaim.go).
 package janitor
 
 import (
@@ -23,15 +23,35 @@ import (
 	"gitea.lan/matthew/fog/internal/store"
 )
 
-// buildCacheCap bounds docker's buildkit cache. Git-app builds accumulate
-// cache forever without one; 5GB keeps recent layers hot on a small disk.
-const buildCacheCap = "5GB"
-
 type Janitor struct {
 	Store       *store.Store
 	DataDir     string
 	BackupsRoot func() string // backup manager owns the layout (it's a setting)
 	Log         *slog.Logger
+	// PGUpgrading reports a Postgres major upgrade in flight: the cluster it
+	// sets aside may yet be put back, so the janitor leaves it alone.
+	PGUpgrading func() bool
+	// AppLock, when set, runs fn holding the named app's lock — the one a
+	// deploy (and so a build) holds. Pruning an app's builder takes it, so
+	// the janitor never stops a builder a build has just started on.
+	AppLock func(app string, fn func() error) error
+	// StoreHas reports whether the backups' incremental store still holds
+	// the named snapshot. Nil means no store: only a backup's own directory
+	// can vouch for it.
+	StoreHas func(snapshot string) bool
+
+	// runDocker, diskSpace and now stand in for docker, statfs and the
+	// clock in tests.
+	runDocker func(ctx context.Context, args ...string) (string, error)
+	diskSpace func(path string) (size, free int64, err error)
+	now       func() time.Time
+}
+
+func (j *Janitor) docker(ctx context.Context, args ...string) (string, error) {
+	if j.runDocker != nil {
+		return j.runDocker(ctx, args...)
+	}
+	return execx.Output(ctx, "docker", args...)
 }
 
 // sweepTimeout bounds one sweep: a wedged docker daemon must not block
@@ -50,21 +70,20 @@ func (j *Janitor) sweep(ctx context.Context) {
 	defer cancel()
 	// Dangling images: what a re-pulled :latest/:release tag leaves behind.
 	// Docker refuses to touch images containers still use.
-	if _, err := execx.Output(ctx, "docker", "image", "prune", "-f"); err != nil {
+	if _, err := j.docker(ctx, "image", "prune", "-f"); err != nil {
 		j.Log.Warn("image prune", "err", err)
 	}
-	// Docker 29 renamed --keep-storage to --max-used-space; try new, then old.
-	if _, err := execx.Output(ctx, "docker", "builder", "prune", "-f", "--all", "--max-used-space", buildCacheCap); err != nil {
-		if _, err2 := execx.Output(ctx, "docker", "builder", "prune", "-f", "--all", "--keep-storage", buildCacheCap); err2 != nil {
-			j.Log.Warn("builder prune", "err", err, "fallbackErr", err2)
-		}
+	list, specs, err := j.live()
+	if err != nil {
+		j.Log.Warn("listing apps", "err", err)
+		return
 	}
+	j.pruneBuilders(ctx, specs)
 	j.sweepUploads()
 	// A count is enough for the log. Sizing every orphan walks whole trees —
 	// backup trees on the NAS among them — and only the UI, which shows the
 	// sizes, needs to pay for that.
-	count := 0
-	if err := j.scan(func(string, string, string) { count++ }); err == nil && count > 0 {
+	if count := j.autoReclaim(list, specs); count > 0 {
 		j.Log.Info("orphaned directories present", "count", count)
 	}
 }
@@ -110,6 +129,12 @@ type Orphan struct {
 	Kind      string `json:"kind"` // data | volume | backups | builds | postgres
 	App       string `json:"app"`  // the (possibly deleted) app it belonged to
 	SizeBytes int64  `json:"sizeBytes"`
+	// FirstSeen is when the janitor first found it ("" before a sweep has);
+	// RemoveAfter is when it goes on its own, if what it needs by then
+	// holds (a verified backup, for an app's data), and "" for an orphan
+	// only the operator removes.
+	FirstSeen   string `json:"firstSeen,omitempty"`
+	RemoveAfter string `json:"removeAfter,omitempty"`
 }
 
 // Orphans scans Fog's directories against the store and sizes each orphan
@@ -118,8 +143,11 @@ type Orphan struct {
 // Reclaim) use scan directly.
 func (j *Janitor) Orphans() ([]Orphan, error) {
 	var out []Orphan
+	seen := j.loadState().Seen
 	err := j.scan(func(path, kind, app string) {
-		out = append(out, Orphan{Path: path, Kind: kind, App: app, SizeBytes: fsx.DirSize(context.Background(), path)})
+		o := Orphan{Path: path, Kind: kind, App: app, SizeBytes: fsx.DirSize(context.Background(), path), FirstSeen: seen[path]}
+		o.RemoveAfter = removeAfter(kind, path, o.FirstSeen)
+		out = append(out, o)
 	})
 	if err != nil {
 		return nil, err
@@ -132,9 +160,18 @@ func (j *Janitor) Orphans() ([]Orphan, error) {
 // trees for apps that are gone — calling add for each. Enumeration only:
 // what an orphan costs on disk is the caller's business.
 func (j *Janitor) scan(add func(path, kind, app string)) error {
-	list, err := apps.WithSpecs(j.Store)
+	_, specs, err := j.live()
 	if err != nil {
 		return err
+	}
+	return j.scanSpecs(specs, add)
+}
+
+// live is every app with its spec, and the specs by app name.
+func (j *Janitor) live() ([]apps.AppWithSpec, map[string]*apps.AppSpec, error) {
+	list, err := apps.WithSpecs(j.Store)
+	if err != nil {
+		return nil, nil, err
 	}
 	specs := map[string]*apps.AppSpec{}
 	for _, a := range list {
@@ -147,7 +184,11 @@ func (j *Janitor) scan(add func(path, kind, app string)) error {
 		}
 		specs[a.Name] = spec
 	}
+	return list, specs, nil
+}
 
+// scanSpecs is scan against specs already read.
+func (j *Janitor) scanSpecs(specs map[string]*apps.AppSpec, add func(path, kind, app string)) error {
 	// data/<app>: volume data for deleted apps, then per-volume subdirs
 	// dropped from a live app's spec.
 	for _, ent := range readDir(filepath.Join(j.DataDir, "data")) {
@@ -179,8 +220,8 @@ func (j *Janitor) scan(add func(path, kind, app string)) error {
 	}
 
 	// postgres/data.pg<N>: the cluster a Postgres major upgrade set aside.
-	// Kept until the operator is satisfied with the migrated data; this is
-	// the only door that removes it.
+	// Kept until a verified backup holds the migrated data, or for a while
+	// after the upgrade (reclaim.go), unless the operator reclaims it first.
 	for _, ent := range readDir(filepath.Join(j.DataDir, "postgres")) {
 		if strings.HasPrefix(ent.Name(), "data.pg") {
 			add(filepath.Join(j.DataDir, "postgres", ent.Name()), "postgres", "fog-postgres")

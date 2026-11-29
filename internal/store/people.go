@@ -1,8 +1,9 @@
-// People, their credentials, invites, devices, sessions, key packages, and
-// backups — the household directory chat is built on
-// (docs/chat-contract.md). Every method is a thin query; the rules (handle
-// syntax, attestation
-// verification, write-once identity) live in internal/people.
+// People, their credentials, invites and sessions: the household
+// directory. Every method is a thin query; the rules (handle syntax, what a
+// password must be) live in internal/people.
+//
+// The device, key-package and key-backup tables older releases kept beside
+// them are still here, untouched: nothing in fog reads or writes them.
 package store
 
 import (
@@ -31,10 +32,6 @@ const (
 // ErrNotFound is the store's "no such row" for every lookup that returns one.
 var ErrNotFound = errors.New("not found")
 
-// ErrIdentitySet is returned when a person's identity key is written a second
-// time. Only the recovery flow may clear it first.
-var ErrIdentitySet = errors.New("identity key already set")
-
 // lastSeenThrottle bounds how often an active session rewrites last_seen_at.
 //
 // This runs on every authenticated request, and the store holds a single
@@ -42,10 +39,6 @@ var ErrIdentitySet = errors.New("identity key already set")
 // six background polls an open dashboard runs — take a write lock on SQLite
 // just to record a timestamp nothing reads at that resolution.
 const lastSeenThrottle = 5 * time.Minute
-
-// deviceSeenThrottle is the same bound for a device's last_seen_at, which
-// the device list shows, so it stays closer to the truth.
-const deviceSeenThrottle = time.Minute
 
 type Person struct {
 	ID          int64  `json:"id"`
@@ -74,17 +67,6 @@ func scanPerson(sc scanner) (Person, error) {
 
 func (s *Store) CreatePerson(handle, displayName, role string) (int64, error) {
 	return insertPerson(s.db, handle, displayName, role)
-}
-
-// CreateBotPerson adds an active bot whose identity key is its own device
-// key.
-func (s *Store) CreateBotPerson(handle, displayName string, identityKey []byte) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO people (handle, display_name, role, status, identity_key, uid, created_at) VALUES (?, ?, 'bot', ?, ?, ?, ?)`,
-		handle, displayName, PersonStatusActive, identityKey, randx.ULID(), now())
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
 }
 
 // ErrSetupDone refuses a first operator when the box already has one.
@@ -198,43 +180,6 @@ func (s *Store) DeletePerson(id int64) error {
 
 func (s *Store) TouchPersonSeen(id int64) {
 	s.db.Exec(`UPDATE people SET last_seen_at = ? WHERE id = ?`, now(), id)
-}
-
-// SetPersonIdentityKey writes the identity key exactly once. A second write
-// is ErrIdentitySet — the recovery flow clears it (ResetPersonIdentity) first.
-func (s *Store) SetPersonIdentityKey(id int64, key []byte) error {
-	res, err := s.db.Exec(`UPDATE people SET identity_key = ? WHERE id = ? AND identity_key IS NULL`, key, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := s.PersonByID(id); err != nil {
-			return err
-		}
-		return ErrIdentitySet
-	}
-	return nil
-}
-
-// ResetPersonIdentity clears the identity key and revokes every device, so
-// the next device to log in starts a new identity. Every room the person is
-// in will see the reset as unverified devices.
-func (s *Store) ResetPersonIdentity(id int64) error {
-	return s.withTx(func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE people SET identity_key = NULL WHERE id = ?`, id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE people_devices SET revoked_at = ? WHERE person_id = ? AND revoked_at IS NULL`, now(), id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM people_key_packages WHERE device_id IN (SELECT id FROM people_devices WHERE person_id = ?)`, id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM people_sessions WHERE person_id = ? AND device_id IS NOT NULL`, id); err != nil {
-			return err
-		}
-		return nil
-	})
 }
 
 // ---- credentials ----
@@ -437,23 +382,20 @@ func (s *Store) CreatePersonSession(personID, deviceID int64, tokenDigest, clien
 
 // SessionPerson resolves a session token to its session and person in one
 // query: the lookup behind every signed-in request, forward-auth checks for
-// each asset of a gated app included. The session's and its device's
-// last_seen_at are rewritten only once stale, so a steady stream of requests
-// reads without writing.
+// each asset of a gated app included. The session's last_seen_at is
+// rewritten only once stale, so a steady stream of requests reads without
+// writing.
 func (s *Store) SessionPerson(tokenDigest string) (*PersonSession, *Person, error) {
 	sess, p := &PersonSession{}, &Person{}
-	var expires, lastSeen, deviceSeen, amr, authTime string
-	err := s.db.QueryRow(`SELECT ps.id, ps.person_id, COALESCE(ps.device_id, 0), ps.client_kind, ps.expires_at, ps.last_seen_at,
+	var expires, lastSeen, amr, authTime string
+	err := s.rdb.QueryRow(`SELECT ps.id, ps.person_id, COALESCE(ps.device_id, 0), ps.client_kind, ps.expires_at, ps.last_seen_at,
 			COALESCE(ps.sid, ''), ps.amr, ps.auth_time, ps.remote_addr, ps.issued_as, ps.browser_digest,
-			COALESCE(d.last_seen_at, ''),
 			p.id, p.handle, p.display_name, p.role, p.status, p.identity_key, COALESCE(p.uid, ''), p.email, p.created_at, p.last_seen_at
 		FROM people_sessions ps
 		JOIN people p ON p.id = ps.person_id
-		LEFT JOIN people_devices d ON d.id = ps.device_id
 		WHERE ps.token_digest = ?`, tokenDigest).
 		Scan(&sess.ID, &sess.PersonID, &sess.DeviceID, &sess.ClientKind, &expires, &lastSeen,
 			&sess.SID, &amr, &authTime, &sess.RemoteAddr, &sess.IssuedAs, &sess.BrowserDigest,
-			&deviceSeen,
 			&p.ID, &p.Handle, &p.DisplayName, &p.Role, &p.Status, &p.IdentityKey, &p.UID, &p.Email, &p.CreatedAt, &p.LastSeenAt)
 	if err == sql.ErrNoRows {
 		return nil, nil, ErrNotFound
@@ -464,9 +406,6 @@ func (s *Store) SessionPerson(tokenDigest string) (*PersonSession, *Person, erro
 	sess.AMR, sess.AuthTime = decodeAMR(amr), parseTime(authTime)
 	if err := s.touchSession(sess, expires, lastSeen); err != nil {
 		return nil, nil, err
-	}
-	if sess.DeviceID != 0 && p.Status == PersonStatusActive && stale(deviceSeen, deviceSeenThrottle) {
-		s.TouchDeviceSeen(sess.DeviceID)
 	}
 	return sess, p, nil
 }
@@ -525,18 +464,6 @@ func (s *Store) ListPersonSessions(personID int64) ([]PersonSessionView, error) 
 		WHERE s.person_id = ? AND s.expires_at > ? ORDER BY s.last_seen_at DESC`, personID, now())
 }
 
-// DeletePersonSession revokes one session, scoped to its owner.
-func (s *Store) DeletePersonSession(id, personID int64) error {
-	res, err := s.db.Exec(`DELETE FROM people_sessions WHERE id = ? AND person_id = ?`, id, personID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 func (s *Store) DeletePersonSessions(personID int64) error {
 	_, err := s.db.Exec(`DELETE FROM people_sessions WHERE person_id = ?`, personID)
 	return err
@@ -553,23 +480,6 @@ func (s *Store) PrunePersonSessions(personID int64, keep int, except int64, idle
 	res, err := s.db.Exec(`DELETE FROM people_sessions WHERE person_id = ? AND issued_as NOT IN ('device', 'chat', 'chat-host') AND id != ? AND last_seen_at < ? AND id NOT IN
 		(SELECT id FROM people_sessions WHERE person_id = ? AND issued_as NOT IN ('device', 'chat', 'chat-host') ORDER BY last_seen_at DESC, id DESC LIMIT ?)`,
 		personID, except, cutoff, personID, keep)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
-// BindSessionDevice ties a browser's own session to the chat device it
-// just registered or proved: nothing new is minted.
-func (s *Store) BindSessionDevice(sessionID, deviceID int64) error {
-	_, err := s.db.Exec(`UPDATE people_sessions SET device_id = ? WHERE id = ?`, deviceID, sessionID)
-	return err
-}
-
-// DeletePersonSessionsOfDevice ends a device's sessions but except: a
-// device holds one token at a time.
-func (s *Store) DeletePersonSessionsOfDevice(deviceID, except int64) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM people_sessions WHERE device_id = ? AND id != ?`, deviceID, except)
 	if err != nil {
 		return 0, err
 	}
@@ -603,201 +513,4 @@ func (s *Store) AccountActivity(handle string, actions []string, limit int) ([]A
 	args = append(args, limit)
 	return s.scanAudit(`SELECT id, at, actor, action, subject, detail FROM audit_log
 		WHERE subject = ? AND action IN (`+strings.Join(marks, ", ")+`) ORDER BY id DESC LIMIT ?`, args...)
-}
-
-// ---- devices ----
-
-type PersonDevice struct {
-	ID          int64  `json:"id"`
-	PersonID    int64  `json:"personId"`
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	DeviceKey   []byte `json:"deviceKey"`
-	Attestation []byte `json:"attestation,omitempty"`
-	CreatedAt   string `json:"createdAt"`
-	LastSeenAt  string `json:"lastSeenAt,omitempty"`
-	RevokedAt   string `json:"revokedAt,omitempty"`
-}
-
-// Verified is display shorthand: an attested device is one the person
-// vouched for from another device they hold.
-func (d PersonDevice) Verified() bool { return len(d.Attestation) > 0 }
-
-const deviceCols = `id, person_id, name, kind, device_key, attestation, created_at, last_seen_at, COALESCE(revoked_at, '')`
-
-func scanDevice(sc scanner) (PersonDevice, error) {
-	var d PersonDevice
-	err := sc.Scan(&d.ID, &d.PersonID, &d.Name, &d.Kind, &d.DeviceKey, &d.Attestation, &d.CreatedAt, &d.LastSeenAt, &d.RevokedAt)
-	return d, err
-}
-
-func (s *Store) CreatePersonDevice(personID int64, name, kind string, deviceKey, attestation []byte) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO people_devices (person_id, name, kind, device_key, attestation, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		personID, name, kind, deviceKey, attestation, now(), now())
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
-}
-
-func (s *Store) PersonDeviceByID(id int64) (*PersonDevice, error) {
-	return ptr(queryOne(s.db, scanDevice, `SELECT `+deviceCols+` FROM people_devices WHERE id = ?`, id))
-}
-
-func (s *Store) PersonDeviceByKey(key []byte) (*PersonDevice, error) {
-	return ptr(queryOne(s.db, scanDevice, `SELECT `+deviceCols+` FROM people_devices WHERE device_key = ?`, key))
-}
-
-// PersonDevices lists a person's live (unrevoked) devices.
-func (s *Store) PersonDevices(personID int64) ([]PersonDevice, error) {
-	return queryAll(s.db, scanDevice, `SELECT `+deviceCols+` FROM people_devices WHERE person_id = ? AND revoked_at IS NULL ORDER BY id`, personID)
-}
-
-// AllPersonDevices is PersonDevices for everyone at once, keyed by person
-// id, each person's devices in id order. People with no live devices have
-// no entry.
-func (s *Store) AllPersonDevices() (map[int64][]PersonDevice, error) {
-	out := map[int64][]PersonDevice{}
-	err := queryEach(s.db, func(sc scanner) error {
-		d, err := scanDevice(sc)
-		if err != nil {
-			return err
-		}
-		out[d.PersonID] = append(out[d.PersonID], d)
-		return nil
-	}, `SELECT `+deviceCols+` FROM people_devices WHERE revoked_at IS NULL ORDER BY person_id, id`)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (s *Store) SetDeviceAttestation(id int64, attestation []byte) error {
-	_, err := s.db.Exec(`UPDATE people_devices SET attestation = ? WHERE id = ?`, attestation, id)
-	return err
-}
-
-func (s *Store) RenameDevice(id int64, name string) error {
-	_, err := s.db.Exec(`UPDATE people_devices SET name = ? WHERE id = ?`, name, id)
-	return err
-}
-
-func (s *Store) TouchDeviceSeen(id int64) {
-	s.db.Exec(`UPDATE people_devices SET last_seen_at = ? WHERE id = ?`, now(), id)
-}
-
-// RevokeDevice retires a device: its sessions end and its unconsumed key
-// packages vanish, so nobody can add it to a room again.
-func (s *Store) RevokeDevice(id int64) error {
-	return s.withTx(func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE people_devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, now(), id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM people_sessions WHERE device_id = ?`, id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`DELETE FROM people_key_packages WHERE device_id = ?`, id); err != nil {
-			return err
-		}
-		return nil
-	})
-}
-
-// ---- key packages ----
-
-func (s *Store) AddKeyPackages(deviceID int64, ciphersuite int, packages [][]byte) error {
-	return s.withTx(func(tx *sql.Tx) error {
-		for _, kp := range packages {
-			if _, err := tx.Exec(`INSERT INTO people_key_packages (device_id, ciphersuite, key_package, published_at) VALUES (?, ?, ?, ?)`,
-				deviceID, ciphersuite, kp, now()); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
-func (s *Store) CountKeyPackages(deviceID int64) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM people_key_packages WHERE device_id = ? AND consumed_at IS NULL`, deviceID).Scan(&n)
-	return n, err
-}
-
-// UnusedKeyPackageCounts counts every device's unconsumed KeyPackages,
-// keyed by device id; a device with none is absent.
-func (s *Store) UnusedKeyPackageCounts() (map[int64]int, error) {
-	out := map[int64]int{}
-	err := queryEach(s.db, func(sc scanner) error {
-		var id int64
-		var n int
-		if err := sc.Scan(&id, &n); err != nil {
-			return err
-		}
-		out[id] = n
-		return nil
-	}, `SELECT device_id, COUNT(*) FROM people_key_packages WHERE consumed_at IS NULL GROUP BY device_id`)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// ConsumeKeyPackage hands out one unconsumed KeyPackage for a device and
-// stamps it consumed. ErrNotFound when the device has none left.
-func (s *Store) ConsumeKeyPackage(deviceID int64, ciphersuite int) ([]byte, error) {
-	type pkg struct {
-		id int64
-		kp []byte
-	}
-	var p pkg
-	err := s.withTx(func(tx *sql.Tx) error {
-		var err error
-		p, err = queryOne(tx, func(sc scanner) (pkg, error) {
-			var p pkg
-			err := sc.Scan(&p.id, &p.kp)
-			return p, err
-		}, `SELECT id, key_package FROM people_key_packages WHERE device_id = ? AND ciphersuite = ? AND consumed_at IS NULL ORDER BY id LIMIT 1`, deviceID, ciphersuite)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE people_key_packages SET consumed_at = ? WHERE id = ?`, now(), p.id)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return p.kp, nil
-}
-
-// PruneKeyPackages removes consumed packages older than the cutoff.
-func (s *Store) PruneKeyPackages(cutoff string) (int64, error) {
-	return s.pruneBatched("people_key_packages", "consumed_at IS NOT NULL AND consumed_at < ?", cutoff)
-}
-
-// ---- backups ----
-
-type PersonBackup struct {
-	Blob      []byte
-	Version   int64
-	UpdatedAt string
-}
-
-func (s *Store) PutPersonBackup(personID int64, blob []byte, version int64) error {
-	_, err := s.db.Exec(`INSERT INTO people_backups (person_id, blob, version, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(person_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, updated_at = excluded.updated_at`,
-		personID, blob, version, now())
-	return err
-}
-
-func (s *Store) PersonBackup(personID int64) (*PersonBackup, error) {
-	return ptr(queryOne(s.db, func(sc scanner) (PersonBackup, error) {
-		var b PersonBackup
-		err := sc.Scan(&b.Blob, &b.Version, &b.UpdatedAt)
-		return b, err
-	}, `SELECT blob, version, updated_at FROM people_backups WHERE person_id = ?`, personID))
-}
-
-func (s *Store) DeletePersonBackup(personID int64) error {
-	_, err := s.db.Exec(`DELETE FROM people_backups WHERE person_id = ?`, personID)
-	return err
 }

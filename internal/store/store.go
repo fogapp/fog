@@ -10,11 +10,14 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/sqlitemaint"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,8 +26,9 @@ var migrationsFS embed.FS
 
 type Store struct {
 	db *sql.DB
-	// rdb is a small pool of query-only connections for the hot, polled
-	// reads (dashboards, settings, chat replay). db stays a single
+	// rdb is a small pool of query-only connections for the hot reads: the
+	// lookup behind every signed-in, gated or token-bearing request, and
+	// what open tabs poll (dashboards, settings, the bell). db stays a single
 	// connection — SQLite has one writer anyway, and migrate's
 	// foreign_keys toggle relies on there being exactly one — but with only
 	// that connection every read queued behind every write, and a
@@ -33,11 +37,16 @@ type Store struct {
 	// after a write returns sees that write.
 	rdb  *sql.DB
 	path string
+	// onNotice hears of each notice posted to the Inbox (OnNotice).
+	onNotice atomic.Pointer[func(kind, app, title, body string)]
 }
 
 // readConns bounds the read pool: enough for a few open tabs polling at
 // once, few enough that SQLite's per-connection page cache stays small.
 const readConns = 4
+
+// readIdle is how long the read pool keeps its one idle connection.
+const readIdle = 5 * time.Minute
 
 // sqliteURIPath percent-escapes a filesystem path for a file: DSN. The driver
 // splits the DSN at the first '?' and SQLite's URI parser treats '#' as a
@@ -55,7 +64,10 @@ func sqliteURIPath(path string) string {
 
 func Open(path string) (*Store, error) {
 	// modernc.org/sqlite: single writer; busy_timeout smooths concurrent access.
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", sqliteURIPath(path))
+	// auto_vacuum leads so that a new file is incremental before migrate
+	// creates its first table (internal/sqlitemaint).
+	dsn := fmt.Sprintf("file:%s?%s&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&%s",
+		sqliteURIPath(path), sqlitemaint.AutoVacuum, sqlitemaint.JournalSizeLimit)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -70,17 +82,30 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("person ids: %w", err)
 	}
+	// A file from before auto_vacuum was set is converted once, here, while
+	// the writer is the only connection: retention's compaction can only
+	// hand back the pages of an incremental file.
+	sqlitemaint.SwitchToIncremental(db, path, slog.Default())
 	// Opened after migrate, so the file is already in WAL mode and every
 	// table exists. query_only makes a write routed here by mistake fail
 	// loudly instead of racing the writer.
-	rdsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(1)", sqliteURIPath(path))
+	//
+	// Each connection's page cache lives outside the Go heap, at ~2 MB by
+	// default: reads here are small indexed lookups that don't need that
+	// much, so they get 512 KiB, and the writer keeps the default for
+	// migrations and big prunes. Beyond one idle connection the pool closes
+	// what a burst of polling opened instead of holding every cache forever,
+	// and the last one goes after five quiet minutes.
+	rdsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=cache_size(-512)&%s",
+		sqliteURIPath(path), sqlitemaint.JournalSizeLimit)
 	rdb, err := sql.Open("sqlite", rdsn)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	rdb.SetMaxOpenConns(readConns)
-	rdb.SetMaxIdleConns(readConns)
+	rdb.SetMaxIdleConns(1)
+	rdb.SetConnMaxIdleTime(readIdle)
 	s.rdb = rdb
 	return s, nil
 }
@@ -104,13 +129,20 @@ func (s *Store) DB() *sql.DB { return s.db }
 // pool's query_only refuses VACUUM INTO even though it only reads this
 // database.
 func (s *Store) SnapshotTo(ctx context.Context, path string) error {
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", sqliteURIPath(s.path)))
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&%s", sqliteURIPath(s.path), sqlitemaint.JournalSizeLimit))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	_, err = db.ExecContext(ctx, `VACUUM INTO ?`, path)
 	return err
+}
+
+// Compact hands up to pages of the database's free space back to the
+// filesystem and truncates its WAL (sqlitemaint.Compact), returning how many
+// pages went. Retention runs it after its deletes.
+func (s *Store) Compact(ctx context.Context, pages int) (int64, error) {
+	return sqlitemaint.Compact(ctx, s.db, pages)
 }
 
 func (s *Store) migrate() error {

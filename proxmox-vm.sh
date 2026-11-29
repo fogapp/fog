@@ -362,9 +362,12 @@ candidates() {
   echo "$SRC/latest.json|$SRC"
 }
 
-# Any download: http(s) only, failing on an HTTP error, bounded in size.
+# Any download: http(s) only, failing on an HTTP error, bounded in size —
+# and in patience: a transfer that moves under 1 KiB/s for a minute is a
+# dead link, not a slow one, and fails instead of hanging the install.
 fetch() { # <url> <file> <max bytes>
   curl -fsSL --proto '=http,https' --proto-redir '=http,https' --connect-timeout 15 \
+    --speed-limit 1024 --speed-time 60 \
     --max-filesize "$3" -o "$2" "$1"
 }
 

@@ -2,9 +2,8 @@
 
 An app says what it has to show on a household's start page, and what it can
 find for the search box. The start page draws it. Today that is
-newtab, and this document describes what its
-client does: `internal/sources/contract` and `internal/search` in that repo are
-the other half of this contract.
+newtab, the household's own start page app (not yet published), and this
+document describes what its client does: the other half of this contract.
 
 The app never talks to the start page. fogd relays, so the start page holds no
 credential of the app's and needs no way to reach it, and fogd keeps no cache

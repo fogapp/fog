@@ -143,11 +143,11 @@ func TestRouteConflictsFirstClaimantWins(t *testing.T) {
 	}
 }
 
-// An app named like a surface grant would make "uses: [chat]" mean two
-// things: posting into chat, and a connection to that app.
+// An app named like a surface grant would make "uses: [events]" mean two
+// things: reading the event stream, and a connection to that app.
 func TestCreateRefusesSurfaceGrantNames(t *testing.T) {
 	e, _ := routeEngine(t, "")
-	for _, n := range []string{UsesChat, UsesEvents, UsesHome} {
+	for _, n := range []string{UsesEvents, UsesHome, UsesDrive, UsesNotify} {
 		if err := e.Create(context.Background(), n, routed(), nil, "t"); err == nil {
 			t.Errorf("created an app named %q", n)
 		}

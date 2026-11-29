@@ -22,9 +22,10 @@ const PAGES: Record<PageTo, LazyExoticComponent<ComponentType>> = {
   "server/updates": lazy(() => import("./settings/Updates")),
   "server/docker": lazy(() => import("./settings/Docker")),
   "server/power": lazy(() => import("./settings/Power")),
-  "server/compute": lazy(() => import("./settings/Compute")),
+  "server/maintenance": lazy(() => import("./settings/Maintenance")),
   "server/activity": lazy(() => import("./settings/Activity")),
   "network/domain": lazy(() => import("./settings/Domain")),
+  "network/dns": lazy(() => import("./settings/Dns")),
   "network/proxy": lazy(() => import("./settings/Proxy")),
   "network/tunnel": lazy(() => import("./settings/Tunnel")),
   "network/away": lazy(() => import("./settings/Away")),
@@ -41,7 +42,6 @@ const PAGES: Record<PageTo, LazyExoticComponent<ComponentType>> = {
   "access/ai": lazy(() => import("./settings/Ai")),
   "preferences/appearance": lazy(() => import("./settings/Appearance")),
   "preferences/notifications": lazy(() => import("./settings/Notifications")),
-  "preferences/app-store": lazy(() => import("./settings/AppStore")),
 };
 
 const Overview = lazy(() => import("./settings/Overview"));
@@ -59,6 +59,8 @@ export default function Settings() {
   }
   const area = settingsArea(areaId);
   if (!area) return <Navigate to={fromOldSettingsTab(areaId) ?? paths.settings()} replace />;
+  // The app store's settings moved to the store itself, behind its cog.
+  if (areaId === "preferences" && pageId === "app-store") return <Navigate to={paths.storeSettings} replace />;
   const page = settingsPage(areaId, pageId);
   if (!page) return <Navigate to={paths.settings(`${area.id}/${area.pages[0].id}` as SettingsTo)} replace />;
   const Page = PAGES[`${area.id}/${page.id}` as PageTo];

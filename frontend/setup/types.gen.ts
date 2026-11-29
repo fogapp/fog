@@ -99,4 +99,7 @@ export interface RepairAction {
   id: string;
   title: string;
   keeps: string;
+  // Needs is what the repair depends on afterwards, said before anything
+  // is removed. Empty when the machine needs nothing but itself.
+  needs?: string;
 }

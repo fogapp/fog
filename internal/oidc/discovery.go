@@ -42,4 +42,5 @@ func Discovery(issuer string) map[string]any {
 var ClaimsSupported = []string{
 	"iss", "sub", "aud", "azp", "exp", "iat", "auth_time", "nonce", "acr", "amr", "sid", "at_hash",
 	"preferred_username", "name", "email", "email_verified", "roles", "fog_home", "fog_visitor", ClaimSessionExpires,
+	ClaimPreviousSubjects,
 }

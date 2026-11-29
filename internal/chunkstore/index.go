@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/sqlitemaint"
 	_ "modernc.org/sqlite"
 )
 
@@ -58,7 +59,12 @@ func openIndex(path, storeID string) (*index, error) {
 		for i := range segs {
 			segs[i] = url.PathEscape(segs[i])
 		}
-		db, err := sql.Open("sqlite", "file:"+strings.Join(segs, "/")+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)")
+		// journal_size_limit only, not auto_vacuum: chunk rows mostly
+		// accumulate, a pack's rows going only when collection drops it, and the
+		// pages they free are refilled by the next backup's chunks. A
+		// converting VACUUM of a multi-gigabyte index would hold up
+		// backups for nothing it could not rebuild anyway.
+		db, err := sql.Open("sqlite", "file:"+strings.Join(segs, "/")+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=synchronous(NORMAL)&"+sqlitemaint.JournalSizeLimit)
 		if err != nil {
 			return nil, err
 		}

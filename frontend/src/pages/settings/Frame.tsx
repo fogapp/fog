@@ -13,7 +13,7 @@ import { createContext, useContext, useEffect, type ReactNode } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import PageHeader from "../../components/PageHeader";
 import { SettingsBadge } from "../../components/SettingsBadges";
-import Tabs from "../../components/Tabs";
+import { TabNav } from "../../components/Tabs";
 import { paths } from "../../lib/paths";
 import type { SettingsArea, SettingsPageDef, SettingsTo } from "../../lib/settings";
 
@@ -45,7 +45,7 @@ export function SettingsFrame({ area, page, children }: { area: SettingsArea; pa
         </nav>
         <div className="min-w-0 max-w-4xl flex-1">
           <div className="mb-6 lg:hidden">
-            <Tabs label={`${area.label} settings`} items={area.pages.map((p) => ({ id: p.id, label: p.label, to: to(p) }))} />
+            <TabNav label={`${area.label} settings`} items={area.pages.map((p) => ({ id: p.id, label: p.label, to: to(p) }))} />
           </div>
           {children}
         </div>

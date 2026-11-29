@@ -251,6 +251,23 @@ func (c *Client) Logs(ctx context.Context, id string, follow bool, tail string, 
 	return demuxReader(resp.Body), nil
 }
 
+// LogsSince reads what a container wrote after since (a Unix time with
+// nanoseconds, as Docker takes it: "1795842000.123456789"), every line
+// prefixed by its RFC3339Nano stamp so a reader can carry on from the last
+// one. Docker's since is inclusive; a reader drops the line it already had.
+func (c *Client) LogsSince(ctx context.Context, id, since string) (io.ReadCloser, error) {
+	q := url.Values{}
+	q.Set("stdout", "1")
+	q.Set("stderr", "1")
+	q.Set("timestamps", "1")
+	q.Set("since", since)
+	resp, err := c.send(ctx, c.stream, http.MethodGet, "/containers/"+id+"/logs?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return demuxReader(resp.Body), nil
+}
+
 // demuxReader strips Docker's stream multiplexing headers:
 // [stream(1)][pad(3)][size(4, BE)][payload…]
 func demuxReader(rc io.ReadCloser) io.ReadCloser {

@@ -9,7 +9,6 @@
 // Send is: the dialog itself shouldn't become the last page visited.
 
 import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { Link, useLocation } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { post, type FeedbackAttached, type FeedbackItem } from "../api";
@@ -23,6 +22,7 @@ import { appNameFromPath, paths } from "../lib/paths";
 import { feedbackKey, inboxSummaryKey } from "../lib/useInbox";
 import { federationQuery } from "../queries";
 import { controlArea } from "./Field";
+import { Hint } from "@/fog-ui/fog/hint";
 
 interface Opened {
   snap: ClientSnapshot;
@@ -40,29 +40,25 @@ export default function FeedbackButton() {
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() =>
-          setOpened({
-            snap: snapshot(),
-            page: { path: location.pathname, search: location.search, title: document.title },
-          })
-        }
-        aria-label="Send feedback"
-        aria-haspopup="dialog"
-        title="Something unexpected? Send feedback"
-        className="flex items-center rounded-full px-2.5 py-1 text-ink-muted transition-colors hover:bg-fog-800 hover:text-ink"
-      >
-        <BugIcon />
-      </button>
-      {/* Portalled out of the header: its backdrop-blur makes it the
-          containing block for fixed children, which would pin the dialog
-          inside a 56px strip instead of over the page. */}
-      {opened &&
-        createPortal(
-          <FeedbackDialog opened={opened} draft={draft} setDraft={setDraft} onClose={() => setOpened(null)} />,
-          document.body,
-        )}
+      <Hint text="Something unexpected? Send feedback" side="bottom">
+        <button
+          type="button"
+          onClick={() =>
+            setOpened({
+              snap: snapshot(),
+              page: { path: location.pathname, search: location.search, title: document.title },
+            })
+          }
+          aria-label="Send feedback"
+          aria-haspopup="dialog"
+          className="flex items-center rounded-full px-2.5 py-1 text-ink-muted transition-colors hover:bg-fog-800 hover:text-ink"
+        >
+          <BugIcon />
+        </button>
+      </Hint>
+      {/* Modal portals itself out of the header, whose backdrop-blur would
+          otherwise pin the dialog inside a 56px strip. */}
+      {opened && <FeedbackDialog opened={opened} draft={draft} setDraft={setDraft} onClose={() => setOpened(null)} />}
     </>
   );
 }

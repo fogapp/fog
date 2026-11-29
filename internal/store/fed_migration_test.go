@@ -179,3 +179,29 @@ func TestOrphanedErrorEventsAreSwept(t *testing.T) {
 		t.Fatalf("events after sweep: %q", got)
 	}
 }
+
+// A fog that renewed its identity before fed_identity_retired existed kept
+// the old ID only in the ledger; upgrading carries it from there, so people
+// keep their previous sub (fog_previous_sub) in apps that linked it. A
+// ledger row with no usable "from" carries nothing.
+func TestRetiredInstanceIDsComeFromTheLedger(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "fog.db")
+	db := openAtMigration(t, path, "0104")
+	for _, detail := range []string{`{"from":"01M007CWPGK2319M8BQGNBN4WC","households":0,"chat":false}`, `{"households":0}`, `not json`} {
+		if _, err := db.Exec(`INSERT INTO audit_log (at, actor, action, subject, detail) VALUES (?, 'admin', 'federation.identity.renew', 'G18EXE3BZFPMQHGPJH91X9G2GS', ?)`, now(), detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.RetiredInstanceIDs()
+	if err != nil || len(got) != 1 || got[0] != "01M007CWPGK2319M8BQGNBN4WC" {
+		t.Fatalf("retired = %v, %v", got, err)
+	}
+}

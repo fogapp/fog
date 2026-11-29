@@ -13,8 +13,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
-
-	"gitea.lan/matthew/fog/internal/compute"
 )
 
 // The deploy keypair must be internally consistent (private half derives the
@@ -183,20 +181,20 @@ func TestFetchCommit(t *testing.T) {
 	}
 }
 
-func TestManifestCompute(t *testing.T) {
-	var m RepoManifest
-	src := "compute:\n  contract: fog-compute/1\n  video:\n    classes: [interactive, batch]\n    blurb: Live transcodes.\n"
-	if err := yaml.Unmarshal([]byte(src), &m); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.Compute.JSON(); got != `{"contract":"fog-compute/1","video":{"classes":["interactive","batch"],"blurb":"Live transcodes."}}` {
-		t.Fatalf("recorded as %s", got)
-	}
-	if got := m.Contracts(); len(got) != 1 || got[0] != "fog-compute/1" || len(m.UnknownContracts()) != 0 {
-		t.Fatalf("contracts: %v", got)
-	}
-	if (RepoManifest{}).Compute.JSON() != "" {
-		t.Fatal("no compute block recorded as something")
+// fog had compute of its own once. An app that still declares it gets
+// nothing, and is told so rather than left to wonder.
+func TestManifestFlagsComputeFogNoLongerHas(t *testing.T) {
+	for src, want := range map[string]string{
+		"compute:\n  contract: fog-compute/1\n  video:\n    classes: [interactive, batch]\n": "fog-compute/1",
+		"inferenceRouter:\n  contract: fog-inference-router/1\n":                             "fog-inference-router/1",
+	} {
+		var m RepoManifest
+		if err := yaml.Unmarshal([]byte(src), &m); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.UnknownContracts(); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: flagged %v", want, got)
+		}
 	}
 }
 
@@ -207,27 +205,6 @@ func TestManifestDeclaresWidgets(t *testing.T) {
 	}
 	if got := m.Contracts(); len(got) != 1 || got[0] != WidgetsContract || len(m.UnknownContracts()) != 0 {
 		t.Errorf("contracts = %v, unknown %v", got, m.UnknownContracts())
-	}
-}
-
-func TestManifestDeclaresInferenceLocality(t *testing.T) {
-	var m RepoManifest
-	src := "compute:\n  contract: fog-compute/1\n  inference:\n    locality: household\n"
-	if err := yaml.Unmarshal([]byte(src), &m); err != nil {
-		t.Fatal(err)
-	}
-	if got := m.Compute.JSON(); got != `{"contract":"fog-compute/1","inference":{"locality":"household"}}` {
-		t.Errorf("recorded %s", got)
-	}
-	if got := m.Compute.UnknownLocality(); got != "" {
-		t.Errorf("unknown = %q", got)
-	}
-	m.Compute.Inference.Locality = "houshold"
-	if got := m.Compute.UnknownLocality(); got != "houshold" {
-		t.Errorf("unknown = %q", got)
-	}
-	if got := (ComputeManifest{}).UnknownLocality(); got != "" {
-		t.Errorf("no inference: %q", got)
 	}
 }
 
@@ -407,6 +384,33 @@ func TestBuildFallbackEmptiesTheSharedCache(t *testing.T) {
 	}
 }
 
+// On a builder of the app's own, the builder is stopped once the build is
+// done, failed or not, so one doesn't stay running for every git app.
+func TestBuildStopsItsBuilderAfter(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		bin := t.TempDir()
+		logPath := filepath.Join(bin, "log")
+		script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\n"
+		if fail {
+			script += "[ \"$2\" = build ] && exit 1\n"
+		}
+		os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		b := &Builder{DataDir: t.TempDir(), ensureBuilder: func(context.Context, string) error { return nil }}
+		os.MkdirAll(filepath.Join(b.appDir("app"), "repo"), 0o755)
+		os.WriteFile(filepath.Join(b.appDir("app"), "repo", "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+		_, err := b.Build(t.Context(), "app", "0123456789abcdef0123456789abcdef01234567", "", nil, io.Discard)
+		if (err != nil) != fail {
+			t.Fatalf("fail=%v: err %v", fail, err)
+		}
+		raw, _ := os.ReadFile(logPath)
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 || !strings.HasPrefix(lines[0], "buildx build --builder fog-build-app ") || lines[1] != "buildx stop fog-build-app" {
+			t.Fatalf("fail=%v: docker calls:\n%s", fail, raw)
+		}
+	}
+}
+
 // The attack: a repository URL with a password in it, which git writes into
 // .git/config — inside the build context, where COPY . puts it in the
 // image. The checkout's config never holds it, a legacy one included.
@@ -448,17 +452,147 @@ func TestCheckoutConfigHoldsNoRepoPassword(t *testing.T) {
 	}
 }
 
-// A builder made before builders had networks of their own is made again.
-func TestBuilderCurrentNeedsItsOwnNetwork(t *testing.T) {
-	old := "Driver Options:\nBuildKit daemon flags: --allow-insecure-entitlement=network.host\n"
-	cur := "Driver Options:        network=\"fog-build-a\"\nBuildKit daemon flags: --oci-worker-net bridge --allow-insecure-entitlement=network.host\n"
-	if builderCurrent(old, "fog-build-a") || !builderCurrent(cur, "fog-build-a") || builderCurrent(cur, "fog-build-b") {
+// A builder made before builders had networks of their own, or before they
+// had fog's config, is made again.
+func TestBuilderCurrentNeedsItsOwnNetworkAndConfig(t *testing.T) {
+	flags := "\nBuildKit daemon flags: --oci-worker-net bridge --allow-insecure-entitlement=network.host\n"
+	shared := "Driver Options:\nBuildKit daemon flags: --allow-insecure-entitlement=network.host\n"
+	unconfigured := `Driver Options:        network="fog-build-a"` + flags
+	cur := `Driver Options:        env.FOG_BUILDER="` + builderVersion + `" network="fog-build-a"` + flags
+	older := `Driver Options:        env.FOG_BUILDER="1" network="fog-build-a"` + flags
+	if builderCurrent(shared, "fog-build-a") || builderCurrent(unconfigured, "fog-build-a") || builderCurrent(older, "fog-build-a") {
+		t.Fatal("an older builder passed as current")
+	}
+	if !builderCurrent(cur, "fog-build-a") || builderCurrent(cur, "fog-build-b") {
 		t.Fatal("builderCurrent is wrong")
 	}
 }
 
-func TestRouterContractIsComputes(t *testing.T) {
-	if RouterContract != compute.RouterContract {
-		t.Fatal("build and compute must name the router contract alike")
+// An older builder is replaced with its cache kept, and the new one is made
+// with fog's config, which is on disk for buildx to read.
+func TestEnsureBuilderReplacesKeepingState(t *testing.T) {
+	bin := t.TempDir()
+	logPath := filepath.Join(bin, "log")
+	script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\n" +
+		"case \"$1 $2\" in \"buildx inspect\") echo 'Driver Options: network=\"fog-build-a\"';; esac\n"
+	os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg := filepath.Join(t.TempDir(), "builds", "buildkitd.toml")
+	if err := ensureBuilder(t.Context(), "a", cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(logPath)
+	calls := string(raw)
+	if !strings.Contains(calls, "buildx rm --keep-state --force fog-build-a") {
+		t.Errorf("the older builder was not replaced keeping its cache:\n%s", calls)
+	}
+	if !strings.Contains(calls, "--buildkitd-config "+cfg) || !strings.Contains(calls, "env.FOG_BUILDER="+builderVersion) {
+		t.Errorf("the builder was made without fog's config:\n%s", calls)
+	}
+	if got, _ := os.ReadFile(cfg); string(got) != builderConfig {
+		t.Errorf("config on disk = %q", got)
+	}
+}
+
+// FetchLocal is the deploy that runs with the repository out of reach: it
+// lands on what the last fetch brought down — the branch head as it was,
+// or an older commit — without asking the remote for anything.
+func TestFetchLocalNeedsNoRemote(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	origin := filepath.Join(t.TempDir(), "origin")
+	os.MkdirAll(origin, 0o755)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = origin
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "--initial-branch=main", ".")
+	os.WriteFile(filepath.Join(origin, "f"), []byte("one"), 0o644)
+	git("add", "-A")
+	git("commit", "-m", "one")
+	first := git("rev-parse", "HEAD")
+	os.WriteFile(filepath.Join(origin, "f"), []byte("two"), 0o644)
+	git("add", "-A")
+	git("commit", "-m", "two")
+	head := git("rev-parse", "HEAD")
+
+	b := &Builder{DataDir: t.TempDir()}
+	ctx := t.Context()
+
+	// Never fetched: there is nothing to build from, and the error says so.
+	if _, err := b.FetchLocal(ctx, "app", origin, "main", "", io.Discard); err == nil || !strings.Contains(err.Error(), "never been fetched") {
+		t.Fatalf("FetchLocal with no checkout: %v", err)
+	}
+	if _, err := b.Fetch(ctx, "app", origin, "main", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	// The remote goes away, and gains a commit fog has not seen.
+	gone := origin + ".gone"
+	if err := os.Rename(origin, gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Fetch(ctx, "app", origin, "main", "", io.Discard); err == nil {
+		t.Fatal("Fetch reached a remote that is gone")
+	}
+	for _, tc := range []struct{ commit, want, content string }{
+		{first, first, "one"}, // a rollback
+		{"", head, "two"},     // a changed setting: the head as last fetched
+	} {
+		got, err := b.FetchLocal(ctx, "app", origin, "main", tc.commit, io.Discard)
+		if err != nil {
+			t.Fatalf("FetchLocal(%q): %v", tc.commit, err)
+		}
+		if got != tc.want {
+			t.Fatalf("FetchLocal(%q) landed on %s, want %s", tc.commit, got, tc.want)
+		}
+		content, _ := os.ReadFile(filepath.Join(b.appDir("app"), "repo", "f"))
+		if string(content) != tc.content {
+			t.Fatalf("FetchLocal(%q): the working tree holds %q, want %q", tc.commit, content, tc.content)
+		}
+	}
+	// A commit fog never fetched cannot be conjured.
+	if _, err := b.FetchLocal(ctx, "app", origin, "main", strings.Repeat("a", 40), io.Discard); err == nil {
+		t.Fatal("FetchLocal checked out a commit that is not in the checkout")
+	}
+}
+
+func TestUnreachable(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"ssh: Could not resolve hostname git.example: Temporary failure in name resolution":           true,
+		"fatal: unable to access 'https://git.example/x.git/': Could not resolve host: git.example":   true,
+		"ssh: connect to host 192.168.1.98 port 22: Network is unreachable":                           true,
+		"ssh: connect to host git.example port 22: Connection timed out":                              true,
+		"fatal: unable to access 'https://git.example/x/': Failed to connect to git.example port 443": true,
+		"git@git.example: Permission denied (publickey).":                                             false,
+		"remote: Repository not found.":                                                               false,
+		"branch main not found on the remote":                                                         false,
+		"Host key verification failed.":                                                               false,
+	} {
+		if got := Unreachable(errors.New(msg)); got != want {
+			t.Errorf("Unreachable(%q) = %v, want %v", msg, got, want)
+		}
+	}
+	if Unreachable(nil) {
+		t.Error("nil is not unreachable")
+	}
+}
+
+func TestManifestDeclaresIssues(t *testing.T) {
+	var m RepoManifest
+	if err := yaml.Unmarshal([]byte("issues:\n  contract: fog-issues/1\n"), &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Contracts(); len(got) != 1 || got[0] != IssuesContract || len(m.UnknownContracts()) != 0 {
+		t.Errorf("contracts = %v, unknown %v", got, m.UnknownContracts())
 	}
 }

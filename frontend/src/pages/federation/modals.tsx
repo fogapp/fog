@@ -5,13 +5,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { del, post, type FedInvitePreview, type FedPeer } from "../../api";
-import { errorText } from "../../components/Async";
+import { ErrorLine } from "../../components/Async";
 import Button from "../../components/Button";
 import { copyText } from "../../components/CopyButton";
 import Field from "../../components/Field";
 import Modal from "../../components/Modal";
 import Toggle from "../../components/Toggle";
 import { peerLabel, plural } from "../../lib/format";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { Dot } from "../app/cockpit";
 import { federationQuery } from "../../queries";
 
@@ -19,7 +20,7 @@ import { federationQuery } from "../../queries";
 // of the secret inside it, so there is no second look.
 export function InviteModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [shareErrors, setShareErrors] = useState(true);
   const [minted, setMinted] = useState<string | null>(null);
   const [copied, setCopied] = useState<"idle" | "ok" | "fail">("idle");
@@ -29,12 +30,12 @@ export function InviteModal({ onClose }: { onClose: () => void }) {
   const invite = useMutation({
     mutationFn: () =>
       post<{ code: string }>("/api/federation/invites", { grants: shareErrors ? [{ capability: "flare.ingest" }] : [] }),
+    onMutate: err.clear,
     onSuccess: (res) => {
-      setError("");
       setMinted(res.code);
       return qc.invalidateQueries({ queryKey: federationQuery.queryKey });
     },
-    onError: (e) => setError(errorText(e, "Couldn't create the invite")),
+    onError: err.fail("Couldn't create the invite"),
   });
 
   const copy = async () => {
@@ -58,7 +59,7 @@ export function InviteModal({ onClose }: { onClose: () => void }) {
         </div>
       )}
       {minted && <p className="mt-3 text-hint text-ink-muted">It won't be shown again — copy it now.</p>}
-      {error && <p className="mt-3 text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="mt-3 text-hint text-warn" />
       <div className="mt-[18px] flex justify-end gap-2">
         {minted ? (
           <>
@@ -84,7 +85,7 @@ export function InviteModal({ onClose }: { onClose: () => void }) {
 export function JoinModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const [code, setCode] = useState("");
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const [preview, setPreview] = useState<FedInvitePreview | null>(null);
   useEffect(() => {
     const c = code.trim();
@@ -105,12 +106,12 @@ export function JoinModal({ onClose }: { onClose: () => void }) {
   }, [code]);
   const join = useMutation({
     mutationFn: (c: string) => post<FedPeer>("/api/federation/join", { code: c }),
+    onMutate: err.clear,
     onSuccess: async () => {
-      setError("");
       await qc.invalidateQueries({ queryKey: federationQuery.queryKey });
       onClose();
     },
-    onError: (e) => setError(errorText(e, "Couldn't join — check the code")),
+    onError: err.fail("Couldn't join — check the code"),
   });
 
   return (
@@ -127,10 +128,10 @@ export function JoinModal({ onClose }: { onClose: () => void }) {
           value={code}
           onChange={(e) => setCode(e.target.value)}
           placeholder="FOG-0000-0000"
-          aria-invalid={!!error}
+          aria-invalid={!!err.error}
           hint={
-            error
-              ? error
+            err.error
+              ? err.error
               : preview
                 ? <>Pair with <span className="text-ink">{preview.name || "this household"}</span>{preview.url && <span> · {preview.url}</span>}</>
                 : "Paste the code the other fog's operator gave you."
@@ -158,14 +159,15 @@ export function RemoveModal({ peer, holds, shares, onClose, onRemoved }: {
   onRemoved: () => void;
 }) {
   const qc = useQueryClient();
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   const remove = useMutation({
     mutationFn: () => del(`/api/federation/peers/${peer.id}`),
+    onMutate: err.clear,
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: federationQuery.queryKey });
       onRemoved();
     },
-    onError: (e) => setError(errorText(e, "Couldn't remove the peer")),
+    onError: err.fail("Couldn't remove the peer"),
   });
   const name = peerLabel(peer);
   const ends: string[] = [];
@@ -181,7 +183,7 @@ export function RemoveModal({ peer, holds, shares, onClose, onRemoved }: {
         <Dot tone="warn" />
         {ends.length > 0 ? `${ends.join(" and ")} end, and ` : "Their access ends immediately, and "}every error group they sent is deleted.
       </p>
-      {error && <p className="mt-3 text-hint text-warn">{error}</p>}
+      <ErrorLine error={err.error} className="mt-3 text-hint text-warn" />
       <div className="mt-[18px] flex justify-end gap-2">
         <Button variant="ghost" onClick={onClose}>Cancel</Button>
         <Button variant="danger" onClick={() => remove.mutate()} disabled={remove.isPending}>

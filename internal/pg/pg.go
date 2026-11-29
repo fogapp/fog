@@ -258,8 +258,12 @@ func pgdata(major int, layout Layout) (pgdata, mount string) {
 //     hud, glass, stream — stream alone runs two puma workers of twelve
 //     threads) ran it out on 2026-10-19 and 20 during overlapping deploys.
 //     Deploys of these apps now switch over one at a time (apps.switchGate),
-//     and 400 leaves headroom for one swap on top of everyone's steady
-//     state. An idle backend costs a few MB; PgBouncer would save them, but
+//     and 400 left headroom for one swap on top of everyone's steady
+//     state — until seventeen apps held 331 idle at rest (2026-11-28) and
+//     stream's swap alone, about 80 more, ran it out again. 800 holds that
+//     steady state with room for the largest swap and a release command
+//     beside it, on a box with memory to spare for the idle backends.
+//     An idle backend costs a few MB; PgBouncer would save them, but
 //     only in transaction mode, which breaks what these apps rely on —
 //     per-session SETs (feed's statement_timeout), session advisory locks
 //     (Rails migrations, feed's restore), LISTEN/NOTIFY.
@@ -268,7 +272,7 @@ func pgdata(major int, layout Layout) (pgdata, mount string) {
 // of the cluster during the next app deploy, once.
 var serverCommand = []string{
 	"postgres",
-	"-c", "max_connections=400",
+	"-c", "max_connections=800",
 	"-c", "tcp_keepalives_idle=60",
 	"-c", "tcp_keepalives_interval=10",
 	"-c", "tcp_keepalives_count=3",
@@ -286,6 +290,17 @@ func ParseMajor(s string) (int, bool) {
 }
 
 var versionRe = regexp.MustCompile(`\(PostgreSQL\)\s+(\d+)`)
+
+// ShmSize is the cluster's /dev/shm. Postgres puts parallel-query and
+// parallel index-build state in dynamic shared memory there, and Docker's
+// 64 MB default is too small for a parallel build that asks for
+// maintenance_work_mem (64 MB) at once: restoring a pgvector HNSW index
+// failed with "could not resize shared memory segment ... No space left on
+// device" (net and stamp, every verify and offsite verify). The live
+// databases never hit it because their indexes grew row by row; a restore
+// builds them whole, so a real restore would have failed the same way.
+// tmpfs only costs memory that is used.
+const ShmSize = "1gb"
 
 // composeDoc renders the compose file for a major in a layout — pure, so
 // the layout rules are testable without docker.
@@ -306,6 +321,7 @@ func composeDoc(network, sealed string, major int, layout Layout) ([]byte, error
 		"container_name": ContainerName,
 		"restart":        "unless-stopped",
 		"command":        serverCommand,
+		"shm_size":       ShmSize,
 		"env_file":       []string{".env"},
 		"volumes":        []string{mount},
 		"networks":       attached,
@@ -433,7 +449,27 @@ type Conn struct {
 	DBName   string // first database
 }
 
-func (m *Manager) Provision(ctx context.Context, appName string, appID int64, databases, extensions []string) (*Conn, error) {
+// DefaultConnLimit caps how many sessions one app's role may hold at once
+// when its spec names no limit of its own. The cluster is shared: one app
+// whose pools grow without bound — a worker process per queue, connections
+// never reaped — used to take every slot, and every app on the cluster was
+// refused ("remaining connection slots are reserved for ... SUPERUSER",
+// 2026-11-28). With a cap that app is refused on its own ("too many
+// connections for role"), and the rest keep working.
+//
+// A role's sessions include both replicas during a blue-green swap and the
+// release command beside them, so the cap is twice the largest app's
+// steady state with room over: stream held 81 at rest then.
+const DefaultConnLimit = 200
+
+// MaxConnLimit is the most a spec may ask for: what max_connections leaves
+// once the other apps' steady state is counted, roughly.
+const MaxConnLimit = 400
+
+func (m *Manager) Provision(ctx context.Context, appName string, appID int64, databases, extensions []string, connLimit int) (*Conn, error) {
+	if connLimit <= 0 {
+		connLimit = DefaultConnLimit
+	}
 	m.provMu.Lock()
 	defer m.provMu.Unlock()
 	m.mu.RLock()
@@ -514,8 +550,10 @@ func (m *Manager) Provision(ctx context.Context, appName string, appID int64, da
 			return nil, fmt.Errorf("opening database %s to %s: %w", db, role, err)
 		}
 	}
-	// Ready: the role may log in now (password updated in case it drifted).
-	if _, err := m.psql(ctx, "postgres", fmt.Sprintf(`ALTER ROLE %s WITH LOGIN PASSWORD '%s';`, role, rolePw)); err != nil {
+	// Ready: the role may log in now (password updated in case it drifted),
+	// holding at most connLimit sessions. A lowered limit refuses new
+	// sessions only; the ones open stay until they close.
+	if _, err := m.psql(ctx, "postgres", fmt.Sprintf(`ALTER ROLE %s WITH LOGIN PASSWORD '%s' CONNECTION LIMIT %d;`, role, rolePw, connLimit)); err != nil {
 		return nil, fmt.Errorf("role %s: %w", role, err)
 	}
 	return &Conn{Host: ContainerName, Port: "5432", User: role, Password: rolePw, DBName: databases[0]}, nil

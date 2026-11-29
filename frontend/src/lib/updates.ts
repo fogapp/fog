@@ -10,6 +10,7 @@ export type Verdict = { text: string; tone: "good" | "info" | "warn" };
 export function appCheckVerdict(r: UpdateCheckResult | undefined): Verdict {
   if (!r) return { text: "The check didn't come back with a result.", tone: "warn" };
   if (r.deploying) return { text: "A deploy is running — check again when it finishes.", tone: "info" };
+  if (r.offline) return { text: "The Internet is unreachable, so this app's source can't be checked. Fog checks again when it is back.", tone: "info" };
   if (r.error) return { text: `Couldn't check: ${r.error}`, tone: "warn" };
   if (r.updateAvailable) {
     const range = r.from && r.to ? ` (${r.from} → ${r.to})` : "";

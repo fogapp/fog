@@ -12,7 +12,7 @@
 import { useEffect } from "react";
 import { useSearchParams } from "react-router-dom";
 import Subheader from "../components/Subheader";
-import { useTabParam } from "../components/Tabs";
+import { TabPanel, Tabs, useTabParam } from "../components/Tabs";
 import { INBOX_TABS, INBOX_TAB_LABELS } from "../lib/paths";
 import { useInboxCounts } from "../lib/useInbox";
 import Errors from "./inbox/Errors";
@@ -50,14 +50,12 @@ export default function Inbox() {
   const counts = useInboxCounts();
 
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] min-h-[24rem] flex-col">
+    <Tabs value={tab} onChange={setTab} className="flex h-[calc(100vh-3.5rem)] min-h-[24rem] flex-col">
       {/* No page title: the breadcrumb overhead already reads
           "Inbox › Issues", and in a viewport-height layout every line
           spent repeating it is a line the list doesn't get. */}
       <Subheader
         label="Inbox view"
-        active={tab}
-        onChange={setTab}
         items={[
           { id: "issues", label: INBOX_TAB_LABELS.issues, count: counts.issues.total + counts.notices, hot: counts.issues.critical > 0 },
           { id: "errors", label: INBOX_TAB_LABELS.errors, count: counts.errors, hot: counts.errors > 0 },
@@ -66,10 +64,12 @@ export default function Inbox() {
         ]}
       />
 
-      {tab === "errors" && <Errors />}
-      {tab === "issues" && <Issues />}
-      {tab === "feedback" && <Feedback />}
-      {tab === "resolved" && <Issues archive />}
-    </div>
+      <TabPanel value={tab} className="flex min-h-0 flex-1 flex-col">
+        {tab === "errors" && <Errors />}
+        {tab === "issues" && <Issues />}
+        {tab === "feedback" && <Feedback />}
+        {tab === "resolved" && <Issues archive />}
+      </TabPanel>
+    </Tabs>
   );
 }

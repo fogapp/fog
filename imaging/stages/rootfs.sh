@@ -18,6 +18,7 @@ install_pkgs "$ROOT" \
   avahi-daemon libnss-mdns chrony earlyoom smartmontools \
   e2fsprogs dosfstools util-linux iproute2 iputils-ping nftables \
   less nano systemd-boot efibootmgr \
+  cifs-utils nfs-common \
   ffmpeg
 
 # Docker from download.docker.com: engine + compose + buildx, which fogd's

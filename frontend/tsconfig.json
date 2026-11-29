@@ -15,7 +15,7 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
-    "paths": { "@fog/chat-sdk": ["../clients/chat-sdk/src/index.ts"] }
+    "paths": { "@/*": ["./src/*"], "cn": ["./src/fog-ui.cn.ts"] }
   },
-  "include": ["src", "setup", "../clients/chat-sdk/src"]
+  "include": ["src", "setup"]
 }

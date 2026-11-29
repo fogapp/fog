@@ -23,6 +23,9 @@ type Processor struct {
 	// are never re-forwarded, which makes forwarding cycles structurally
 	// impossible rather than TTL-guarded.
 	Forward func(appName string, payload []byte)
+	// OnTransition, when set, hears each local group that is new or has
+	// regressed — Maintenance's way to investigate errors as they arrive.
+	OnTransition func(app *store.App, g *store.ErrorGroup)
 
 	pushMu    sync.Mutex
 	pushTimes map[string][]time.Time // throttle key -> recent push timestamps
@@ -85,6 +88,9 @@ func (p *Processor) IngestEvent(app *store.App, payload []byte) (string, error) 
 	}
 	if res.New || res.Regressed {
 		p.notifyTransition(app.Name, app.Name, res)
+		if p.OnTransition != nil {
+			p.OnTransition(app, res.Group)
+		}
 	}
 	if res.Stored && p.Forward != nil {
 		p.Forward(app.Name, stored)

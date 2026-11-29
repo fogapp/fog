@@ -42,7 +42,12 @@ const (
 	// doesn't say otherwise. Generous: a timeout that fails a slow but
 	// progressing dump is worse than a long wait.
 	defaultDelegatedTimeout = 30 * time.Minute
-	pollInterval            = 5 * time.Second
+	// pollFirst..pollInterval is how often fog asks the producer whether
+	// it is done: soon at first, then less often. A small app's job is
+	// over in well under a second; a fixed 5s tick made every snapshot of
+	// one take 5s, and an update waits on its snapshot.
+	pollFirst    = 250 * time.Millisecond
+	pollInterval = 5 * time.Second
 	// manifestLimit caps how much manifest fog will hold in memory/DB.
 	manifestLimit = 1 << 20
 	// DefaultMaxArtifactBytes caps a delegated download. The artifact is
@@ -114,8 +119,19 @@ type Descriptor struct {
 		ServerMajor int               `json:"server_major"`
 		Extensions  map[string]string `json:"extensions"`
 	} `json:"pg"`
-	Fresh          bool  `json:"fresh"`
-	EstimatedBytes int64 `json:"estimated_bytes"`
+	// External is state the app keeps outside its artifact on purpose
+	// (feed's media, net's blob store): something else must back it up.
+	External       []ExternalSection `json:"external"`
+	Fresh          bool              `json:"fresh"`
+	EstimatedBytes int64             `json:"estimated_bytes"`
+}
+
+// ExternalSection is one declared piece of state outside the artifact.
+// Root is a path as the app sees it, inside its container.
+type ExternalSection struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Root string `json:"root"`
 }
 
 // descriptorTimeout bounds the probe: the contract says the descriptor
@@ -151,13 +167,16 @@ func (m *Manager) delegatedBackup(ctx context.Context, app *store.App, spec *app
 		identity = d.App
 	}
 
-	jobID, err := client.startBackup(ctx)
+	pctx, produced := step(ctx, "produce")
+	jobID, err := client.startBackup(pctx)
 	if err != nil {
+		produced(err)
 		return 0, err
 	}
 	m.Log.Info("delegated backup started", "app", app.Name, "job", jobID)
 
-	art, err := m.pollJob(ctx, client, app.Name, jobID)
+	art, err := m.pollJob(pctx, client, app.Name, jobID)
+	produced(err)
 	if err != nil {
 		return 0, err
 	}
@@ -170,7 +189,9 @@ func (m *Manager) delegatedBackup(ctx context.Context, app *store.App, spec *app
 	dir := snap.path
 	artifactPath := filepath.Join(dir, "artifact.tar")
 
-	gotSHA, gotBytes, err := client.downloadArtifact(ctx, jobID, artifactPath, m.maxArtifactBytes(spec))
+	dctx, downloaded := step(ctx, "download")
+	gotSHA, gotBytes, err := client.downloadArtifact(dctx, jobID, artifactPath, m.maxArtifactBytes(spec))
+	downloaded(err)
 	if err != nil {
 		return 0, err
 	}
@@ -182,7 +203,9 @@ func (m *Manager) delegatedBackup(ctx context.Context, app *store.App, spec *app
 			gotBytes, gotSHA, art.Bytes, art.SHA256)
 	}
 
+	_, readM := step(ctx, "read-manifest")
 	manifest, err := readManifest(artifactPath)
+	readM(err)
 	if err != nil {
 		return 0, fmt.Errorf("artifact manifest: %w", err)
 	}
@@ -212,12 +235,15 @@ func (m *Manager) delegatedBackup(ctx context.Context, app *store.App, spec *app
 	}
 	snap.commit()
 	m.Store.Audit("system", "backup.create", app.Name, fmt.Sprintf(`{"kind":%q,"mode":"delegated"}`, kind))
+	_, pruned := step(ctx, "prune")
 	m.prune(app.ID)
+	pruned(nil)
 	return id, nil
 }
 
 func (m *Manager) pollJob(ctx context.Context, client *appClient, appName, jobID string) (*artifactInfo, error) {
-	t := time.NewTicker(pollInterval)
+	wait := pollFirst
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	lastProgress := ""
 	for {
@@ -247,6 +273,8 @@ func (m *Manager) pollJob(ctx context.Context, client *appClient, appName, jobID
 						m.Engine.OpStage(appName, "taking a snapshot: "+st.Progress)
 					}
 				}
+				wait = min(wait*2, pollInterval)
+				t.Reset(wait)
 			default:
 				return nil, fmt.Errorf("producer job reported unknown status %q", st.Status)
 			}
@@ -262,37 +290,17 @@ func readManifest(artifactPath string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	tr := tar.NewReader(f)
 	var manifest []byte
-	guard := newEntryGuard()
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
+	err = walkArtifact(f, func(name string, _ *tar.Header, body io.Reader) error {
+		if name != "manifest.json" {
+			return nil
 		}
-		if err != nil {
-			return nil, err
-		}
-		if err := guard.count(); err != nil {
-			return nil, err
-		}
-		if len(hdr.Name) > maxEntryNameBytes {
-			return nil, fmt.Errorf("artifact has an entry name %d bytes long, past the %d-byte limit", len(hdr.Name), maxEntryNameBytes)
-		}
-		if SparseEntry(hdr) {
-			return nil, errSparse(hdr.Name)
-		}
-		if strings.TrimPrefix(filepath.Clean(hdr.Name), "./") != "manifest.json" {
-			continue
-		}
-		// A second manifest.json makes the artifact ambiguous — refuse rather
-		// than trust whichever copy a given reader happens to pick.
-		if manifest != nil {
-			return nil, fmt.Errorf("artifact has more than one manifest.json")
-		}
-		if manifest, err = io.ReadAll(io.LimitReader(tr, manifestLimit)); err != nil {
-			return nil, err
-		}
+		var err error
+		manifest, err = io.ReadAll(io.LimitReader(body, manifestLimit))
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	if manifest == nil {
 		return nil, fmt.Errorf("no manifest.json in artifact")

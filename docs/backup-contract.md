@@ -6,8 +6,9 @@ in its spec) implements this contract; fog drives it. The contract is a fixed
 convention — same paths, same auth, same envelope for every app — so fog
 carries no per-app knowledge beyond the spec flag.
 
-Reference implementation: feed. Adopters: fit, hook, hub, glass, manor, office,
-once, stream, newtab (files only, in Go).
+Reference implementation: [Fin](https://github.com/fogapp/catalog), in the
+default catalog. The examples below use an app called `photos`: a database,
+uploaded files, and a large media library kept outside the artifact.
 
 > Fog's own **Drive** tree is not an app and does not use this contract:
 > fog snapshots it directly (into the incremental store beside the apps';
@@ -34,8 +35,8 @@ verification.
 
 ```json
 {
-  "contract": "fog-backup/1",
-  "app": "feed",
+  "contract": "fog-backup/2",
+  "app": "photos",
   "version": { "git_sha": "53e7f3f…", "schema_version": "2026_08_10_120000" },
   "pg": { "server_major": 18, "extensions": { "vector": "0.8.6", "pg_trgm": "1.6" } },
   "components": [ { "name": "primary", "kind": "db" },
@@ -47,10 +48,10 @@ verification.
 }
 ```
 
-`app` names the **software** ("hub", "feed"), not the fog instance: fog may
-call an installation anything ("hub-lxc"), and it compares an artifact's
+`app` names the **software** ("fin", "photos"), not the fog instance: fog may
+call an installation anything ("fin-lxc"), and it compares an artifact's
 `app` against the descriptor's `app` — never against its own label — so an
-artifact from any hub restores into any hub. `fresh` is the app's own
+artifact from any fin restores into any fin. `fresh` is the app's own
 first-run predicate (no users exist). `last_restore`
 is the receipt written by the most recent successful restore, or `null`.
 
@@ -77,6 +78,13 @@ artifact itself.
 ```
 
 `status` is one of `running | completed | failed`. Unknown job id → `404`.
+
+`running` must mean a producer is alive. A producer killed outright (out of
+memory, a container replaced) never gets to write `failed`, and fog would
+poll its last word until the backup's timeout. So the producer keeps a
+heartbeat beside its status, and the app answers `failed` for a `running`
+job whose heartbeat has stopped. An operator can also call a snapshot off
+from the app's page; fog then stops polling and the app sweeps the job.
 
 ### `GET /fog/backup/jobs/:id/artifact` — download
 
@@ -145,8 +153,8 @@ and consumed as a forward-only stream. Inner payloads carry the compression.
 
 ```json
 {
-  "format": "fog-backup/1",
-  "app": "hub",
+  "format": "fog-backup/2",
+  "app": "fin",
   "created_at": "2026-08-10T03:15:00Z",
   "produced_by": { "git_sha": "…", "schema_version": "…" },
   "pg": { "server_major": 18, "dump_tool": "pg_dump (PostgreSQL) 18.6",
@@ -163,7 +171,7 @@ and consumed as a forward-only stream. Inner payloads carry the compression.
       "reconcile": "MediaIntegritySweepJob" }
   ],
   "excluded": ["cache", "queue"],
-  "identity": { "host": "feed.example.com", "webauthn_rp_id": null },
+  "identity": { "host": "photos.example.com", "webauthn_rp_id": null },
   "secrets_fingerprint": {
     "AR_ENCRYPTION_PRIMARY_KEY": "sha256:9f2c11ab04d2",
     "AR_ENCRYPTION_DETERMINISTIC_KEY": "sha256:aa10…",
@@ -178,9 +186,9 @@ Rules:
 - **Databases**: primary only. Solid Cache / Solid Queue state is never in
   the artifact — restoring stale queue state resurrects dead claimed jobs.
   `db:prepare` recreates them empty on restore. Apps whose queue/cache tables
-  share the primary database (manor) include them in the dump but **truncate
+  share the primary database include them in the dump but **truncate
   them during restore**.
-- **No database**: an app whose state is all files (newtab) lists only
+- **No database**: an app whose state is all files lists only
   `files` components and omits `db/primary.dump`; its descriptor's `pg` is
   `null`. Fog's scheduled verification then has no dump to test-restore and
   proves each component against its manifest digest instead.
@@ -211,17 +219,33 @@ Rules:
   each restore-critical env value. Never the value. Restore preflight
   compares against the running environment and refuses on mismatch — the
   loud version of "wrong encryption keys."
-- **identity**: values that bind data to a hostname (feed's `FEED_HOST`,
-  manor's WebAuthn RP ID). Mismatch at preflight is a warning requiring
+- **identity**: values that bind data to a hostname (a `PHOTOS_HOST`
+  that federation follows, a WebAuthn RP ID). Mismatch at preflight is a warning requiring
   explicit confirmation, never a silent pass.
-- **external**: state deliberately outside the artifact (feed's media CAS).
-  Declared with enough metadata to verify and reconcile after restore.
+- **external**: state deliberately outside the artifact (photos' media
+  library, a content-addressed blob store). Declared with enough metadata to verify and reconcile
+  after restore — in the manifest, and by `name`, `kind` and `root` in the
+  descriptor. This is where anything large belongs: an artifact is produced,
+  downloaded and stored whole, so a store of media archived into it is read
+  and written in full every night to add the day's few files, and outgrows
+  the backup's timeout and size cap soon after. Something else must back an
+  external section up, and for a volume in Drive (`Apps/<App>/<volume>`,
+  where the install pane puts an app's own data) that is Drive's nightly
+  snapshot: file by file into the same store, reading only what changed.
+  Fog checks it: an external `root` inside one of the app's volumes that no
+  snapshot covers — the folder is excluded from Drive's backups, or the
+  volume is fog-managed outside Drive — is an Inbox issue
+  (`backup-external-uncovered`), since the app's own backups go on
+  succeeding without it. A root on a host path outside Drive (a NAS
+  folder) is the operator's to cover. Take the database dump first and let
+  the files follow: with content-addressed files that only accumulate,
+  every file the dump names is in any later snapshot.
 
 ## Preflight (staging time, re-checked at restore time)
 
 | Check | On mismatch |
 |---|---|
-| `format` is `fog-backup/1`; `app` matches | refuse |
+| `format` is `fog-backup/1` or `fog-backup/2`; `app` matches | refuse |
 | schema version same-or-older than running code | refuse (migrate forward after load; never restore a newer artifact) |
 | component checksums match | refuse |
 | required PG extensions available, same-or-newer | refuse |

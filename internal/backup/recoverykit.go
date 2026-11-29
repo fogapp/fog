@@ -56,7 +56,12 @@ const (
 	kitMagicV1 = "FOGKIT1\x00"
 	kitMagicV2 = "FOGKIT2\x00"
 	kitMagic   = kitMagicV2 // what EncryptKit writes
-	kitKeep    = 7
+	// kitKeep is how many kits stay in the backup directory. Each is a
+	// whole copy of fog's database, so a week of them is real space on a
+	// disk that also holds the backups; three is still a way back past a
+	// kit taken after something went wrong. The offsite locker keeps its
+	// own, longer run of kits under its own retention.
+	kitKeep = 3
 )
 
 // Kit Argon2id costs — the locker's, so the two agree on how hard a
@@ -236,10 +241,14 @@ func (m *Manager) WriteRecoveryKit(ctx context.Context) error {
 // MaxKitBytes is the largest sealed kit a recovery reads from a bucket: it
 // is buffered whole, decrypted beside itself, and the derivation alone takes
 // 256 MiB, so the cap is what keeps a planted giant from exhausting memory.
-// Measured: a kit is a few hundred KB plus ~100 bytes per Drive file per
-// offsite target (each blob's copy row in fog.db, after gzip), so this is
-// about 2.5 million Drive files offsite. A kit past half of it raises an
-// Inbox issue (checkKitSize) long before it reaches it.
+// A kit is fog.db, vacuumed and gzipped, so its size is the database's. On
+// the incremental store that is a few MB and barely grows: a nightly Drive
+// snapshot's copy row is ~20 KB however many files Drive holds. What made
+// kits large was the format before it, whose Files snapshot rows each held
+// a manifest of every Drive file (tens of MB a row); those leave fog.db as
+// their retention lapses, and a hidden row keeps no document at all
+// (store.SetOffsiteCopyState). A kit past half of the cap raises an Inbox
+// issue (checkKitSize) long before it reaches it.
 const MaxKitBytes = 256 << 20
 
 // checkKitSize raises NoticeRecoveryKitLarge while the kit at path is past
@@ -257,9 +266,10 @@ func (m *Manager) checkKitSize(path string) {
 		return
 	}
 	m.Store.CreateNotice(NoticeRecoveryKitLarge, "", "The recovery kit is getting large",
-		fmt.Sprintf("Tonight's recovery kit is %s; a recovery from a bucket reads kits up to %s. It grows with the number of Drive files "+
-			"copied offsite. Past the limit a cloud recovery will refuse it, so download a kit now (Settings → Storage → "+
-			"Recovery kit) and keep it somewhere safe off this machine.",
+		fmt.Sprintf("Tonight's recovery kit is %s; a recovery from a bucket reads kits up to %s. A kit is a copy of fog's database, "+
+			"and most of this is likely Drive snapshots taken before backups became incremental: they leave it as their retention "+
+			"ends, and the kit shrinks with them. Past the limit a cloud recovery will refuse it, so download a kit now "+
+			"(Settings → Storage → Recovery kit) and keep it somewhere safe off this machine.",
 			fsx.HumanBytes(fi.Size()), fsx.HumanBytes(MaxKitBytes)))
 }
 

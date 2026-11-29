@@ -19,7 +19,6 @@ import (
 	"golang.org/x/oauth2"
 
 	"gitea.lan/matthew/fog/internal/auth"
-	"gitea.lan/matthew/fog/internal/chat"
 	"gitea.lan/matthew/fog/internal/oidc"
 	"gitea.lan/matthew/fog/internal/signin"
 	"gitea.lan/matthew/fog/internal/store"
@@ -263,10 +262,10 @@ func TestEndSessionHintMustBeAnIDToken(t *testing.T) {
 
 // ---- 7. the person is told ----
 
-// recordNtfy wires a chat notifier whose ntfy sends land on a channel.
+// recordNtfy makes the push sender's ntfy sends land on a channel.
 func recordNtfy(srv *Server) chan string {
 	got := make(chan string, 16)
-	srv.chat.Notify = &chat.Notifier{Svc: srv.chat, Ntfy: func(topic, title, body string) { got <- topic + ": " + title }}
+	srv.push.Ntfy = func(topic, title, body string) { got <- topic + ": " + title }
 	return got
 }
 
@@ -277,7 +276,7 @@ func TestThePersonIsToldOfCredentialChanges(t *testing.T) {
 	got := recordNtfy(f.srv)
 	kimCookie := addMember(t, f.srv, "kim")
 	kim, _ := f.srv.store.PersonByHandle("kim")
-	if err := f.srv.store.SetPersonPrefs(kim.ID, `{"ntfyTopic":"kim-phone"}`); err != nil {
+	if _, err := f.srv.store.MergePersonPrefs(kim.ID, `{"ntfyTopic":"kim-phone"}`); err != nil {
 		t.Fatal(err)
 	}
 	wait := func(what string) string {

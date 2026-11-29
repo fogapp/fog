@@ -1,0 +1,95 @@
+/*
+ * fog-ui adapter: fog family (fog, newtab).
+ *
+ * The app owns this file: edit it freely, fog-ui never overwrites it.
+ *
+ * These apps call their brand colour "accent", which shadcn calls primary,
+ * while shadcn's "accent" is a neutral hover surface. Until the app renames
+ * its accent → primary (see fog-ui TOKENS.md), this adapter maps primary
+ * onto the app's accent and leaves --color-accent alone, so nothing in the
+ * app changes; fog-ui components then use the brand colour where shadcn
+ * would use a hover grey. After the rename, set --color-primary* in the
+ * app's own theme, delete the three primary lines here, and uncomment the
+ * accent ones.
+ *
+ * Import it after Tailwind and fog-ui/theme.css:
+ *   @import "tailwindcss";
+ *   @import "./fog-ui/theme.css";
+ *   @import "./fog-ui.adapter.css";
+ */
+@theme inline {
+  --color-primary: var(--color-accent);
+  --color-primary-foreground: var(--color-accent-on);
+  /* --color-accent: var(--color-hover); */
+  --color-accent-foreground: var(--color-ink);
+
+  --color-background: var(--color-fog-950);
+  --color-foreground: var(--color-ink);
+  --color-secondary: var(--color-veil);
+  --color-secondary-foreground: var(--color-ink);
+  --color-destructive: var(--color-warn);
+  --color-muted-foreground: var(--color-ink-muted);
+  --color-border: var(--color-hair);
+  --color-input: var(--color-edge);
+  --color-ring: var(--color-accent);
+  /* The avatar's fallback circle, and fog-ui's menus, which float like fog's own. */
+  --color-muted: var(--color-fog-800);
+  --color-popover: var(--color-fog-900);
+  --color-popover-foreground: var(--color-ink);
+
+  /* fog's sidebar has no surface of its own; it sits on the page ground. */
+  --color-sidebar: var(--color-fog-950);
+  --color-sidebar-foreground: var(--color-ink-muted);
+  --color-sidebar-primary: var(--color-accent);
+  --color-sidebar-primary-foreground: var(--color-accent-on);
+  --color-sidebar-accent: var(--color-hover);
+  --color-sidebar-accent-foreground: var(--color-ink);
+  --color-sidebar-border: var(--color-hair);
+  --color-sidebar-ring: var(--color-accent);
+}
+
+/* fog's `accent` is its brand colour, but shadcn's menus light the item under
+   the pointer with `accent`. Inside a fog-ui menu it is the row hover fog's
+   own menus use, so the dock's account menu (and the ⌘K palette's
+   highlighted row) reads like the rest of fog. */
+[data-slot="dropdown-menu-content"],
+[data-slot="dropdown-menu-sub-content"],
+[data-slot="command-list"] {
+  --color-accent: var(--color-fog-800);
+}
+
+/* fog's page header (Layout) is h-14, so the sidebar's header matches it
+   and its divider runs on into the header's. Unlayered, so it outranks
+   fog-ui's h-12 utility. */
+[data-fog="sidebar-brand"] {
+  height: 3.5rem;
+}
+
+/* shadcn's components style dark mode with Tailwind's dark: variant, which
+   by default follows the system. fog's theme is its own (theme.ts sets
+   <html data-theme>, "system" resolving to light or dark there), so dark:
+   follows that instead: a light fog on a dark system keeps light tabs. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+/* fog-ui's tables light the row under the pointer, group headers and an
+   open row's detail with fog's own hover surface (fog's `accent` is its
+   brand colour). A column header is fog's caps label, and rows part with
+   fog's dividers. */
+[data-slot="table"],
+[data-slot="data-table"] {
+  --fog-table-hover: var(--color-hover);
+  --fog-table-band: var(--color-hover);
+}
+[data-slot="table-head"]:not([scope="rowgroup"]) {
+  font-size: var(--text-label);
+  line-height: var(--text-label--line-height);
+  letter-spacing: var(--text-label--letter-spacing);
+  font-weight: 500;
+  text-transform: uppercase;
+}
+[data-slot="table-row"] {
+  border-color: var(--color-divider);
+}
+[data-slot="table-header"] [data-slot="table-row"] {
+  border-color: var(--color-hair-strong);
+}

@@ -6,10 +6,11 @@ import Field, { control, controlArea } from "./Field";
 import PathBrowser from "./PathBrowser";
 import { useFilesStatus } from "../lib/useFiles";
 import { validateGitRepo } from "../lib/gitUrl";
-import { APPS_DIR, CONTENT_DIR, applyPlacement, defaultContentFolder, driveAreaOf, AREA_LABELS, placementOf, type Placement, type PlacementContext } from "../lib/volumePlacement";
+import { APPS_DIR, CONTENT_DIR, applyPlacement, defaultContentFolder, driveAreaOf, AREA_LABELS, placementOf, type VolumePlacement, type PlacementContext } from "../lib/volumePlacement";
 import { nasQuery, subscriptionsQuery } from "../queries";
 import { buttonClass } from "./Button";
 import { ackKey, cleanDriveRel, cleanHostPath, driveVerdict, hostAccessVerdict } from "../lib/hostAccess";
+import { Hint as ControlHint } from "@/fog-ui/fog/hint";
 
 // Editable working copy: secrets are edited as key/value here; values are
 // sent separately from the spec (the spec only carries secret names).
@@ -228,9 +229,11 @@ function AddBtn({ onClick, label }: { onClick: () => void; label: string }) {
 
 function RemoveBtn({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="px-1 text-ink-muted hover:text-warn" title="Remove">
-      ✕
-    </button>
+    <ControlHint text="Remove">
+      <button type="button" onClick={onClick} className="px-1 text-ink-muted hover:text-warn" aria-label="Remove">
+        ✕
+      </button>
+    </ControlHint>
   );
 }
 
@@ -279,7 +282,7 @@ function VolumeRow({ v, shares, app, acknowledged, onAcknowledge, onChange, onRe
   const peerSub = placement.kind === "peer" ? placement.sub : undefined;
   const selected = placement.kind === "nas" && !forceCustom ? placement.share : undefined;
   const subpath = placement.kind === "nas" ? placement.sub : placement.kind === "files" ? placement.rel : "";
-  const place = (p: Placement) => onChange(applyPlacement(v, p));
+  const place = (p: VolumePlacement) => onChange(applyPlacement(v, p));
 
   const browseBtn = (kind: "host" | "share" | "files") => (
     <button type="button" onClick={() => setBrowsing(kind)}
@@ -628,7 +631,7 @@ export function AccessEditor({ draft, set }: EditorProps) {
     { id: "events", label: "Read the household event stream", title: "Every app's events as they happen: what a notifier or automation reads" },
     { id: "home", label: "Read the home view", title: "Every app, its state, the Inbox summary and the server's vitals: what a start page shows" },
     { id: "drive", label: "Search Drive for you", title: "File and folder names, paths, sizes and dates in Drive, while you are using the app: what a start page's search box finds. Never file contents, other apps' folders or peers' files" },
-    { id: "chat", label: "Post into chat", title: "Post messages into the rooms fog's bot is in, #fog among them, shown as this app's" },
+    { id: "notify", label: "Notify people", title: "Send the household's people notifications, each where they asked to be reached, linking only to this app's own pages" },
   ];
   const connectedApps = uses.filter((u) => !grants.some((g) => g.id === u));
   const toggle = (id: string, on: boolean) =>

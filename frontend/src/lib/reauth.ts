@@ -4,7 +4,7 @@
 import { ApiError } from "../api";
 
 export function confirmFirst(e: unknown, what = "This change"): boolean {
-  // fog's own ApiError, or the chat SDK's (status and code of its own).
+  // fog's own ApiError, or anything shaped like it.
   const err = e as { status?: number; code?: string; body?: { code?: string } } | null;
   const asked = e instanceof ApiError || (err !== null && typeof err === "object" && "status" in err);
   if (asked && err?.status === 409 && (err.code === "reauth_required" || err.body?.code === "reauth_required")) {

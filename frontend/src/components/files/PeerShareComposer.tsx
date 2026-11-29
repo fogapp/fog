@@ -7,13 +7,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { get, post, put, type FileFedShare, type FileNode, type FilesListing } from "../../api";
-import { Loading, errorText } from "../Async";
+import { ErrorLine, Loading } from "../Async";
 import Button from "../Button";
 import Modal from "../Modal";
 import FileIcon from "../FileIcon";
 import { peerLabel } from "../../lib/format";
 import { DETAIL_LABELS, draftFromShare, emptyDraft, escalations, impactSentence, KIND_LABELS, type LensDraft, peerSharesRootKey, SHARE_DETAILS, SHARE_KINDS, type ShareDetail, type ShareKind } from "../../lib/filesFed";
 import { filesKey } from "../../lib/useFiles";
+import { useErrorLine } from "../../lib/useErrorLine";
 import { federationQuery } from "../../queries";
 import { control } from "../Field";
 
@@ -36,7 +37,7 @@ export default function PeerShareComposer({
   const peers = (fedInfo.data?.peers ?? []).filter((p) => !p.unpairedAt);
   const [d, setD] = useState<LensDraft>(() => (share ? draftFromShare(share) : emptyDraft(peerId ?? 0, path ?? "")));
   const [picking, setPicking] = useState(false);
-  const [error, setError] = useState("");
+  const err = useErrorLine();
   useEffect(() => {
     if (!share && d.peerId === 0 && peers.length > 0) setD((x) => ({ ...x, peerId: peers[0].id }));
   }, [peers, share, d.peerId]);
@@ -52,6 +53,7 @@ export default function PeerShareComposer({
       const body = { ...d, since: d.since ? new Date(d.since).toISOString() : "" };
       return share ? put<FileFedShare>(`/api/files/peer-shares/${share.id}`, body) : post<FileFedShare>("/api/files/peer-shares", body);
     },
+    onMutate: err.clear,
     onSuccess: async () => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: federationQuery.queryKey }),
@@ -60,7 +62,7 @@ export default function PeerShareComposer({
       ]);
       onClose();
     },
-    onError: (e) => setError(errorText(e, "Could not save the share")),
+    onError: err.fail("Could not save the share"),
   });
 
   const set = <K extends keyof LensDraft>(k: K, v: LensDraft[K]) => setD((x) => ({ ...x, [k]: v }));
@@ -181,7 +183,7 @@ export default function PeerShareComposer({
               ))}
               {!granted && peer && <p className="mt-1 text-xs text-ink-muted">Saving also grants {peerName} files.share on this instance.</p>}
             </div>
-            {error && <p className="text-warn">{error}</p>}
+            <ErrorLine error={err.error} className="text-warn" />
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={onClose}>Cancel</Button>
               <Button variant="primary" onClick={() => save.mutate()} disabled={!canSave}>
@@ -199,7 +201,7 @@ export default function PeerShareComposer({
 function FolderPicker({ initial, onPick, onClose }: { initial: string; onPick: (p: string) => void; onClose: () => void }) {
   const [path, setPath] = useState(initial);
   const listing = useQuery({
-    queryKey: ["files", "picker", path],
+    queryKey: [...filesKey, "picker", path],
     queryFn: () => get<FilesListing>(`/api/files/ls?path=${encodeURIComponent(path)}&limit=500`),
   });
   const dirs = (listing.data?.entries ?? []).filter((e) => e.kind === "dir" && !e.peer);
@@ -243,7 +245,7 @@ function FolderPicker({ initial, onPick, onClose }: { initial: string; onPick: (
 // Hand-picked entries inside the folder: check what crosses.
 function PickList({ folder, picks, onChange }: { folder: string; picks: string[]; onChange: (p: string[]) => void }) {
   const listing = useQuery({
-    queryKey: ["files", "picker", folder],
+    queryKey: [...filesKey, "picker", folder],
     queryFn: () => get<FilesListing>(`/api/files/ls?path=${encodeURIComponent(folder)}&limit=500`),
     enabled: !!folder,
   });

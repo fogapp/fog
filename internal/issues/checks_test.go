@@ -418,3 +418,75 @@ func TestFilesOwnerCannotWrite(t *testing.T) {
 		t.Errorf("an unmounted share is already its own issue: %+v", rep.findings)
 	}
 }
+
+// An app that keeps state outside its artifact needs something else to back
+// it up. In Drive, that is Drive's snapshot — unless the folder is excluded
+// from it; a fog-managed volume outside Drive has nothing at all.
+func TestBackupExternalUncovered(t *testing.T) {
+	spec := func(v apps.Volume) *apps.AppSpec {
+		return &apps.AppSpec{Backup: &apps.BackupSpec{Mode: "delegated"}, Volumes: []apps.Volume{
+			v, {Name: "content", Mount: "/content", Files: "Content"},
+		}}
+	}
+	running := func(id int64, name string, s *apps.AppSpec) appInfo {
+		a := appWith(id, name, s)
+		a.app.DesiredState = "running"
+		a.main = &dockerx.ContainerSummary{State: "running"}
+		return a
+	}
+	external := []backup.ExternalSection{
+		{Name: "blobs", Kind: "cas", Root: "/rails/storage/blobs"},
+		{Name: "content", Kind: "files", Root: "/content"},
+		{Name: "elsewhere", Kind: "files", Root: "/not/a/volume"},
+	}
+	fetches := 0
+	sc := &Scanner{Log: slog.Default(),
+		FetchDescriptor: func(context.Context, *store.App, *apps.AppSpec) (*backup.Descriptor, error) {
+			fetches++
+			return &backup.Descriptor{App: "net", External: external}, nil
+		}}
+	inDrive := apps.Volume{Name: "storage", Mount: "/rails/storage", Files: "Apps/Net/storage"}
+
+	cases := []struct {
+		name     string
+		vol      apps.Volume
+		excludes []string
+		want     string // a fragment of the one finding's detail; "" for none
+	}{
+		{"in Drive and backed up", inDrive, []string{"Content/Saved", "Apps/Other"}, ""},
+		{"its folder excluded", inDrive, []string{"Apps/Net/storage"}, "Apps/Net/storage is excluded"},
+		{"a folder above it excluded", inDrive, []string{"Apps/Net"}, "Apps/Net is excluded"},
+		{"fog-managed, outside Drive", apps.Volume{Name: "storage", Mount: "/rails/storage"}, nil, "fog-managed volume outside Drive"},
+		{"a host path outside Drive", apps.Volume{Name: "storage", Mount: "/rails/storage", Host: "/mnt/nas/media"}, []string{"Apps/Net"}, ""},
+		{"a host path inside Drive, excluded", apps.Volume{Name: "storage", Mount: "/rails/storage", Host: "/srv/drive/Apps/Net/storage"}, []string{"Apps/Net"}, "Apps/Net is excluded"},
+	}
+	for _, c := range cases {
+		sn := &snapshot{dockerOK: true, driveExcludesOK: true, driveExcludes: c.excludes, filesRoot: "/srv/drive",
+			apps: []appInfo{running(1, "net", spec(c.vol))}}
+		rep := sc.checkBackupExternalUncovered(context.Background(), sn)
+		if len(rep.evaluated) != 1 {
+			t.Fatalf("%s: evaluated %v", c.name, rep.evaluated)
+		}
+		switch {
+		case c.want == "" && len(rep.findings) != 0:
+			t.Fatalf("%s: want no finding, got %+v", c.name, rep.findings)
+		case c.want != "" && (len(rep.findings) != 1 || rep.findings[0].Subject != "blobs" || !strings.Contains(rep.findings[0].Detail, c.want)):
+			t.Fatalf("%s: want one finding about blobs saying %q, got %+v", c.name, c.want, rep.findings)
+		}
+	}
+
+	// Unreadable excludes are no evidence: nothing filed, nothing resolved.
+	sn := &snapshot{dockerOK: true, apps: []appInfo{running(1, "net", spec(inDrive))}}
+	if rep := sc.checkBackupExternalUncovered(context.Background(), sn); len(rep.evaluated) != 0 || len(rep.findings) != 0 {
+		t.Fatalf("without the excludes nothing is assessed, got %+v", rep)
+	}
+
+	// One sweep asks the app for its descriptor once, however many checks read it.
+	fetches = 0
+	sn = &snapshot{dockerOK: true, driveExcludesOK: true, pgMajor: 18, apps: []appInfo{running(1, "net", spec(inDrive))}}
+	sc.checkPGServerMismatch(context.Background(), sn)
+	sc.checkBackupExternalUncovered(context.Background(), sn)
+	if fetches != 1 {
+		t.Fatalf("descriptor fetched %d times in one sweep, want 1", fetches)
+	}
+}

@@ -322,7 +322,7 @@ func SealRequest(id *Identity, req *http.Request, recipient string, to hpke.Publ
 	req.URL.Path, req.URL.RawPath, req.URL.RawQuery = SealedPath, "", "to="+url.QueryEscape(recipient)
 	req.Header = http.Header{"Content-Type": {"application/octet-stream"}}
 	ts := uniqueStamp()
-	wire, err := Seal(to, RequestInfo("POST", req.URL.RequestURI(), id.InstanceID, recipient, ts), EncodeInnerRequest(method, target, inner, body))
+	wire, err := sealInnerRequest(to, RequestInfo("POST", req.URL.RequestURI(), id.InstanceID, recipient, ts), method, target, inner, body)
 	if err != nil {
 		return err
 	}

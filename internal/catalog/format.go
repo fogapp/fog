@@ -27,6 +27,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 // Format is the version a catalog.yaml declares.
@@ -89,6 +90,20 @@ func AssetURL(catalog, id, file string) string {
 // Load reads a catalog from fsys. name is what this fog calls it (the
 // source's name), which artwork URLs are made under.
 func Load(fsys fs.FS, name string) (*Catalog, error) {
+	return load(fsys, name, false)
+}
+
+// loadSeed reads a catalog from the copy this binary embeds. The seed
+// carries each listing's lead screenshot and none of the rest (TrimSeed),
+// so a screenshot after the first that isn't there is left out of the
+// listing rather than counted against it: the full set arrives with the
+// catalog's first fetch, and is served from this fog's own disk from then
+// on.
+func loadSeed(fsys fs.FS, name string) (*Catalog, error) {
+	return load(fsys, name, true)
+}
+
+func load(fsys fs.FS, name string, seed bool) (*Catalog, error) {
 	raw, err := readLimited(fsys, "catalog.yaml", maxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("catalog.yaml: %w", err)
@@ -116,7 +131,7 @@ func Load(fsys fs.FS, name string) (*Catalog, error) {
 		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
 			continue
 		}
-		e, err := loadEntry(fsys, name, d.Name())
+		e, err := loadEntry(fsys, name, d.Name(), seed)
 		if err != nil {
 			c.Problems = append(c.Problems, Problem{App: d.Name(), Error: err.Error()})
 			continue
@@ -155,7 +170,7 @@ func sortEntries(entries []Entry, order []string) {
 	})
 }
 
-func loadEntry(fsys fs.FS, catalog, id string) (Entry, error) {
+func loadEntry(fsys fs.FS, catalog, id string, seed bool) (Entry, error) {
 	var e Entry
 	raw, err := readLimited(fsys, "apps/"+id+"/app.yaml", maxManifestBytes)
 	if err != nil {
@@ -165,8 +180,8 @@ func loadEntry(fsys fs.FS, catalog, id string) (Entry, error) {
 		return e, fmt.Errorf("app.yaml: %w", err)
 	}
 	// What fog fills in per host or per source is not the catalog's to say.
-	if e.Blocker != "" || e.Catalog != "" || e.Trusted {
-		return e, fmt.Errorf("app.yaml sets blocker, catalog or trusted, which fog fills in itself")
+	if e.Blocker != "" || e.Catalog != "" || e.Trusted || e.Certified {
+		return e, fmt.Errorf("app.yaml sets blocker, catalog, trusted or certified, which fog fills in itself")
 	}
 	if e.ID != id {
 		return e, fmt.Errorf("id is %q but the folder is apps/%s", e.ID, id)
@@ -197,18 +212,22 @@ func loadEntry(fsys fs.FS, catalog, id string) (Entry, error) {
 	if e.Logo, err = art(e.Logo, "logo"); err != nil {
 		return e, err
 	}
-	shots := make([]Screenshot, len(e.Screenshots))
+	shots := make([]Screenshot, 0, len(e.Screenshots))
 	for i, s := range e.Screenshots {
 		if s.Alt == "" {
 			return e, fmt.Errorf("screenshot %q has no alt text", s.Src)
 		}
+		if seed && i > 0 && !artworkPresent(fsys, id, s.Src) {
+			continue
+		}
 		if s.Src, err = art(s.Src, "screenshot"); err != nil {
 			return e, err
 		}
-		shots[i] = s
+		shots = append(shots, s)
 	}
 	e.Screenshots = shots
 	e.Catalog = catalog
+	e.Certified = e.FirstParty != ""
 	return e, nil
 }
 
@@ -287,6 +306,9 @@ func validateEntry(e Entry) error {
 	}
 	if e.Requires != nil && e.Requires.CPU != "" && cpuLevel(e.Requires.CPU) == 0 {
 		return fmt.Errorf("requires.cpu %q is not x86-64-v2, -v3 or -v4", e.Requires.CPU)
+	}
+	if e.Requires != nil && e.Requires.Fog != "" && !release.ValidVersion(e.Requires.Fog) {
+		return fmt.Errorf("requires.fog %q is not a fog release version like v0.15.0", e.Requires.Fog)
 	}
 	if f := e.Footprint; f != nil {
 		if f.Memory == 0 || f.MemoryPeak < f.Memory || f.Disk == 0 {

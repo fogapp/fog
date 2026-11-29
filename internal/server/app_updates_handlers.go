@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/updates"
@@ -28,6 +29,26 @@ type appVersionRow struct {
 	FirstAt string `json:"firstAt,omitempty"`
 	Deploys int    `json:"deploys,omitempty"`
 	Current bool   `json:"current"`
+	// DeployID is the deploy that last put this version live, and HasLog
+	// whether its output is still kept: GET deploys/{id} reads it. 0 for a
+	// version recorded before fog linked the two.
+	DeployID int64 `json:"deployId,omitempty"`
+	HasLog   bool  `json:"hasLog,omitempty"`
+}
+
+// failedDeployRow is a deploy that didn't land a version: failed, or called
+// off. Listed among the versions, by time, so what went wrong between two
+// of them is on the same page as the way back.
+type failedDeployRow struct {
+	ID         int64  `json:"id"`
+	Status     string `json:"status" ts:"\"failed\" | \"cancelled\""`
+	Rev        int64  `json:"rev"`
+	Actor      string `json:"actor,omitempty"`
+	At         string `json:"at"`
+	FinishedAt string `json:"finishedAt,omitempty"`
+	// Reason is the log's own last word on why, one line.
+	Reason string `json:"reason,omitempty"`
+	HasLog bool   `json:"hasLog"`
 }
 
 type appVersionsResponse struct {
@@ -37,6 +58,9 @@ type appVersionsResponse struct {
 	// deploy. Empty for an app whose last deploy predates this record.
 	Current  string          `json:"current,omitempty"`
 	Versions []appVersionRow `json:"versions"`
+	// Failed lists the failed and cancelled deploys over the stretch of
+	// time the versions cover, newest first.
+	Failed []failedDeployRow `json:"failed"`
 	// The last check's findings, verbatim from app_updates — the same facts
 	// the update badge is drawn from, so the tab and the badge cannot
 	// disagree.
@@ -60,7 +84,7 @@ func (s *Server) handleAppVersions(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	resp := appVersionsResponse{Policy: "manual", Versions: []appVersionRow{}}
+	resp := appVersionsResponse{Policy: "manual", Versions: []appVersionRow{}, Failed: []failedDeployRow{}}
 	if spec, err := apps.LatestSpec(s.store, app.ID); err == nil {
 		resp.Source = spec.Source.Type
 		if spec.UpdatePolicy != "" {
@@ -85,7 +109,94 @@ func (s *Server) handleAppVersions(w http.ResponseWriter, r *http.Request) {
 		resp.Versions = append(resp.Versions, appVersionRow{
 			Ref: v.Ref, Short: apps.ShortRef(v.Ref), Image: v.Image, Rev: v.Rev, Actor: v.Actor,
 			At: v.CreatedAt, FirstAt: v.FirstAt, Deploys: v.Deploys, Current: v.Ref == resp.Current,
+			DeployID: v.DeployID, HasLog: v.HasLog,
 		})
+	}
+	// Failures as far back as the list reaches: all of them while it holds
+	// the whole history, else back to its oldest row, so a failure is never
+	// shown without the versions either side of it.
+	since := ""
+	if len(list) == limit {
+		since = list[len(list)-1].CreatedAt
+	}
+	failed, err := s.engine.FailedDeploys(app.ID, since, maxFailedRows, failedReasonTail)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not read this app's failed deploys")
+		return
+	}
+	for _, d := range failed {
+		resp.Failed = append(resp.Failed, failedDeployRow{
+			ID: d.ID, Status: d.Status, Rev: d.Rev, Actor: d.Actor, At: d.StartedAt, FinishedAt: d.FinishedAt,
+			Reason: failureReason(d.Log), HasLog: d.Log != "",
+		})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// maxFailedRows bounds the failures listed: a crash-looping build retried
+// all afternoon is one problem, and ten rows of it already say so.
+const maxFailedRows = 10
+
+// failedReasonTail is how much of each failed log the list reads to find
+// its reason line. Every failure ends on it, so the tail holds it.
+const failedReasonTail = 2000
+
+// failureReason is the line a failed deploy's log ends on that says why:
+// the "ERROR: " line fog writes as a deploy fails, the "stopped" line of a
+// cancelled one, else the last line written.
+func failureReason(log string) string {
+	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		for _, p := range []string{"ERROR: ", "stopped at: ", "stopped: "} {
+			if strings.HasPrefix(l, p) {
+				return strings.TrimPrefix(l, p)
+			}
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+// deployRecordResponse is one deploy, whole: the Updates tab's log view.
+type deployRecordResponse struct {
+	ID         int64           `json:"id"`
+	Status     string          `json:"status"`
+	Rev        int64           `json:"rev"`
+	Actor      string          `json:"actor,omitempty"`
+	StartedAt  string          `json:"startedAt"`
+	FinishedAt string          `json:"finishedAt,omitempty"`
+	Log        string          `json:"log"`
+	Diagnosis  *apps.Diagnosis `json:"diagnosis,omitempty"`
+}
+
+// handleAppDeploy returns one of the app's deploys with its whole log,
+// redacted, and — for a failure — what fog makes of it.
+func (s *Server) handleAppDeploy(w http.ResponseWriter, r *http.Request) {
+	app, ok := s.appFromPath(w, r)
+	if !ok {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		badRequest(w, "which deploy")
+		return
+	}
+	d, err := s.engine.DeployRecord(app.ID, id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	resp := deployRecordResponse{
+		ID: d.ID, Status: d.Status, Rev: d.Rev, Actor: d.Actor,
+		StartedAt: d.StartedAt, FinishedAt: d.FinishedAt, Log: d.Log,
+	}
+	if d.Status == "failed" {
+		resp.Diagnosis = apps.Diagnose(d.Log)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

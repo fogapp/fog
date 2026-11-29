@@ -15,7 +15,6 @@ type actorCtxKey struct{}
 // callerToken is what a tool may know about the token behind its call.
 type callerToken struct {
 	name            string
-	canPostChat     bool
 	canReadAllFiles bool
 }
 
@@ -24,13 +23,13 @@ type callerToken struct {
 const ActorPrefix = "mcp"
 
 // WithToken labels ctx with the token that authenticated the request.
-// server.mcpAuthed calls this; tools read it back with actorFor and
-// canPostChat, so none has to look the token up again.
+// server.mcpAuthed calls this; tools read it back with actorFor, so none
+// has to look the token up again.
 func WithToken(ctx context.Context, tok *store.MCPToken) context.Context {
 	if tok == nil || tok.Name == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, actorCtxKey{}, callerToken{name: tok.Name, canPostChat: tok.CanPostChat, canReadAllFiles: tok.CanReadAllFiles})
+	return context.WithValue(ctx, actorCtxKey{}, callerToken{name: tok.Name, canReadAllFiles: tok.CanReadAllFiles})
 }
 
 func tokenFor(ctx context.Context) (callerToken, bool) {
@@ -47,13 +46,6 @@ func actorFor(ctx context.Context) string {
 		return ActorPrefix + ":" + t.name
 	}
 	return ActorPrefix
-}
-
-// canPostChat reports whether the calling token was created with chat
-// posting allowed; an unlabelled context never is.
-func canPostChat(ctx context.Context) bool {
-	t, ok := tokenFor(ctx)
-	return ok && t.canPostChat
 }
 
 // canReadAllFiles reports whether the calling token's Drive tools reach

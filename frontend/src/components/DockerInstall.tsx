@@ -3,11 +3,11 @@
 // the Dependencies page must carry the exact same flow — one component, so the
 // two doors can't drift apart.
 
-import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { get, post, type DockerInstallStatus } from "../api";
-import { Loading, errorText } from "./Async";
+import { ErrorLine, Loading, errorText } from "./Async";
 import { systemQuery } from "../queries";
+import { useErrorLine } from "../lib/useErrorLine";
 
 export default function DockerInstall({
   buttonClassName = "rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-on hover:bg-accent-hover",
@@ -26,7 +26,7 @@ export default function DockerInstall({
     queryFn: () => get<DockerInstallStatus>("/api/system/docker/install"),
     refetchInterval: (q) => (q.state.data?.running ? 1000 : false),
   });
-  const [error, setError] = useState("");
+  const err = useErrorLine();
 
   const available = system.data?.docker.available ?? false;
   // "Docker is not reachable" is a diagnosis; don't hand it out before the
@@ -34,12 +34,12 @@ export default function DockerInstall({
   const probing = !system.data && !system.isError;
 
   async function startInstall() {
-    setError("");
+    err.clear();
     try {
       await post("/api/system/docker/install");
       install.refetch();
-    } catch (err) {
-      setError(errorText(err, "Install failed to start"));
+    } catch (e) {
+      err.set(errorText(e, "Install failed to start"));
     }
   }
 
@@ -65,7 +65,7 @@ export default function DockerInstall({
         </pre>
       )}
       {install.data?.error && <p className="text-sm text-warn">{install.data.error}</p>}
-      {error && <p className="text-sm text-warn">{error}</p>}
+      <ErrorLine error={err.error} />
       {/* No install offer while the status itself is unreadable — pressing
           it would be acting on a state nobody has seen. */}
       {!system.isError && !install.data?.running && (

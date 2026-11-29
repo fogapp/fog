@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -92,67 +91,6 @@ func TestARenamedCookieIsStillPinned(t *testing.T) {
 	}
 	if !host {
 		t.Fatalf("a sign-in through Caddy over https got no __Host- session: %d %v", w.Code, w.Result().Cookies())
-	}
-}
-
-// TestAWebChatDeviceSessionIsPinned is the second: a web chat device's
-// session is set as the browser's cookie — plain fog_session on a bare
-// address — and device sessions were exempt from the pin. A native client's
-// bearer token stays usable from anywhere, but never as a cookie; and no
-// session of any kind reaches fog from an app container's network.
-func TestAWebChatDeviceSessionIsPinned(t *testing.T) {
-	t.Parallel()
-
-	srv, h, _ := bareIPOperator(t)
-	op, _ := srv.store.PersonByHandle("admin")
-	dev, err := srv.store.CreatePersonDevice(op.ID, "browser", "web", []byte("device-key-web-0123456789abcdef01"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	native, err := srv.store.CreatePersonDevice(op.ID, "phone", "ios", []byte("device-key-ios-0123456789abcdef01"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mint := func(deviceID int64, kind string) string {
-		r := httptest.NewRequest("POST", "/api/chat/me/devices", nil)
-		r.RemoteAddr = "192.168.1.20:40000"
-		tok, _, err := srv.mintPersonSession(r, op.ID, deviceID, kind, "pop")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tok
-	}
-	web, phone := mint(dev, "web"), mint(native, "native")
-	webCookie := &http.Cookie{Name: auth.CookieName, Value: web}
-	bearer := func(tok string) func(*http.Request) {
-		return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+tok) }
-	}
-	// A device's session reaches chat alone (signin_handlers_device.go).
-	if c := do(t, h, "GET", "/api/chat/me", "", withCookie(webCookie), fromPeer("192.168.1.20", "")).Code; c != http.StatusOK {
-		t.Fatalf("the web device's own browser, in chat: %d", c)
-	}
-	if c := do(t, h, "GET", "/api/auth/me", "", withCookie(webCookie), fromPeer("192.168.1.20", "")).Code; c != http.StatusUnauthorized {
-		t.Fatalf("a device's session outside chat: %d", c)
-	}
-	for name, opts := range map[string][]func(*http.Request){
-		"the web device's cookie from the app's container": {withCookie(webCookie), fromPeer("172.18.0.5", "")},
-		"the web device's cookie renamed __Host-":          {withCookie(&http.Cookie{Name: auth.SecureCookieName, Value: web}), fromPeer("172.18.0.5", "")},
-		"the web device's cookie as a bearer":              {bearer(web), fromPeer("172.18.0.5", "")},
-		"a native token presented as a cookie":             {withCookie(&http.Cookie{Name: auth.CookieName, Value: phone}), fromPeer("192.168.1.20", "")},
-	} {
-		if c := do(t, h, "GET", "/api/chat/me", "", opts...).Code; c == http.StatusOK {
-			t.Errorf("%s was accepted", name)
-		}
-	}
-	// The phone moves networks and keeps working — in chat, the only place
-	// its token reaches (signin_handlers_device.go).
-	if c := do(t, h, "GET", "/api/chat/me", "", bearer(phone), fromPeer("10.20.30.40", "")).Code; c != http.StatusOK {
-		t.Fatalf("a native client after moving networks: %d", c)
-	}
-	// But nothing at all from an app container's network.
-	srv.signinLimitsState.containerNets = func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16")} }
-	if c := secretsStatus(t, h, bearer(phone), fromPeer("172.18.0.5", "")); c == http.StatusOK {
-		t.Fatal("a session reached the admin routes from an app container's network")
 	}
 }
 
@@ -371,28 +309,5 @@ func TestAPlantedSessionDoesNotWin(t *testing.T) {
 	// Alone, the operator's own still works.
 	if _, who := me(); who != "admin" {
 		t.Fatalf("the operator's own session: %q", who)
-	}
-}
-
-// The attack (fifth review, 5): the admin route reset the operator's own
-// chat identity — revoking their devices and keys — with only the checks a
-// change to someone else's gets. As with the password route, the
-// operator's own account is refused there; a member's still resets.
-func TestTheOperatorCantResetTheirOwnIdentityAsAdmin(t *testing.T) {
-	t.Parallel()
-
-	srv, h := newTestServer(t)
-	op := setup(t, h)
-	addMember(t, srv, "kim")
-	kim, _ := srv.store.PersonByHandle("kim")
-	me, _ := srv.store.PersonByHandle("admin")
-	reset := func(id int64) int {
-		return do(t, h, "POST", fmt.Sprintf("/api/people/%d/reset-identity", id), "", withCookie(op)).Code
-	}
-	if c := reset(me.ID); c != http.StatusForbidden {
-		t.Fatalf("the operator's own identity through the admin route: %d", c)
-	}
-	if c := reset(kim.ID); c != http.StatusOK {
-		t.Fatalf("a member's identity: %d", c)
 	}
 }

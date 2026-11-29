@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/build"
+	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/execx"
 	"gitea.lan/matthew/fog/internal/glass"
@@ -19,6 +20,11 @@ import (
 )
 
 // ---- CRUD ----
+
+// NoticeDeployFailed is the Inbox notice a failed deploy leaves, keyed by
+// app, beside a push that may never arrive. The app's next deploy that
+// succeeds retracts it.
+const NoticeDeployFailed = "deploy-failed"
 
 func (e *Engine) Create(ctx context.Context, name string, spec *AppSpec, secrets map[string]string, actor string) error {
 	return e.create(ctx, name, spec, secrets, actor, false)
@@ -35,8 +41,9 @@ func (e *Engine) create(ctx context.Context, name string, spec *AppSpec, secrets
 	if err := ValidateName(name); err != nil {
 		return err
 	}
-	// "uses: [chat]" grants posting into chat, not a connection to an app
-	// named chat: an app may not take a name a uses entry means otherwise.
+	// "uses: [events]" grants reading the event stream, not a connection to
+	// an app named events: an app may not take a name a uses entry means
+	// otherwise.
 	if SurfaceGrant(name) {
 		return fmt.Errorf("name %q is reserved", name)
 	}
@@ -114,16 +121,15 @@ func (e *Engine) create(ctx context.Context, name string, spec *AppSpec, secrets
 // UpdateSpec stores a new revision. Deploying it is a separate (usually
 // async) call so API requests return immediately.
 func (e *Engine) UpdateSpec(ctx context.Context, name string, spec *AppSpec, secrets map[string]string, comment, actor string) error {
+	_, err := e.UpdateSpecRev(ctx, name, spec, secrets, comment, actor)
+	return err
+}
+
+// CheckSpec runs every check UpdateSpec makes of a spec before it writes
+// anything, and writes nothing: what a dry run of a save answers.
+func (e *Engine) CheckSpec(name string, spec *AppSpec) error {
 	if err := spec.Validate(); err != nil {
 		return err
-	}
-	for k := range secrets {
-		if err := checkFogSecretName(k); err != nil {
-			return err
-		}
-		if err := checkToolName(k); err != nil {
-			return err
-		}
 	}
 	if err := e.validateHostAccess(name, spec); err != nil {
 		return err
@@ -134,15 +140,60 @@ func (e *Engine) UpdateSpec(ctx context.Context, name string, spec *AppSpec, sec
 	if err := e.checkRouteClaims(name, spec, true); err != nil {
 		return err
 	}
-	if err := e.checkServiceNames(name, spec); err != nil {
+	return e.checkServiceNames(name, spec)
+}
+
+// checkDelegatedSwitch refuses a save that moves an app from volume backups
+// to delegated ones unless the app, as it runs now, answers the backup
+// contract: delegated mode is a promise about the app's own code, and one
+// that cannot keep it would fail every scheduled backup while taking none.
+// The app is reached the way its current spec says, since that is what is
+// running. A save that leaves the mode alone asks nothing, so an app
+// already delegated can still be saved while it is down.
+func (e *Engine) checkDelegatedSwitch(ctx context.Context, name string, spec *AppSpec) error {
+	if e.AnswersBackupContract == nil || !spec.DelegatedBackups() {
+		return nil
+	}
+	app, err := e.Store.AppByName(name)
+	if err != nil {
 		return err
+	}
+	prev, err := LatestSpec(e.Store, app.ID)
+	if err != nil || prev.DelegatedBackups() {
+		return nil // no earlier spec to switch from, or no switch
+	}
+	if err := e.AnswersBackupContract(ctx, app, prev); err != nil {
+		return fmt.Errorf("%s can't switch to delegated backups: it does not answer the fog-backup contract as it runs now (%v). "+
+			"Keep volume snapshots, or deploy a version of the app that implements the contract (docs/backup-contract.md) and switch then", name, err)
+	}
+	return nil
+}
+
+// UpdateSpecRev is UpdateSpec answering the revision it wrote, for a caller
+// that has to come back to exactly that revision (a mechanic's config
+// change, which reverts only what it wrote).
+func (e *Engine) UpdateSpecRev(ctx context.Context, name string, spec *AppSpec, secrets map[string]string, comment, actor string) (int64, error) {
+	for k := range secrets {
+		if err := checkFogSecretName(k); err != nil {
+			return 0, err
+		}
+		if err := checkToolName(k); err != nil {
+			return 0, err
+		}
+	}
+	if err := e.CheckSpec(name, spec); err != nil {
+		return 0, err
+	}
+	// Before the lock: the app has up to ten seconds to answer.
+	if err := e.checkDelegatedSwitch(ctx, name, spec); err != nil {
+		return 0, err
 	}
 	changed := false
 	defer e.specChanged(ctx, name, &changed)
 	defer e.lockThenChange(ctx, name, &changed)()
 	app, err := e.Store.AppByName(name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Encrypt before anything is written, so a vault failure surfaces while
 	// the store is still untouched.
@@ -153,14 +204,14 @@ func (e *Engine) UpdateSpec(ctx context.Context, name string, spec *AppSpec, sec
 		}
 		ct, err := e.Vault.Encrypt(v)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		ciphertexts[k] = ct
 	}
 	specJSON, _ := json.Marshal(spec)
 	rev, err := e.Store.CreateRevision(app.ID, string(specJSON), comment, actor)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Secret mutations only after the revision insert succeeds: mutating first
 	// meant a failed insert left the stored secrets matching a spec that never
@@ -168,17 +219,17 @@ func (e *Engine) UpdateSpec(ctx context.Context, name string, spec *AppSpec, sec
 	for k, v := range secrets {
 		if v == "" { // empty value = delete secret
 			if err := e.Store.DeleteSecret(app.ID, k); err != nil {
-				return err
+				return 0, err
 			}
 			continue
 		}
 		if err := e.Store.SetSecret(app.ID, k, ciphertexts[k]); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	e.Store.Audit(actor, "app.update", name, fmt.Sprintf(`{"rev":%d}`, rev.Rev))
 	changed = true
-	return nil
+	return rev.Rev, nil
 }
 
 // setDeployedCommitUpdate records what a git deploy left running. A deploy
@@ -272,12 +323,16 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 	lv := e.liveFor(app.Name)
 	ctx = lv.startCtx(ctx)
 	defer lv.finish()
+	lv.markRecorded()
+	defer lv.traceStages(ctx)()
 	fail := func(err error) error {
 		if by := e.CancelledBy(app.Name); by != "" {
 			e.Store.FinishDeploy(deployID, "cancelled", lv.String()+"\nstopped at: "+err.Error())
 			return &CancelledError{By: by}
 		}
 		e.Store.FinishDeploy(deployID, "failed", lv.String()+"\nERROR: "+err.Error())
+		e.Store.CreateNotice(NoticeDeployFailed, app.Name, app.Name+"'s deploy failed",
+			"The app keeps running as it was before. Its page has the full log. The error was: "+err.Error())
 		e.notify("Deploy failed: "+app.Name, err.Error(), false)
 		return fmt.Errorf("deploy %s rev %d: %w", app.Name, rev.Rev, err)
 	}
@@ -343,14 +398,27 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 		branch := spec.Source.BranchOrDefault()
 		// Preflight: fail in seconds with a precise reason, not minutes in.
 		lv.setStage("checking repository access")
+		offline := false
 		if err := e.Builder.LsRemote(ctx, app.Name, spec.Source.Repo, branch, key); err != nil {
 			fmt.Fprintln(lv, err.Error())
-			return fail(err)
+			// The host was never reached — the Internet is down, or the git
+			// server is. What was asked for may need nothing from it: a
+			// changed setting rebuilds the commit already running, and a
+			// rollback goes to one fog has built before. Refused access is
+			// different, and still fails here.
+			if !build.Unreachable(err) {
+				return fail(err)
+			}
+			offline = true
+			fmt.Fprintln(lv, "The repository can't be reached. Building from the source fog already has; anything pushed since the last fetch is not included.")
 		}
 		lv.setStage("fetching source")
-		if pin != "" {
+		switch {
+		case offline:
+			commit, err = e.Builder.FetchLocal(ctx, app.Name, spec.Source.Repo, branch, pin, lv)
+		case pin != "":
 			commit, err = e.Builder.FetchCommit(ctx, app.Name, spec.Source.Repo, branch, pin, key, lv)
-		} else {
+		default:
 			commit, err = e.Builder.Fetch(ctx, app.Name, spec.Source.Repo, branch, key, lv)
 		}
 		if err != nil {
@@ -363,6 +431,18 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 		lv.setStage("building image (commit " + commit[:12] + ")")
 		image, err = e.Builder.Build(ctx, app.Name, commit, spec.Source.Dockerfile, spec.Source.BuildArgs, lv)
 		if err != nil {
+			return fail(err)
+		}
+	}
+
+	// An image that is not on this machine has to be pulled. With the
+	// Internet down and the registry on it, that pull can only fail, some
+	// minutes in and in Docker's words; say why now instead. An image
+	// already here deploys as usual.
+	if spec.Source.Type == "image" && e.Unreachable != nil && e.Unreachable(connectivity.ImageRegistry(image)) {
+		if id, _ := e.Docker.ImageID(ctx, image); id == "" {
+			err := fmt.Errorf("the Internet is unreachable and %s has not been downloaded to this server yet, so there is nothing to start. Deploy again when the Internet is back", image)
+			fmt.Fprintln(lv, err.Error())
 			return fail(err)
 		}
 	}
@@ -392,6 +472,13 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 	// whose migrations open a pool of their own.
 	switchedOver := func() {}
 	if spec.Needs != nil && spec.Needs.Postgres != nil {
+		// Whatever has to be downloaded is downloaded first: a pull that
+		// stalls then holds up this deploy alone, not every other app
+		// waiting its turn to switch over.
+		lv.setStage("fetching any missing images")
+		if err := e.pullMissing(ctx, app.Name, lv); err != nil {
+			return fail(err)
+		}
 		release, err := e.pgSwitch.acquire(ctx, app.Name, func(holder string) {
 			lv.setStage("waiting for " + holder + " to finish switching over")
 			fmt.Fprintf(lv, "waiting for %s's switchover: apps on the shared Postgres switch over one at a time\n", holder)
@@ -422,21 +509,8 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 	if err != nil {
 		return fail(err)
 	}
-	// Bring every running container in line with the new wiring: the
-	// providers this app now consumes, the proxy, the app leaving the old
-	// shared networks. A failure here is the periodic reconcile's to retry;
-	// it is said, not swallowed.
-	if len(spec.Aux) > 0 {
-		e.RemoveLegacyAuxNetwork(ctx, app.Name)
-	}
-	if err := e.ReconcileNetworks(ctx, map[string]*AppSpec{app.Name: spec}); err != nil {
-		fmt.Fprintf(lv, "WARNING: %v\n", err)
-		e.Log.Warn("network reconcile after deploy", "app", app.Name, "err", err)
-	}
-	if spec.Sealed() {
-		if err := e.verifySealed(ctx, app.Name); err != nil {
-			return fail(err)
-		}
+	if err := e.rewire(ctx, app.Name, spec, "deploy", lv); err != nil {
+		return fail(err)
 	}
 
 	// Post-success bookkeeping. The deploy itself succeeded — a failed write
@@ -467,10 +541,10 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 			e.Log.Warn("app declares unreadable integrations", "app", app.Name, "err", derr)
 		}
 		record("integrations", e.Store.SetAppIntegrations(app.ID, declared.JSON()))
-		// What work it hands fog's transcoders (fog-compute/1).
-		record("compute", e.Store.SetAppCompute(app.ID, manifest.Compute.JSON()))
-		if l := manifest.Compute.UnknownLocality(); l != "" {
-			fmt.Fprintf(lv, "WARNING: fog.yaml's compute.inference.locality %q isn't one fog knows; holding the app to %s\n", l, build.LocalityHousehold)
+		// Its place in fog's own pages (fog-shell/1), as far as it is sound.
+		record("shell", e.Store.SetAppShell(app.ID, manifest.Shell.JSON()))
+		for _, problem := range manifest.Shell.Problems() {
+			fmt.Fprintf(lv, "WARNING: fog.yaml: %s; that part of the shell block was ignored\n", problem)
 		}
 		// Identity-permanence facts + contract validation (Project J): what a
 		// host change costs, and any contract fog doesn't recognise. A declared
@@ -506,12 +580,12 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 			versionRef = digest
 		}
 	}
-	record("version history", e.Store.RecordAppVersion(app.ID, spec.Source.Type, versionRef, image, rev.Rev, actor))
+	record("version history", e.Store.RecordAppVersion(app.ID, spec.Source.Type, versionRef, image, rev.Rev, actor, deployID))
 	record("current revision", e.Store.SetAppCurrentRev(app.ID, rev.Rev))
-	e.rulesRefused.Delete(app.Name)
-	e.waiting.Delete(app.Name)
+	e.settled(app.Name)
 	e.recordContainers(ctx, app.Name, image, spec)
 	record("deploy result", e.Store.FinishDeploy(deployID, "succeeded", lv.String()))
+	e.Store.DismissNoticeByKind(NoticeDeployFailed, app.Name)
 	detail := fmt.Sprintf("revision %d is live", rev.Rev)
 	if commit != "" {
 		detail = fmt.Sprintf("revision %d (commit %.12s) is live", rev.Rev, commit)
@@ -573,6 +647,70 @@ func renderEnvTemplates(env map[string]string, commit, fqdn string, lv io.Writer
 	}
 }
 
+// integrationEnv sets what the offers app is connected to say only at
+// deploy: a variable naming {{public_url}}, where people open the provider
+// (docs/integrations-contract.md). It is read from the provider's offer as
+// it stands now, so a connection made before the provider offered it gets
+// it at its next deploy, and it follows the domain and the provider's
+// route. A name the app's own spec or vault already sets is the
+// operator's and stays; a provider with no address under the domain sets
+// nothing, as {{fqdn}} does.
+func (e *Engine) integrationEnv(app *store.App, spec *AppSpec, env map[string]string, domain string, lv io.Writer) {
+	rows, err := e.Store.ListIntegrations(app.ID)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	declared := func(id int64) *Declared {
+		raw, _ := e.Store.AppIntegrations(id)
+		return ParseDeclared(raw)
+	}
+	wants := EffectiveWants(spec, declared(app.ID))
+	set := map[string]bool{}
+	for _, in := range rows {
+		if in.State != store.IntegrationConnected {
+			continue
+		}
+		prov, err := e.Store.AppByName(in.Provider)
+		if err != nil {
+			continue
+		}
+		provSpec, err := LatestSpec(e.Store, prov.ID)
+		if err != nil {
+			continue
+		}
+		conn := EffectiveConnection(provSpec, declared(prov.ID))
+		offer := conn.Offer(in.Offer)
+		if offer == nil {
+			continue
+		}
+		want := FindWant(wants, in.Provider, in.Offer)
+		public := PublicURL(prov.Name, provSpec, domain)
+		for k, v := range offer.Env {
+			name := want.Name(k)
+			if !AtDeploy(v) || CheckOfferedName(name) != nil {
+				continue
+			}
+			// A fog from before {{public_url}} wrote the template itself into
+			// the spec at connect: that is nobody's value, and never reaches
+			// the app.
+			if have, has := env[name]; has && AtDeploy(have) {
+				delete(env, name)
+			} else if has && !set[name] {
+				continue
+			}
+			if public == "" {
+				if lv != nil {
+					fmt.Fprintf(lv, "skipping %s: %s has no address under a domain yet\n", name, prov.Name)
+				}
+				continue
+			}
+			v = strings.ReplaceAll(v, PublicURLTemplate, public)
+			env[name] = strings.ReplaceAll(v, URLTemplate, conn.ConnectionURL(prov.Name))
+			set[name] = true
+		}
+	}
+}
+
 // checkFogPorts refuses a host port fog holds (fogPortErr) — fogd's own is
 // known only to the running fogd (FogHostAddr), so checked here as well as
 // in Validate.
@@ -586,8 +724,8 @@ func (e *Engine) checkFogPorts(spec *AppSpec) error {
 }
 
 // baseEnv is the app's environment as its spec and fog give it: its plain
-// and secret variables, then fog's own — the API token and URL, the
-// inference pool when the repo asks for it, Flare's DSN.
+// and secret variables, then fog's own — the API token and URL, and
+// Flare's DSN.
 func (e *Engine) baseEnv(app *store.App, spec *AppSpec) (map[string]string, error) {
 	env, err := e.mergedEnv(app.ID, spec)
 	if err != nil {
@@ -596,8 +734,8 @@ func (e *Engine) baseEnv(app *store.App, spec *AppSpec) (map[string]string, erro
 	return env, e.fogEnv(app, spec, env)
 }
 
-// fogEnv adds fog's own variables to env: the API token and URL, the
-// inference pool when the repo asks for it, Flare's DSN.
+// fogEnv adds fog's own variables to env: the API token and URL, and
+// Flare's DSN.
 func (e *Engine) fogEnv(app *store.App, spec *AppSpec, env map[string]string) error {
 	// The app-facing fogd surface: every app gets the bearer token
 	// (fog-backup/1 and /app/v1 authenticate with it) and, when fogd's
@@ -611,14 +749,6 @@ func (e *Engine) fogEnv(app *store.App, spec *AppSpec, env map[string]string) er
 	env["FOG_API_TOKEN"] = tok
 	if e.FogHostAddr != "" {
 		env["FOG_API_URL"] = "http://" + e.FogHostAddr
-		// fog's inference pool (docs/compute-contract.md), for an app whose
-		// fog.yaml asks for it: an OpenAI-compatible base and key. The key
-		// is the app's own token, so switching the pool off for it in
-		// Settings › Compute is the revocation.
-		if spec.Source.Type == "git" && e.Builder.ReadRepoManifest(app.Name).Compute.Inference != nil {
-			env["FOG_INFERENCE_URL"] = "http://" + e.FogHostAddr + "/app/v1/inference/v1"
-			env["FOG_INFERENCE_KEY"] = tok
-		}
 	}
 	// Flare (clients/flare/README.md): every app gets an error-reporting DSN,
 	// unconditionally — an app that never reports simply never POSTs. The DSN
@@ -643,7 +773,7 @@ func (e *Engine) finishEnv(ctx context.Context, app *store.App, spec *AppSpec, e
 	// Managed Postgres: provision role/dbs/extensions, inject connection env.
 	if spec.Needs != nil && spec.Needs.Postgres != nil {
 		stage("preparing database")
-		conn, err := e.PG.Provision(ctx, app.Name, app.ID, spec.Needs.Postgres.Databases, spec.Needs.Postgres.Extensions)
+		conn, err := e.PG.Provision(ctx, app.Name, app.ID, spec.Needs.Postgres.Databases, spec.Needs.Postgres.Extensions, spec.Needs.Postgres.ConnectionLimit)
 		if err != nil {
 			return fmt.Errorf("postgres provisioning: %w", err)
 		}
@@ -661,6 +791,7 @@ func (e *Engine) finishEnv(ctx context.Context, app *store.App, spec *AppSpec, e
 		fqdn = RouteHost(app.Name, spec.Routes[0], domain)
 	}
 	renderEnvTemplates(env, commit, fqdn, log)
+	e.integrationEnv(app, spec, env, domain, log)
 
 	// Household sign-in (docs/signin-contract.md): an app whose fog.yaml
 	// declares fog-signin/1 is registered as a client of fog's provider and

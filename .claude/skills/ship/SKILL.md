@@ -92,7 +92,8 @@ version if they gave one. Confirm the tag does not already exist
 ```
 
 Run it with a long timeout (it builds the frontend with `npm ci`, cross-compiles
-the binaries, and uploads to gitea.lan — allow 10 minutes; run in the
+the binaries, builds and QEMU-gates the installer image, and uploads to
+gitea.lan — allow 30 minutes; run in the
 background if the harness's foreground limit is shorter). It:
 
 1. refuses to start unless the tree is fully clean (untracked files too —
@@ -134,10 +135,14 @@ curl -fsS http://gitea.lan/api/v1/repos/matthew/fog/releases/tags/vX.Y.Z \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["name"], [a["name"] for a in r["assets"]])'
 ```
 
-Expect thirteen assets: `fogd-linux-amd64`, `fogd-linux-arm64`,
-`fog-node-{darwin,linux}-{amd64,arm64}` (four), `fogd.service`,
-`fogd-rollback`, `install.sh`, `flash.sh`, `latest.json`, `latest.json.sig`, and
-`SHA256SUMS` (plus `download.html` with `FOG_RELEASE_IMAGE=1`). `release/latest.json.sig`
+Expect thirteen assets: `fogd-linux-amd64`, `fogd-linux-arm64`, each with its
+`.zst` twin (four), `fogd.service`, `fogd.socket`, `fogd-rollback`,
+`install.sh`, `flash.sh`, `latest.json`, `latest.json.sig`, `SHA256SUMS`
+and `download.html`; the installer image itself goes to the package
+registry, not the release. Every release builds the image and runs its QEMU gate, so
+release.sh needs Docker running and `qemu-system-x86_64` (brew install qemu);
+allow ~30 minutes. Only `FOG_RELEASE_IMAGE=0` leaves the image out, and only
+when the user asks for that. `release/latest.json.sig`
 must be in the manifest commit too: a server refuses a manifest without its
 signature. fog.lan picks the release up on its next self-update poll;
 if the fog MCP tools are connected, `fog_updates_check` / `fog_system_status`

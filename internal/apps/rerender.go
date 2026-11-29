@@ -18,6 +18,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -298,18 +299,41 @@ func (e *Engine) bringUp(ctx context.Context, app *store.App, restart bool) erro
 	e.rulesRefused.Delete(app.Name)
 	e.waiting.Delete(app.Name)
 	e.recordContainers(ctx, app.Name, e.deployedImage(app, spec), spec)
+	return e.rewire(ctx, app.Name, spec, "start", nil)
+}
+
+// rewire brings every running container in line with the wiring of an app
+// whose containers have just come up, after a deploy or a start alike: the
+// providers it now consumes, the proxy, the app leaving the old shared
+// networks. A reconcile that fails is the periodic reconcile's to retry;
+// it is said (in the log, and to out when there is one), not swallowed.
+// A sealed app whose boundary doesn't check out afterwards is an error:
+// that one is never left for later.
+func (e *Engine) rewire(ctx context.Context, name string, spec *AppSpec, after string, out io.Writer) error {
 	if len(spec.Aux) > 0 {
-		e.RemoveLegacyAuxNetwork(ctx, app.Name)
+		e.RemoveLegacyAuxNetwork(ctx, name)
 	}
-	if err := e.ReconcileNetworks(ctx, map[string]*AppSpec{app.Name: spec}); err != nil {
-		e.Log.Warn("network reconcile after start", "app", app.Name, "err", err)
+	if err := e.ReconcileNetworks(ctx, map[string]*AppSpec{name: spec}); err != nil {
+		if out != nil {
+			fmt.Fprintf(out, "WARNING: %v\n", err)
+		}
+		e.Log.Warn("network reconcile after "+after, "app", name, "err", err)
 	}
 	if spec.Sealed() {
-		if err := e.verifySealed(ctx, app.Name); err != nil {
-			return err
-		}
+		return e.verifySealed(ctx, name)
 	}
 	return nil
+}
+
+// settled forgets every reason name was held back: a deploy that went
+// through ran under the rules as they stand, on mounted storage, with every
+// secret its revision lists (a deploy refuses without one), and a deleted
+// app has nothing left to hold. A start doesn't call it: it may have gone
+// ahead without a secret, and rerender has just said which.
+func (e *Engine) settled(name string) {
+	e.rulesRefused.Delete(name)
+	e.waiting.Delete(name)
+	e.secretsMissing.Delete(name)
 }
 
 // SecretsMissing names each app started without secrets its running
@@ -647,4 +671,70 @@ func (e *Engine) BringUpLocked(ctx context.Context, name string) error {
 		}
 	}
 	return e.bringUp(ctx, app, false)
+}
+
+// PullImages downloads the images spec names — the app's own and its
+// sidecars' — from their registries, one by one. Not `compose pull`: the
+// compose file a start, restart or boot last rendered names fog's pins
+// (pinRepo), which exist only on this machine, so pulling them asks a
+// registry for a repository that was never there.
+func (e *Engine) PullImages(ctx context.Context, spec *AppSpec) error {
+	refs := []string{spec.Source.Image}
+	for _, a := range spec.Aux {
+		refs = append(refs, a.Image)
+	}
+	seen := map[string]bool{}
+	for _, ref := range refs {
+		if ref == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		cmd := execx.Command(ctx, "docker", "pull", "--quiet", ref)
+		cmd.Env = composeEnviron(os.Environ())
+		if _, err := execx.Run(cmd); err != nil {
+			return fmt.Errorf("%s: %w", ref, err)
+		}
+	}
+	return nil
+}
+
+// HoldTags notes which image each tag in spec names on this machine now,
+// and returns what puts back any that have moved since, reporting those.
+// It is for a pull that may stop partway: Compose pulls an app's images one
+// by one, so a pull cut off leaves some tags on the new version and some on
+// the old, and the next deploy — a changed setting, nothing to do with the
+// update — would start that mixture. Put back, the tags name what they
+// named before the pull, and the update is simply not yet taken.
+func (e *Engine) HoldTags(ctx context.Context, spec *AppSpec) func(context.Context) []string {
+	before := map[string]string{}
+	if e.Docker != nil {
+		refs := []string{spec.Source.Image}
+		for _, a := range spec.Aux {
+			refs = append(refs, a.Image)
+		}
+		for _, ref := range refs {
+			if _, _, ok := dockerx.SplitTag(ref); !ok {
+				continue
+			}
+			if id, err := e.Docker.ImageID(ctx, ref); err == nil && id != "" {
+				before[ref] = id
+			}
+		}
+	}
+	return func(ctx context.Context) []string {
+		var moved []string
+		for ref, id := range before {
+			if now, err := e.Docker.ImageID(ctx, ref); err == nil && now == id {
+				continue
+			}
+			repo, tag, _ := dockerx.SplitTag(ref)
+			if err := e.Docker.TagImage(ctx, id, repo, tag); err != nil {
+				e.Log.Warn("putting an image tag back after a failed pull", "image", ref, "err", err)
+				continue
+			}
+			moved = append(moved, ref)
+		}
+		slices.Sort(moved)
+		return moved
+	}
 }

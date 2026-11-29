@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"gitea.lan/matthew/fog/internal/selfupdate/release"
 )
 
 // Where fog comes from is one URL, the source, and three things read it:
@@ -180,12 +182,12 @@ func (u *Updater) resolveManifest(ctx context.Context, base string) (*Manifest, 
 		return nil, fmt.Errorf("%s=%q isn't a branch name fog will use", EnvBranch, branch)
 	}
 	var errs []string
-	var stale *StaleError
+	var stale *release.StaleError
 	for _, c := range s.candidates(branch) {
 		m, err := u.fetchManifestURL(ctx, c.Manifest)
 		if err != nil {
 			errs = append(errs, err.Error())
-			var se *StaleError
+			var se *release.StaleError
 			if errors.As(err, &se) && (stale == nil || se.Issued.After(stale.Issued)) {
 				stale = se
 			}
@@ -252,34 +254,42 @@ func (u *Updater) redirect(req *http.Request, via []*http.Request) error {
 
 // getBytes fetches rawURL whole, refusing anything over max bytes.
 func (u *Updater) getBytes(ctx context.Context, rawURL string, max int64) ([]byte, error) {
+	b, _, err := u.getDated(ctx, rawURL, max)
+	return b, err
+}
+
+// getDated is getBytes, with the time the server stamped its answer with
+// (zero when it gave none).
+func (u *Updater) getDated(ctx context.Context, rawURL string, max int64) ([]byte, time.Time, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	u.authorize(req)
 	resp, err := u.client(30 * time.Second).Do(req)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("%s: HTTP %d", rawURL, resp.StatusCode)
+		return nil, time.Time{}, fmt.Errorf("%s: HTTP %d", rawURL, resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", rawURL, err)
+		return nil, time.Time{}, fmt.Errorf("%s: %w", rawURL, err)
 	}
 	if int64(len(b)) > max {
-		return nil, fmt.Errorf("%s: larger than %d bytes", rawURL, max)
+		return nil, time.Time{}, fmt.Errorf("%s: larger than %d bytes", rawURL, max)
 	}
-	return b, nil
+	served, _ := http.ParseTime(resp.Header.Get("Date"))
+	return b, served, nil
 }
 
 // fetchManifestURL reads one manifest and its signature (rawURL + ".sig"),
 // and accepts it only when the signature verifies against the pinned
 // release keys — the bytes checked are the bytes then parsed.
 func (u *Updater) fetchManifestURL(ctx context.Context, rawURL string) (*Manifest, error) {
-	body, err := u.getBytes(ctx, rawURL, maxManifestBytes)
+	body, served, err := u.getDated(ctx, rawURL, maxManifestBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -296,16 +306,20 @@ func (u *Updater) fetchManifestURL(ctx context.Context, rawURL string) (*Manifes
 		if err != nil {
 			return nil, fmt.Errorf("%s: unsigned (no %s.sig: %v) — refusing it", rawURL, path0(rawURL), err)
 		}
-		if err := verifySignature(body, sig, keys); err != nil {
+		if err := release.VerifySignature(body, sig, keys); err != nil {
 			return nil, fmt.Errorf("%s: %w — refusing it", rawURL, err)
 		}
 	}
-	if _, ok := parseVersion(m.Version); !ok {
+	if !release.ValidVersion(m.Version) {
 		return nil, fmt.Errorf("%s: version %q isn't a release version", rawURL, m.Version)
 	}
 	// The issue date is inside the signed bytes: an old manifest can't be
 	// made to look new, only withheld.
-	if err := checkIssued(body, rawURL, u.now()); err != nil {
+	if err := release.CheckIssued(body, rawURL, u.now()); err != nil {
+		var stale *release.StaleError
+		if errors.As(err, &stale) {
+			stale.Served = served
+		}
 		return nil, err
 	}
 	m.FetchedFrom = rawURL

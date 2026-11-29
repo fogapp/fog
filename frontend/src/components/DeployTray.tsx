@@ -14,6 +14,7 @@ import { get, type DeployStatusResponse, type LiveDeploysResponse } from "../api
 import { Spinner } from "./Async";
 import { appsKey } from "../lib/useApps";
 import { deployStatusKey } from "../lib/useAppData";
+import { Hint } from "@/fog-ui/fog/hint";
 
 const liveDeploysKey = ["deploys", "live"] as const;
 
@@ -82,11 +83,15 @@ export default function DeployTray() {
       <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
         {live.length > 0 && <Spinner />}
         <span className="min-w-0 flex-1 truncate font-medium text-ink" aria-live="polite">{title}</span>
-        <button onClick={() => setOpen((o) => !o)} className="text-ink-muted hover:text-ink" title={open ? "Collapse" : "Expand"}>
-          {open ? "▾" : "▸"}
-        </button>
+        <Hint text={open ? "Collapse" : "Expand"}>
+          <button onClick={() => setOpen((o) => !o)} className="text-ink-muted hover:text-ink" aria-label={open ? "Collapse" : "Expand"} aria-expanded={open}>
+            {open ? "▾" : "▸"}
+          </button>
+        </Hint>
         {live.length === 0 && (
-          <button onClick={() => setEnded([])} className="text-ink-muted hover:text-ink" title="Clear">✕</button>
+          <Hint text="Clear">
+            <button onClick={() => setEnded([])} className="text-ink-muted hover:text-ink" aria-label="Clear finished deploys">✕</button>
+          </Hint>
         )}
       </div>
       {open && (
@@ -123,7 +128,9 @@ export default function DeployTray() {
               <span className={`shrink-0 ${e.status === "succeeded" ? "text-accent" : e.status === "unknown" ? "text-ink-muted" : "text-warn"}`}>
                 {ENDED_LABELS[e.status]}
               </span>
-              <button onClick={() => setEnded((prev) => prev.filter((x) => x.app !== e.app))} className="text-ink-muted hover:text-ink" title="Dismiss">✕</button>
+              <Hint text="Dismiss">
+                <button onClick={() => setEnded((prev) => prev.filter((x) => x.app !== e.app))} className="text-ink-muted hover:text-ink" aria-label={`Dismiss ${e.app}`}>✕</button>
+              </Hint>
             </li>
           ))}
         </ul>

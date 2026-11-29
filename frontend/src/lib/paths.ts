@@ -70,9 +70,6 @@ export const paths = {
   login: "/login",
   // A join link from Settings › People. Public: the person has no account yet.
   join: (secret: string) => `/join/${encodeURIComponent(secret)}`,
-  // Chat: the room is the path, the open thread rides along as ?thread=.
-  chat: (roomId?: string, params?: Record<string, string | undefined>) =>
-    withSearch(`/chat${roomId ? `/${encodeURIComponent(roomId)}` : ""}`, params),
   // Member sign-in: people who are not the operator land here.
   federation: "/connect",
   federationView: (tab?: FedTab, params?: Record<string, string | undefined>) =>
@@ -80,6 +77,9 @@ export const paths = {
   newApp: "/apps/new",
   // An app's listing in the store — the page a card opens.
   storeApp: (id: string) => withSearch("/apps/new", { app: id }),
+  // The store's own settings — its catalogs, and which apps it offers —
+  // behind the cog on the store's search row.
+  storeSettings: "/apps/new?settings=1",
 
   // Drive: the folder path is the URL, one encoded segment per folder, so
   // every folder is a link and the breadcrumb spells the whole path.
@@ -95,6 +95,8 @@ export const paths = {
 
   inbox: (tab?: InboxTab, params?: Record<string, string | undefined>) =>
     withSearch("/inbox", { ...(tab && tab !== INBOX_TABS[0] ? { tab } : {}), ...params }),
+
+  maintenance: "/maintenance",
 
   app: (name: string, section?: AppSection, params?: Record<string, string | undefined>) =>
     withSearch(`/apps/${encodeURIComponent(name)}${section ? `/${section}` : ""}`, params),

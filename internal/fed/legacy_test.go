@@ -179,15 +179,12 @@ func TestForgedRowStandsForNobody(t *testing.T) {
 	if CheckPeerRow(row) == nil {
 		t.Fatal("a forged row checked out")
 	}
-	if _, err := PeerForHousehold(st, victim.InstanceID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("a forged row stood for its household: %v", err)
-	}
 	if _, err := s.SignedPost(t.Context(), row, "/fed/v1/heartbeat", "application/json", []byte("{}")); !errors.Is(err, ErrInstanceNotBound) {
 		t.Fatalf("a request to a forged row: %v", err)
 	}
 	// A genuine row does.
 	real, _ := st.CreatePairedPeer(impostor.InstanceID, "real", "", impostor.PublicKeyB64())
-	if got, err := PeerForHousehold(st, impostor.InstanceID); err != nil || got.ID != real.ID {
+	if err := CheckPeerRow(real); err != nil {
 		t.Fatalf("a genuine row: %v", err)
 	}
 }

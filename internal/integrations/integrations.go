@@ -462,8 +462,8 @@ func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) 
 // The same value written again replaces nothing.
 func replaces(spec *apps.AppSpec, wants []apps.Want, offer *apps.Offer, url string) bool {
 	want := findWant(wants, offer.ID)
-	for k, v := range offer.Env {
-		if have, set := spec.Env[want.Name(k)]; set && have != strings.ReplaceAll(v, apps.URLTemplate, url) {
+	for _, k := range offer.SpecEnv() {
+		if have, set := spec.Env[want.Name(k)]; set && have != strings.ReplaceAll(offer.Env[k], apps.URLTemplate, url) {
 			return true
 		}
 	}
@@ -487,7 +487,17 @@ func findWant(wants []apps.Want, offer string) *apps.Want {
 // ConnectRequest is what the operator chose on the tab.
 type ConnectRequest struct {
 	Provider string `json:"provider"`
-	Deploy   bool   `json:"deploy"`
+	// Providers connects several at once, in order, with one redeploy
+	// after them all instead of one each. None may ask for consent: only
+	// one person's trip to a provider's page fits in a round trip.
+	Providers []string `json:"providers,omitempty"`
+	Deploy    bool     `json:"deploy"`
+}
+
+// ConnectResult is how one provider of a batch connect went.
+type ConnectResult struct {
+	Provider string `json:"provider"`
+	Error    string `json:"error,omitempty"`
 }
 
 // Connect sets up everything the consumer wants of the provider that isn't
@@ -667,6 +677,63 @@ func (s *Service) mint(ctx context.Context, consumer, prov *store.App, offer *ap
 	return mint{id: minted.ID, secrets: minted.Secrets, consent: minted.Consent}, nil
 }
 
+// MintFor mints one of prov's offers for a consumer that isn't an app: fog
+// itself, whose mechanic asks think for its model. Nothing is written to a
+// spec and no row is kept; the caller holds the id and the secrets, and
+// revokes with RevokeFor.
+func (s *Service) MintFor(ctx context.Context, consumer string, prov *store.App, offerID string) (id string, secrets map[string]string, err error) {
+	spec, err := apps.LatestSpec(s.Store, prov.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	conn := s.connectionOf(prov, spec)
+	offer := conn.Offer(offerID)
+	switch {
+	case offer == nil:
+		return "", nil, refuse(ErrNotFound, "%s doesn't offer %s", prov.Name, offerID)
+	case offer.Consent:
+		return "", nil, refuse(ErrConflict, "%s wants a person to approve %s, which fog can't do for itself", prov.Name, offerID)
+	case !Running(prov):
+		return "", nil, refuse(ErrProvider, "%s isn't running — start it, then try again", prov.Name)
+	}
+	m, err := s.mint(ctx, &store.App{Name: consumer}, prov, offer, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, k := range offer.Secrets {
+		if m.secrets[k] == "" {
+			s.revoke(ctx, prov, m.id)
+			return "", nil, refuse(ErrProvider, "%s answered without %s", prov.Name, k)
+		}
+	}
+	s.audit(consumer, "integration.mint", prov.Name, map[string]any{"offer": offerID})
+	return m.id, m.secrets, nil
+}
+
+// OfferPort is the port prov's offers are reached on; 0 when it offers none.
+func (s *Service) OfferPort(prov *store.App) int {
+	spec, err := apps.LatestSpec(s.Store, prov.ID)
+	if err != nil {
+		return 0
+	}
+	if conn := s.connectionOf(prov, spec); conn != nil {
+		return conn.Port
+	}
+	return 0
+}
+
+// RevokeFor has prov revoke a credential MintFor made. One the provider no
+// longer knows is already revoked.
+func (s *Service) RevokeFor(ctx context.Context, prov *store.App, remoteID string) error {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	err := s.revokeAt(ctx, prov, remoteID)
+	if errors.Is(err, appcall.ErrUnreachable) {
+		return fmt.Errorf("can't reach %s — check that it's running and healthy, then try again", prov.Name)
+	}
+	return err
+}
+
 // ask starts a consent offer: the provider mints a request and names the
 // page a person approves it on, and fog records it pending.
 func (s *Service) ask(ctx context.Context, consumer, prov *store.App, spec *apps.AppSpec, wants []apps.Want,
@@ -731,7 +798,7 @@ func (s *Service) apply(ctx context.Context, consumer *store.App, provider strin
 	// what the consumer's runtime loads.
 	for _, o := range offers {
 		want := findWant(wants, o.ID)
-		for _, k := range append(sortedKeys(o.Env), o.Secrets...) {
+		for _, k := range append(o.SpecEnv(), o.Secrets...) {
 			if err := apps.CheckOfferedName(want.Name(k)); err != nil {
 				return nil, refuse(ErrProvider, "%s offers %s: %v", provider, want.Name(k), err)
 			}
@@ -739,7 +806,7 @@ func (s *Service) apply(ctx context.Context, consumer *store.App, provider strin
 	}
 	for _, o := range offers {
 		want := findWant(wants, o.ID)
-		for _, k := range sortedKeys(o.Env) {
+		for _, k := range o.SpecEnv() {
 			spec.Env[want.Name(k)] = strings.ReplaceAll(o.Env[k], apps.URLTemplate, url)
 		}
 		for _, k := range o.Secrets {
@@ -769,11 +836,12 @@ func (s *Service) apply(ctx context.Context, consumer *store.App, provider strin
 	return out, nil
 }
 
-// offerNames are the env and secret names an offer sets in an app that
-// wants it as want says.
+// offerNames are the env and secret names an offer sets in the spec of an
+// app that wants it as want says. What it sets only at deploy
+// ({{public_url}}) is never in the spec, so not among them.
 func offerNames(want *apps.Want, offer *apps.Offer) ([]string, []string) {
 	env := []string{}
-	for _, k := range sortedKeys(offer.Env) {
+	for _, k := range offer.SpecEnv() {
 		env = append(env, want.Name(k))
 	}
 	secrets := []string{}
@@ -1028,13 +1096,4 @@ func (s *Service) call(ctx context.Context, prov *store.App, method, path string
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	return s.Apps.Call(ctx, prov, method, path, body)
-}
-
-func sortedKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

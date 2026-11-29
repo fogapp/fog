@@ -296,13 +296,30 @@ func (s *Service) Thumb(ctx context.Context, rel string, w int) (io.ReadSeekClos
 	if sub.DetailOffered == DetailListing || sub.Status == StatusRevoked {
 		return nil, "", time.Time{}, ErrNoThumb
 	}
+	// Not while the Internet is down and the peer is on it, nor just after
+	// the peer failed to answer: the page asking shows a plain icon either
+	// way, and shows it now.
+	if s.Fed.Away(peer.URL) || s.thumbsHeld(peer.ID) {
+		return nil, "", time.Time{}, ErrNoThumb
+	}
 	path := fmt.Sprintf("/fed/v1/files/shares/%d/thumb/%s", sub.RemoteShareID, escapePath(inner))
+	asked := ctx
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	resp, err := s.Fed.SignedDo(ctx, peer, "GET", path+"?w="+strconv.Itoa(files.SnapWidth(w)), "", nil)
 	if err != nil {
+		// A peer that answered, if only to say no, is there to ask about
+		// the next file; and a page closed mid-fetch says nothing about
+		// the peer either way.
+		var answered *fed.RemoteError
+		if errors.As(err, &answered) {
+			s.holdThumbs(peer.ID, false)
+		} else if asked.Err() == nil {
+			s.holdThumbs(peer.ID, true)
+		}
 		return nil, "", time.Time{}, err
 	}
+	s.holdThumbs(peer.ID, false)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", time.Time{}, ErrNoThumb
@@ -432,4 +449,28 @@ func (s *Service) limiterFor(peer *store.FedPeer) *throttle {
 	s.hydrateMu.Unlock()
 	t.set(bps)
 	return t
+}
+
+// thumbHoldFor is how long a peer that failed to answer for a thumbnail is
+// left alone: long enough that one folder's worth of requests costs one
+// dial, short enough that a peer back up is noticed within the visit.
+const thumbHoldFor = time.Minute
+
+func (s *Service) thumbsHeld(peerID int64) bool {
+	s.thumbMu.Lock()
+	defer s.thumbMu.Unlock()
+	return time.Now().Before(s.thumbHold[peerID])
+}
+
+func (s *Service) holdThumbs(peerID int64, hold bool) {
+	s.thumbMu.Lock()
+	defer s.thumbMu.Unlock()
+	if !hold {
+		delete(s.thumbHold, peerID)
+		return
+	}
+	if s.thumbHold == nil {
+		s.thumbHold = map[int64]time.Time{}
+	}
+	s.thumbHold[peerID] = time.Now().Add(thumbHoldFor)
 }

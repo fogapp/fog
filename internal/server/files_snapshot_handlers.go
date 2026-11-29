@@ -89,12 +89,9 @@ func (s *Server) handleFilesSnapshotRaw(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "private, no-cache")
-	info, err := f.Stat()
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	http.ServeContent(w, r, n.Name, info.ModTime(), f)
+	// A zero time (a stamp that won't parse) just leaves Last-Modified off.
+	modified, _ := time.Parse(time.RFC3339, n.Modified)
+	http.ServeContent(w, r, n.Name, modified, f)
 }
 
 type filesRestoreReq struct {

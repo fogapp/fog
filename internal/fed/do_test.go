@@ -35,7 +35,7 @@ func TestSignedPostFailureCountsTowardUnreachable(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 0; i < DialFailThreshold+2; i++ {
-		if _, err := s.SignedPostVerified(ctx, peer, "/fed/v1/chat/notify", "application/json", []byte(`{}`)); err == nil {
+		if _, err := s.SignedPost(ctx, peer, "/fed/v1/chat/notify", "application/json", []byte(`{}`)); err == nil {
 			t.Fatal("post to a dead address succeeded")
 		}
 	}
@@ -83,7 +83,7 @@ func TestSignedPostFailureCountsTowardUnreachable(t *testing.T) {
 	peer.URL = srv.URL
 	var re *RemoteError
 	// It can't even prove the connection, so the report is never sent.
-	if _, err := s.SignedPostVerified(ctx, peer, "/fed/v1/feedback", "application/json", []byte(`{}`)); !errors.Is(err, ErrUnproven) {
+	if _, err := s.SignedPost(ctx, peer, "/fed/v1/feedback", "application/json", []byte(`{}`)); !errors.Is(err, ErrUnproven) {
 		t.Fatalf("want ErrUnproven, got %v", err)
 	}
 	if _, _, failing := s.DialStatus(peer.Name); !failing {
@@ -93,7 +93,7 @@ func TestSignedPostFailureCountsTowardUnreachable(t *testing.T) {
 	// A refusal the peer signed for this request is an answer: reachable
 	// again, notice cleared.
 	signed = true
-	if _, err := s.SignedPostVerified(ctx, peer, "/fed/v1/feedback", "application/json", []byte(`{}`)); !errors.As(err, &re) || !re.Verified {
+	if _, err := s.SignedPost(ctx, peer, "/fed/v1/feedback", "application/json", []byte(`{}`)); !errors.As(err, &re) || !re.Verified {
 		t.Fatalf("want a verified RemoteError, got %v", err)
 	}
 	if _, _, failing := s.DialStatus(peer.Name); failing {
@@ -158,8 +158,8 @@ func TestHelpersVerifyTheAnswerIsForThisRequest(t *testing.T) {
 	ctx := context.Background()
 
 	calls := map[string]func() error{
-		"SignedPostVerified": func() error {
-			_, err := s.SignedPostVerified(ctx, peer, "/fed/v1/chat/rooms/r1/groupinfo?actor=a@b", "application/json", []byte(`{}`))
+		"SignedPost": func() error {
+			_, err := s.SignedPost(ctx, peer, "/fed/v1/chat/rooms/r1/groupinfo?actor=a@b", "application/json", []byte(`{}`))
 			return err
 		},
 		"SignedGetJSON": func() error {
@@ -219,7 +219,7 @@ func TestFedPlaneFollowsNoRedirects(t *testing.T) {
 	if _, err := s.SignedDo(ctx, paired, "GET", "/fed/v1/a?w=64", "", nil); !errors.As(err, &re) || re.Status != http.StatusTemporaryRedirect {
 		t.Errorf("streamed GET through a redirect: %v", err)
 	}
-	if _, err := s.SignedPostVerified(ctx, paired, "/fed/v1/a", "application/json", []byte(`{"secret":1}`)); !errors.As(err, &re) || re.Status != http.StatusTemporaryRedirect {
+	if _, err := s.SignedPost(ctx, paired, "/fed/v1/a", "application/json", []byte(`{"secret":1}`)); !errors.As(err, &re) || re.Status != http.StatusTemporaryRedirect {
 		t.Errorf("POST through a redirect: %v", err)
 	}
 	if followed.Load() != 0 {

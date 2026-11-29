@@ -230,7 +230,7 @@ func TestDeployRetention(t *testing.T) {
 	busy := mkApp("busy", 5)
 	quiet := mkApp("quiet", 2)
 
-	n, err := s.PruneDeploys(3)
+	n, err := s.PruneDeploys(3, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestDeployRetention(t *testing.T) {
 	}
 
 	// Trim logs beyond the newest 1 per app; rows stay, bulk goes.
-	cleared, err := s.ClearOldDeployLogs(1)
+	cleared, err := s.ClearOldDeployLogs(1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestDeployRetention(t *testing.T) {
 		}
 	}
 	// Idempotent: a second pass finds nothing with a log to clear.
-	if n, _ := s.ClearOldDeployLogs(1); n != 0 {
+	if n, _ := s.ClearOldDeployLogs(1, 0); n != 0 {
 		t.Fatalf("second trim cleared %d rows", n)
 	}
 }
@@ -320,5 +320,115 @@ func TestDeployTiming(t *testing.T) {
 	started, typical, err = s.DeployTiming(app.ID)
 	if err != nil || started == "" || typical != 30*time.Second {
 		t.Fatalf("running deploy: got %q %v %v, want a start and 30s", started, typical, err)
+	}
+}
+
+// A version knows the deploy that put it live, and retention keeps that
+// deploy — row and log — while the version is among the app's newest,
+// however many deploys have run since.
+func TestVersionDeploysOutliveRetention(t *testing.T) {
+	t.Parallel()
+
+	s, err := openTest(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	app, err := s.CreateApp("web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := s.CreateRevision(app.ID, `{"source":{"type":"image","image":"x"}}`, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deploy := func(status, log string) int64 {
+		id, err := s.CreateDeploy(app.ID, rev.ID, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishDeploy(id, status, log); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Version a lands, then six failures bury it.
+	landed := deploy("succeeded", "landed a")
+	if err := s.RecordAppVersion(app.ID, "image", "sha256:a", "x@sha256:a", rev.Rev, "test", landed); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		deploy("failed", fmt.Sprintf("build %d\nERROR: boom", i))
+	}
+
+	if _, err := s.PruneDeploys(3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClearOldDeployLogs(2, 1); err != nil {
+		t.Fatal(err)
+	}
+	vs, err := s.ListAppVersions(app.ID, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) != 1 || vs[0].DeployID != landed || !vs[0].HasLog {
+		t.Fatalf("version lost its deploy: %+v", vs)
+	}
+	d, err := s.DeployForApp(app.ID, landed)
+	if err != nil || d.Log != "landed a" {
+		t.Fatalf("version's deploy = %+v, %v", d, err)
+	}
+	// The failures above the cut were pruned as usual.
+	all, _ := s.ListDeploys(app.ID, 20)
+	if len(all) != 4 {
+		t.Fatalf("kept %d deploys, want the newest 3 plus the version's", len(all))
+	}
+
+	// Outside the version window it's ordinary history again.
+	if _, err := s.ClearOldDeployLogs(2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if vs, _ := s.ListAppVersions(app.ID, 5); vs[0].HasLog {
+		t.Fatal("log kept past the version window")
+	}
+}
+
+// The failed-deploy listing: failed and cancelled only, bounded below by
+// time, and a deploy is only ever read through the app it belongs to.
+func TestFailedDeploys(t *testing.T) {
+	t.Parallel()
+
+	s, err := openTest(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	app, _ := s.CreateApp("web")
+	other, _ := s.CreateApp("other")
+	rev, err := s.CreateRevision(app.ID, `{"source":{"type":"image","image":"x"}}`, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, _ := s.CreateDeploy(app.ID, rev.ID, "test")
+	s.FinishDeploy(ok, "succeeded", "fine")
+	bad, _ := s.CreateDeploy(app.ID, rev.ID, "test")
+	s.FinishDeploy(bad, "failed", "pulling\nERROR: pull failed")
+	stopped, err := s.RecordFailedDeploy(app.ID, rev.ID, "matthew", "cancelled", "stopped: cancelled by matthew")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.ListFailedDeploys(app.ID, "", 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != stopped || got[1].ID != bad || got[0].Rev != rev.Rev {
+		t.Fatalf("failed deploys = %+v", got)
+	}
+	if got, _ := s.ListFailedDeploys(app.ID, "9999", 10, 100); len(got) != 0 {
+		t.Fatalf("since bound ignored: %+v", got)
+	}
+	if _, err := s.DeployForApp(other.ID, bad); err != ErrNotFound {
+		t.Fatalf("read web's deploy through other: %v", err)
 	}
 }

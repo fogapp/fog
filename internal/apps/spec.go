@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/fogports"
+	pgpkg "gitea.lan/matthew/fog/internal/pg"
 	"gitea.lan/matthew/fog/internal/signin"
 )
 
@@ -133,11 +135,6 @@ const UsesEvents = "events"
 // vitals. A start page asks for it; nothing else needs to.
 const UsesHome = "home"
 
-// UsesChat is the uses entry that grants posting into chat through fog's
-// bot (/app/v1/chat): the rooms the bot is in, each post shown as this
-// app's, never as fog's.
-const UsesChat = "chat"
-
 // UsesDrive is the uses entry that grants searching Drive by name for the
 // operator while they are at the app's door (/app/v1/files/search, with a
 // Fog-Assertion): names, paths, sizes and dates, never contents, and never
@@ -145,10 +142,15 @@ const UsesChat = "chat"
 // for it; nothing else needs to.
 const UsesDrive = "drive"
 
+// UsesNotify is the uses entry that grants notifying the household's people
+// (/app/v1/notify): a title, a line and a link to one of the app's own
+// pages, sent where each person asked to be reached.
+const UsesNotify = "notify"
+
 // SurfaceGrant reports whether a uses entry grants part of fog's own
 // surface rather than naming another app.
 func SurfaceGrant(u string) bool {
-	return u == UsesEvents || u == UsesHome || u == UsesChat || u == UsesDrive
+	return u == UsesEvents || u == UsesHome || u == UsesDrive || u == UsesNotify
 }
 
 // Connection is what /app/v1/connections hands a consumer: the URL is
@@ -177,8 +179,9 @@ type Connection struct {
 
 // Offer is one integration a provider makes (fog-integration/1). Env is set
 // in the consumer's spec as written, with {{url}} as the provider's
-// connection URL; Secrets name what the provider's mint answers, which fog
-// keeps in the consumer's vault.
+// connection URL; a value naming {{public_url}} is set at each deploy
+// instead (PublicURLTemplate). Secrets name what the provider's mint
+// answers, which fog keeps in the consumer's vault.
 type Offer struct {
 	ID      string            `json:"id"`
 	Title   string            `json:"title"`
@@ -250,6 +253,44 @@ func (w *Want) Name(name string) string {
 
 // URLTemplate in an offer's env is the provider's ConnectionURL.
 const URLTemplate = "{{url}}"
+
+// PublicURLTemplate in an offer's env is where people open the provider:
+// its routed address under the base domain (PublicURL). That address
+// follows the domain and the provider's route, so a variable naming it is
+// never written into the consumer's spec: fog sets it at each deploy of the
+// consumer (Engine.integrationEnv), and leaves it out while the provider
+// has no such address.
+const PublicURLTemplate = "{{public_url}}"
+
+// AtDeploy is whether fog sets this env value of an offer at each deploy
+// of the consumer, not once in its spec when it is connected.
+func AtDeploy(value string) bool { return strings.Contains(value, PublicURLTemplate) }
+
+// SpecEnv are the offer's variables that connecting writes into the
+// consumer's spec, sorted: all but the ones set at deploy.
+func (o *Offer) SpecEnv() []string {
+	out := []string{}
+	for k, v := range o.Env {
+		if !AtDeploy(v) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// PublicURL is where people open the app: its first route's address under
+// the base domain, or empty when it has none — never a fabricated URL.
+func PublicURL(name string, spec *AppSpec, baseDomain string) string {
+	if spec == nil || len(spec.Routes) == 0 {
+		return ""
+	}
+	host := RouteHost(name, spec.Routes[0], baseDomain)
+	if host == "" {
+		return ""
+	}
+	return "https://" + host
+}
 
 // ConnectionURL is where a consumer reaches name on the fog network.
 func (c *Connection) ConnectionURL(name string) string {
@@ -376,6 +417,10 @@ type PostgresNeed struct {
 	Databases  []string          `json:"databases"`
 	Extensions []string          `json:"extensions,omitempty"`
 	Inject     map[string]string `json:"inject,omitempty"`
+	// ConnectionLimit caps the sessions the app's role may hold at once,
+	// both replicas of a blue-green swap and the release command counted.
+	// 0 is pg.DefaultConnLimit.
+	ConnectionLimit int `json:"connectionLimit,omitempty"`
 }
 
 // Volume is one bind mount. Where it lives on the host is one of three
@@ -811,6 +856,9 @@ func (s *AppSpec) Validate() error {
 				return fmt.Errorf("invalid postgres extension %q", x)
 			}
 		}
+		if pg.ConnectionLimit < 0 || pg.ConnectionLimit > pgpkg.MaxConnLimit {
+			return fmt.Errorf("postgres connectionLimit %d: must be between 1 and %d (0 or unset is %d)", pg.ConnectionLimit, pgpkg.MaxConnLimit, pgpkg.DefaultConnLimit)
+		}
 		for envVar, field := range pg.Inject {
 			if !envKeyRe.MatchString(envVar) {
 				return fmt.Errorf("invalid inject env var %q", envVar)
@@ -846,7 +894,7 @@ func (s *AppSpec) Validate() error {
 	}
 	for _, u := range s.Uses {
 		if u != UsesEvents && u != UsesHome && !nameRe.MatchString(u) {
-			return fmt.Errorf("invalid uses entry %q (events, home, chat, drive, or an app name)", u)
+			return fmt.Errorf("invalid uses entry %q (events, home, drive, notify, or an app name)", u)
 		}
 	}
 	for _, r := range s.Reach {

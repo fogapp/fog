@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,15 +68,21 @@ type Snapshot struct {
 // Writer builds one snapshot. Not safe for concurrent use; open one Writer
 // per snapshot (several may run at once).
 type Writer struct {
-	s       *Store
-	series  string
-	pack    *packWriter
-	tree    bytes.Buffer
+	s      *Store
+	series string
+	pack   *packWriter
+	// tree is the entry list, one JSON line per entry, spilled to a file
+	// in the store's tmp/: a share of a few million files makes a list of
+	// hundreds of megabytes, which has no business sitting in memory until
+	// Commit stores it.
+	tree    *os.File
+	treeBuf *bufio.Writer
 	files   int
 	bytes   int64
 	newSize int64
 	done    bool
-	last    string
+	// unpin lets go of the store's resources, held from Begin to the end.
+	unpin func()
 }
 
 var seriesRe = func(s string) bool {
@@ -96,8 +103,12 @@ func (s *Store) Begin(series string) (*Writer, error) {
 	if !seriesRe(series) {
 		return nil, fmt.Errorf("chunkstore: bad series name %q", series)
 	}
+	unpin, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
 	s.gate.RLock()
-	return &Writer{s: s, series: series, pack: s.newPackWriter()}, nil
+	return &Writer{s: s, series: series, pack: s.newPackWriter(), unpin: unpin}, nil
 }
 
 // Abort drops the snapshot. Packs already written stay until collection
@@ -105,8 +116,46 @@ func (s *Store) Begin(series string) (*Writer, error) {
 func (w *Writer) Abort() {
 	if !w.done {
 		w.done = true
+		w.pack.discard()
+		if w.tree != nil {
+			w.tree.Close()
+			os.Remove(w.tree.Name())
+			w.tree, w.treeBuf = nil, nil
+		}
 		w.s.gate.RUnlock()
+		w.unpin()
 	}
+}
+
+// addLine appends one entry to the spilled entry list.
+func (w *Writer) addLine(e Entry) error {
+	line, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	if w.tree == nil {
+		f, err := os.CreateTemp(w.s.path("tmp"), "tree-*")
+		if err != nil {
+			return err
+		}
+		w.tree, w.treeBuf = f, bufio.NewWriterSize(f, 64<<10)
+	}
+	w.treeBuf.Write(line)
+	return w.treeBuf.WriteByte('\n')
+}
+
+// treeReader is the entry list written so far, from its start.
+func (w *Writer) treeReader() (io.Reader, error) {
+	if w.tree == nil {
+		return bytes.NewReader(nil), nil
+	}
+	if err := w.treeBuf.Flush(); err != nil {
+		return nil, err
+	}
+	if _, err := w.tree.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return bufio.NewReaderSize(w.tree, 64<<10), nil
 }
 
 // storeChunk stores b unless the store already has it.
@@ -122,7 +171,9 @@ func (w *Writer) storeChunk(b []byte) (ChunkID, error) {
 	if have {
 		return id, nil
 	}
-	w.pack.add(id, b)
+	if err := w.pack.add(id, b); err != nil {
+		return id, err
+	}
 	if w.pack.full() {
 		if err := w.flush(); err != nil {
 			return id, err
@@ -198,12 +249,9 @@ func (w *Writer) Add(e Entry, r io.Reader) (Entry, error) {
 	default:
 		return e, fmt.Errorf("chunkstore: unknown entry type %q", e.Type)
 	}
-	line, err := json.Marshal(e)
-	if err != nil {
+	if err := w.addLine(e); err != nil {
 		return e, err
 	}
-	w.tree.Write(line)
-	w.tree.WriteByte('\n')
 	return e, nil
 }
 
@@ -226,7 +274,11 @@ func (w *Writer) Commit(stamp string, createdAt time.Time, meta json.RawMessage)
 		return nil, errors.New("chunkstore: snapshot already finished")
 	}
 	defer w.Abort()
-	tree, treeBytes, _, err := w.writeStream(bytes.NewReader(w.tree.Bytes()))
+	r, err := w.treeReader()
+	if err != nil {
+		return nil, err
+	}
+	tree, treeBytes, _, err := w.writeStream(r)
 	if err != nil {
 		return nil, err
 	}
@@ -472,12 +524,120 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 
 func (r *chunkReader) Close() error { r.closed = true; return nil }
 
+// OpenSeeker reads a file entry back from any offset: what serves a byte
+// range (a video scrubbed in a browser) without rebuilding the whole file
+// first. Each chunk is still verified against its name as it is read. The
+// whole-file digest is not — a reader that jumps about never sees the whole
+// — so the chunks' recorded lengths are checked against the entry's size
+// up front instead, and a caller that wants the file proven end to end
+// uses Open.
+func (s *Store) OpenSeeker(e Entry) (io.ReadSeekCloser, error) {
+	if e.Type != TypeFile {
+		return nil, fmt.Errorf("chunkstore: %s is not a file", e.Path)
+	}
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	r := &chunkSeeker{s: s, ids: e.Chunks, ends: make([]int64, len(e.Chunks)), at: -1}
+	var end int64
+	for i, hexID := range e.Chunks {
+		id, err := ParseChunkID(hexID)
+		if err != nil {
+			return nil, err
+		}
+		loc, ok, err := s.ix.lookup(id)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: chunk %s", ErrNotFound, hexID)
+		}
+		end += int64(loc.RawLen)
+		r.ends[i] = end
+	}
+	if end != e.Size {
+		return nil, fmt.Errorf("%w: %s is recorded as %d bytes and its chunks hold %d", ErrCorrupt, e.Path, e.Size, end)
+	}
+	return r, nil
+}
+
+// chunkSeeker is a file entry read at any offset. ends[i] is the offset
+// just past chunk i; one chunk is held at a time.
+type chunkSeeker struct {
+	s    *Store
+	ids  []string
+	ends []int64
+	pos  int64
+	at   int // the chunk cur holds, -1 for none
+	cur  []byte
+}
+
+func (r *chunkSeeker) size() int64 {
+	if len(r.ends) == 0 {
+		return 0
+	}
+	return r.ends[len(r.ends)-1]
+}
+
+func (r *chunkSeeker) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.pos >= r.size() {
+		return 0, io.EOF
+	}
+	i, _ := slices.BinarySearch(r.ends, r.pos+1) // the first chunk ending past pos
+	if i != r.at {
+		b, err := r.s.Chunk(r.ids[i])
+		if err != nil {
+			return 0, err
+		}
+		r.cur, r.at = b, i
+	}
+	start := int64(0)
+	if i > 0 {
+		start = r.ends[i-1]
+	}
+	if int64(len(r.cur)) != r.ends[i]-start {
+		return 0, fmt.Errorf("%w: chunk %s is not the length the index records", ErrCorrupt, r.ids[i])
+	}
+	n := copy(p, r.cur[r.pos-start:])
+	r.pos += int64(n)
+	return n, nil
+}
+
+func (r *chunkSeeker) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += r.pos
+	case io.SeekEnd:
+		offset += r.size()
+	case io.SeekStart:
+	default:
+		return 0, errors.New("chunkstore: bad whence")
+	}
+	if offset < 0 {
+		return 0, errors.New("chunkstore: seek before the start")
+	}
+	r.pos = offset
+	return offset, nil
+}
+
+func (r *chunkSeeker) Close() error { r.cur = nil; return nil }
+
 // Chunk reads one chunk by its hex id.
 func (s *Store) Chunk(hexID string) ([]byte, error) {
 	id, err := ParseChunkID(hexID)
 	if err != nil {
 		return nil, err
 	}
+	done, err := s.pin()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	loc, ok, err := s.ix.lookup(id)
 	if err != nil {
 		return nil, err
@@ -572,6 +732,11 @@ type Stats struct {
 
 // Stats reads the index's totals.
 func (s *Store) Stats() (Stats, error) {
+	done, err := s.pin()
+	if err != nil {
+		return Stats{}, err
+	}
+	defer done()
 	p, b, c, err := s.ix.totals()
 	return Stats{Packs: p, Bytes: b, Chunks: c}, err
 }
@@ -607,6 +772,11 @@ func (s *Store) AdoptPack(name, path string) error {
 	if !validPackName(name) {
 		return fmt.Errorf("bad pack name %q", name)
 	}
+	done, err := s.pin()
+	if err != nil {
+		return err
+	}
+	defer done()
 	sum, err := fsx.FileSHA256(path)
 	if err != nil {
 		return err
@@ -665,12 +835,9 @@ func (w *Writer) Record(e Entry) error {
 			return fmt.Errorf("%w: chunk %s of %s", ErrNotFound, hexID, e.Path)
 		}
 	}
-	line, err := json.Marshal(e)
-	if err != nil {
+	if err := w.addLine(e); err != nil {
 		return err
 	}
-	w.tree.Write(line)
-	w.tree.WriteByte('\n')
 	w.files++
 	w.bytes += e.Size
 	return nil

@@ -1,10 +1,6 @@
 package fsx
 
 import (
-	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -47,29 +43,4 @@ func FreeStamp(t time.Time, taken func(stamp string) bool) string {
 		stamp = base + "-" + strconv.Itoa(i)
 	}
 	return stamp
-}
-
-// MkdirStamped creates parent/<stamp> for t — parent itself made if need
-// be — and returns its path. os.Mkdir, not MkdirAll, so a directory that
-// already exists is never adopted: of two snapshots in the same second the
-// second gets "<stamp>-2" instead of writing into the first one's files.
-func MkdirStamped(parent string, t time.Time, perm os.FileMode) (string, error) {
-	if err := os.MkdirAll(parent, perm); err != nil {
-		return "", err
-	}
-	base := Stamp(t)
-	for i := 1; ; i++ {
-		name := base
-		if i > 1 {
-			name += "-" + strconv.Itoa(i)
-		}
-		dir := filepath.Join(parent, name)
-		err := os.Mkdir(dir, perm)
-		if err == nil {
-			return dir, nil
-		}
-		if !errors.Is(err, fs.ErrExist) || i >= 1000 {
-			return "", err
-		}
-	}
 }

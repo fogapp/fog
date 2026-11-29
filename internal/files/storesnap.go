@@ -249,6 +249,7 @@ func (m *Manager) runStoreSnapshot(ctx context.Context, p *jobs.Progress) (store
 	m.Store.DismissNoticeByKind(NoticeFilesBackupNoSpace, "")
 	m.Store.DismissNoticeByKind(NoticeFilesBackupNoLinks, "")
 	m.noteTooDeep(tooDeep)
+	m.dropGoneClassic(base)
 	m.pruneStoreSnapshots(cs)
 	m.importClassicSnapshots(ctx, cs, base, 3*time.Hour)
 	row, err := m.Store.FileSnapshotByID(id)
@@ -366,6 +367,28 @@ func storeFile(ctx context.Context, w *chunkstore.Writer, root *os.Root, rel str
 
 // pruneStoreSnapshots applies the history policy apps follow to Drive's
 // store snapshots; the newest always stays.
+// dropGoneClassic drops the record of a hard-linked snapshot under base
+// whose directory is gone: it can't be browsed, restored or brought into
+// the store, and listing it would promise a backup that isn't there — and
+// count as one when the last real snapshot is asked to go. Only a
+// directory that is plainly absent: any other answer (a share that isn't
+// mounted) leaves the record alone.
+func (m *Manager) dropGoneClassic(base string) {
+	rows, err := m.Store.ListFileSnapshots()
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		if r.Mode != "links" || filepath.Dir(r.Path) != base {
+			continue
+		}
+		if _, err := os.Stat(r.Path); errors.Is(err, os.ErrNotExist) {
+			m.Log.Warn("files snapshot: dropping a record whose directory is gone", "path", r.Path)
+			m.Store.DeleteFileSnapshot(r.ID)
+		}
+	}
+}
+
 func (m *Manager) pruneStoreSnapshots(cs *chunkstore.Store) {
 	rows, err := m.Store.ListFileSnapshots()
 	if err != nil {
@@ -514,7 +537,12 @@ func (m *Manager) importTree(ctx context.Context, cs *chunkstore.Store, r store.
 		return "", err
 	}
 	defer w.Abort()
+	// What the run that wrote the tree could not read while it held still
+	// is no more whole for being imported: the list comes along.
 	var torn []string
+	if mf, err := readManifest(r.Path); err == nil {
+		torn = mf.Torn
+	}
 	err = filepath.WalkDir(r.Path, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -661,9 +689,10 @@ func (m *Manager) storeList(row *store.FileSnapshot, rel string, o ListOpts) (Li
 	return l, nil
 }
 
-// storeOpenFile rebuilds one file into the store's scratch space and opens
-// it; the name is removed at once, so the open file is all that is left.
-func (m *Manager) storeOpenFile(row *store.FileSnapshot, rel string) (*os.File, Node, error) {
+// storeOpenFile opens one file of a store snapshot where it lies, readable
+// from any offset: a browser asking for a byte range of a film gets that
+// range's chunks, not the whole film rebuilt on the backup disk first.
+func (m *Manager) storeOpenFile(row *store.FileSnapshot, rel string) (io.ReadSeekCloser, Node, error) {
 	if rel == "" {
 		return nil, Node{}, ErrIsDirectory
 	}
@@ -683,22 +712,8 @@ func (m *Manager) storeOpenFile(row *store.FileSnapshot, rel string) (*os.File, 
 	if e.Type != chunkstore.TypeFile {
 		return nil, Node{}, ErrIsDirectory
 	}
-	dir, err := cs.TempDir("open-*")
+	f, err := cs.OpenSeeker(e)
 	if err != nil {
-		return nil, Node{}, err
-	}
-	defer os.RemoveAll(dir)
-	f, err := os.Create(filepath.Join(dir, "f"))
-	if err != nil {
-		return nil, Node{}, err
-	}
-	r, _ := cs.Open(e)
-	if _, err := io.Copy(f, r); err != nil {
-		f.Close()
-		return nil, Node{}, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		f.Close()
 		return nil, Node{}, err
 	}
 	return f, entryNode(e), nil

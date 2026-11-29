@@ -185,7 +185,5 @@ func (s *Server) onSpecChanged(ctx context.Context, name string) {
 func (s *Server) connectionPaths(c *appConnection, consumer, provider *apps.AppSpec) {
 	root := s.filesRootPath()
 	c.Paths = apps.TranslatePaths(provider, consumer, root)
-	for _, name := range apps.UnseenShares(provider, consumer, root) {
-		c.Unseen = append(c.Unseen, name)
-	}
+	c.Unseen = append(c.Unseen, apps.UnseenShares(provider, consumer, root)...)
 }

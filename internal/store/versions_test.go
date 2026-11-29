@@ -14,7 +14,7 @@ func TestListAppVersionsCollapsesRedeploys(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"sha256:a", "sha256:b", "sha256:a", "sha256:c"} {
-		if err := s.RecordAppVersion(app.ID, "image", ref, "img@"+ref, 3, "matthew"); err != nil {
+		if err := s.RecordAppVersion(app.ID, "image", ref, "img@"+ref, 3, "matthew", 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,13 +49,13 @@ func TestCurrentAppVersionIsPerApp(t *testing.T) {
 	s := testStore(t)
 	one, _ := s.CreateApp("one")
 	two, _ := s.CreateApp("two")
-	if err := s.RecordAppVersion(one.ID, "git", "aaa", "fog/one:aaa", 1, "matthew"); err != nil {
+	if err := s.RecordAppVersion(one.ID, "git", "aaa", "fog/one:aaa", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordAppVersion(two.ID, "git", "bbb", "fog/two:bbb", 1, "matthew"); err != nil {
+	if err := s.RecordAppVersion(two.ID, "git", "bbb", "fog/two:bbb", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordAppVersion(one.ID, "git", "ccc", "fog/one:ccc", 2, "matthew"); err != nil {
+	if err := s.RecordAppVersion(one.ID, "git", "ccc", "fog/one:ccc", 2, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	cur, err := s.CurrentAppVersion(one.ID)
@@ -82,7 +82,7 @@ func TestCurrentAppVersionUnknown(t *testing.T) {
 	}
 	// A deploy fog couldn't name records nothing: a blank row would sit in
 	// the list as a rollback target that cannot be taken.
-	if err := s.RecordAppVersion(app.ID, "image", "", "img:latest", 1, "matthew"); err != nil {
+	if err := s.RecordAppVersion(app.ID, "image", "", "img:latest", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.CurrentAppVersion(app.ID); err != ErrNotFound {
@@ -96,7 +96,7 @@ func TestAppVersionsCascade(t *testing.T) {
 
 	s := testStore(t)
 	app, _ := s.CreateApp("doomed")
-	if err := s.RecordAppVersion(app.ID, "image", "sha256:a", "img@sha256:a", 1, "matthew"); err != nil {
+	if err := s.RecordAppVersion(app.ID, "image", "sha256:a", "img@sha256:a", 1, "matthew", 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeleteApp(app.ID); err != nil {

@@ -32,6 +32,7 @@ integrations:
       blurb: Requests, errors, logs and profiles from this app show up in Glass, …
       env:
         GLASS_URL: "{{url}}"
+        GLASS_PUBLIC_URL: "{{public_url}}"
       secrets: [GLASS_API_KEY, GLASS_READ_TOKEN]
       capabilities:
         - Requests, errors, logs and profiles show up in Glass
@@ -77,6 +78,20 @@ or else the app's health port is where `{{url}}` points.
   out when it is 80. An env value naming the provider so is what wires the
   consumer to it: the consumer reaches it, one way, through fog-wire
   ([isolation](sealed-network.md#wires)).
+- `{{public_url}}` in an `env` value is where people open the provider:
+  its first route's address under the domain, `https://glass.example.home`.
+  `{{url}}` is only good for calls between containers, so a consumer that
+  links people to the provider's pages needs this one, and should not ask
+  an admin to type it. Because that address follows the domain and the
+  provider's route, fog doesn't write the variable into the consumer's
+  spec. It sets it at each deploy of the consumer, from the offer as it
+  stands then: a connection made before the offer named it gets it at the
+  consumer's next deploy, with nothing to reconnect. A name the consumer's
+  own config already sets stays the operator's. While the provider has no
+  address under a domain the variable is left out, with a line in the
+  deploy log, so a consumer treats it as optional. After the domain
+  changes, Settings › Network › Domain & HTTPS lists the consumers to
+  redeploy.
 - `secrets` names what the provider's mint answers. Fog stores the values
   in the consumer's vault and adds the names to its `secrets`.
 
@@ -84,7 +99,8 @@ or else the app's health port is where `{{url}}` points.
   lists them under the provider's icon. Without any, it shows the blurb.
 
 The tab warns, without naming them, when connecting would overwrite a
-value the consumer sets by hand.
+value the consumer sets by hand. A `{{public_url}}` variable never
+overwrites one.
 
 ### Wants
 
@@ -177,6 +193,35 @@ is not enough:
 A pending connection shows as waiting, and can be cancelled. After 30
 minutes it has expired, and connecting again replaces it.
 
+### Whose credential it is
+
+A consented credential is one person's, and the consumer has to find that
+person among its own accounts. Fog doesn't say who approved, and the
+consumer must not go by email: fog never verifies an address
+(`email_verified` is always `false`, [signin-contract.md](signin-contract.md)),
+so each fog-client app gives a person its own stand-in under `fog.invalid`,
+derived from the `(iss, sub)` it saw — and after fog renews its identity,
+one person's stand-ins differ from app to app.
+
+So a provider whose credential belongs to a person answers its
+who-am-I endpoint (`GET /api/v1/me` in the household's apps), for that
+credential, with the sign-ins linked to the account it acts as:
+
+```json
+{ "id": "…", "name": "…", "email": "…",
+  "identities": [ { "issuer": "https://fog.example.home", "subject": "person:01J…/01J…" } ] }
+```
+
+Every `(issuer, subject)` the account has linked, oldest first — after a
+renewal that can be the old `sub` beside the new one. `sub` is the person
+address, the same for every client, so the consumer's owner is the one
+account of its own linked by any of those pairs; two of its accounts
+matching is nobody, and the credential waits rather than be read for the
+wrong person. Only the credential holder's own sign-ins, never a list of
+everyone's. A consumer that finds nobody keeps the credential unused and
+claims it when that person's sign-in is linked there; it may fall back to
+an exact email, but never treats an email as proof.
+
 ## What fog does
 
 **Connect** (`POST /api/apps/{app}/integrations {provider, deploy}`):
@@ -194,6 +239,14 @@ minutes it has expired, and connecting again replaces it.
    when asked and running. Env is read at deploy.
 
 If any step after a mint fails, fog revokes every credential it minted.
+
+**Connect several** (`POST /api/apps/{app}/integrations {providers, deploy}`)
+runs steps 1–5 for each provider in turn, but redeploys once, after the
+last one, and not after each. Each connect stands on its own: if one is
+refused, the others stay connected, and the answer (`{results:
+[{provider, error?}], deploying}`) says how each one went. A provider
+with a consent offer is refused up front with 409, before anything is
+minted, because a round trip has room for only one approval page.
 
 **Disconnect** (`DELETE /api/apps/{app}/integrations/{provider}?deploy=1`)
 does the reverse for the whole provider: it revokes each credential at
