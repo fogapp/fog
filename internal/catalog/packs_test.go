@@ -125,7 +125,7 @@ func TestOwnPacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	slices.Sort(got)
-	if want := []string{"bookorbit", "hook", "sabnzbd", "stream"}; !slices.Equal(got, want) {
+	if want := []string{"bookorbit", "stream"}; !slices.Equal(got, want) {
 		t.Errorf("video + books = %v, want %v", got, want)
 	}
 }

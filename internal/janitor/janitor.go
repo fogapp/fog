@@ -68,11 +68,7 @@ func (j *Janitor) Loop(ctx context.Context, interval time.Duration) {
 func (j *Janitor) sweep(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepTimeout)
 	defer cancel()
-	// Dangling images: what a re-pulled :latest/:release tag leaves behind.
-	// Docker refuses to touch images containers still use.
-	if _, err := j.docker(ctx, "image", "prune", "-f"); err != nil {
-		j.Log.Warn("image prune", "err", err)
-	}
+	j.removeDangling(ctx)
 	list, specs, err := j.live()
 	if err != nil {
 		j.Log.Warn("listing apps", "err", err)
@@ -85,6 +81,27 @@ func (j *Janitor) sweep(ctx context.Context) {
 	// sizes, needs to pay for that.
 	if count := j.autoReclaim(list, specs); count > 0 {
 		j.Log.Info("orphaned directories present", "count", count)
+	}
+}
+
+// removeDangling deletes the images nothing names any more: what a re-pulled
+// :latest/:release tag leaves behind. Docker refuses to touch one a container
+// still uses, which is not worth a warning.
+//
+// One at a time, and not "docker image prune": with Docker's containerd image
+// store (its default since 29) a prune ends every pull in progress with "lease
+// does not exist". The first sweep is minutes after boot, when a new server is
+// installing its first apps, and it took one of them with it.
+func (j *Janitor) removeDangling(ctx context.Context) {
+	out, err := j.docker(ctx, "image", "ls", "--quiet", "--no-trunc", "--filter", "dangling=true")
+	if err != nil {
+		j.Log.Warn("listing dangling images", "err", err)
+		return
+	}
+	for _, id := range strings.Fields(out) {
+		if _, err := j.docker(ctx, "image", "rm", id); err != nil {
+			j.Log.Debug("dangling image kept", "image", id, "err", err)
+		}
 	}
 }
 

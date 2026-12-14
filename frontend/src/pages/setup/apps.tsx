@@ -93,7 +93,7 @@ export function Extras({ cat, chosen, installed, onToggle, memTotal, busy, error
   const more = ids.filter((id) => !installed.includes(id)).length;
   return (
     <Screen onSubmit={onNext}>
-      <Head title={extras.every(isAi) ? "Add AI" : "Add AI and developer tools"}>
+      <Head title={extras.every(isAi) ? "Add AI" : extras.some(isAi) ? "Add AI and developer tools" : "Add developer tools"}>
         {extras.length > 1 ? "Both are optional, and you can add them later." : "It's optional, and you can add it later."}
       </Head>
       {extras.map((p) => (

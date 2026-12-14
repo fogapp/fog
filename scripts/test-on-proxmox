@@ -105,6 +105,22 @@ mkdir -p "$CAT"
 git -C "$SRC/beta-catalog" archive HEAD apps packs.yaml | tar -x -C "$CAT"
 # The published catalog last: where both have an app, it is the real one.
 git -C "$SRC/fog-apps" archive HEAD | tar -x -C "$CAT"
+# Both catalogs' uses, one file's after the other's, in each of its sections.
+git -C "$SRC/beta-catalog" show HEAD:packs.yaml > "$WORK/packs-beta.yaml"
+python3 - "$CAT/packs.yaml" "$WORK/packs-beta.yaml" <<'PY'
+import re, sys
+out = {}
+for path in sys.argv[1:]:
+    for key, rest, body in re.findall(r"^(\w+):(.*)\n((?:(?:[ #].*)?\n)*)", open(path).read() + "\n", re.M):
+        out.setdefault(key, []).append((rest, body))
+with open(sys.argv[1], "w") as f:
+    for key, parts in out.items():
+        if parts[0][0].strip().startswith("["):  # a list on one line
+            ids = [i for rest, _ in parts for i in re.findall(r"[\w-]+", rest.split("#")[0])]
+            f.write("%s: [%s]\n" % (key, ", ".join(ids)))
+        else:
+            f.write("%s:\n%s" % (key, "".join(body for _, body in parts)))
+PY
 REPOS=$(python3 - "$CAT" <<'PY'
 import pathlib, re, sys
 repos = set()
