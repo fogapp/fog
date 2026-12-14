@@ -9,6 +9,17 @@ export function passkeysSupported(): boolean {
   return typeof window !== "undefined" && window.isSecureContext && !!window.PublicKeyCredential;
 }
 
+// A guess at the device a new passkey is made on, to name it by.
+export function deviceLabel(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  if (/Android/.test(ua)) return "Android";
+  if (/Mac/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows PC";
+  return "This device";
+}
+
 function b64uToBuf(s: string): ArrayBuffer {
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
   const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);

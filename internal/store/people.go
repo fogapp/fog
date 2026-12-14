@@ -55,14 +55,29 @@ type Person struct {
 	Email      string `json:"email,omitempty"`
 	CreatedAt  string `json:"createdAt"`
 	LastSeenAt string `json:"lastSeenAt,omitempty"`
+	// Avatar is where the person's picture is served, relative to fog's
+	// own origin — /avatar/<key>?v=<version> — or "" when they have none.
+	Avatar string `json:"avatar,omitempty"`
 }
 
-const personCols = `id, handle, display_name, role, status, identity_key, COALESCE(uid, ''), email, created_at, last_seen_at`
+const personCols = `id, handle, display_name, role, status, identity_key, COALESCE(uid, ''), email, created_at, last_seen_at,
+	COALESCE(avatar_key, ''), COALESCE((SELECT a.version FROM people_avatars a WHERE a.person_id = people.id), 0)`
 
 func scanPerson(sc scanner) (Person, error) {
 	var p Person
-	err := sc.Scan(&p.ID, &p.Handle, &p.DisplayName, &p.Role, &p.Status, &p.IdentityKey, &p.UID, &p.Email, &p.CreatedAt, &p.LastSeenAt)
+	var key string
+	var version int64
+	err := sc.Scan(&p.ID, &p.Handle, &p.DisplayName, &p.Role, &p.Status, &p.IdentityKey, &p.UID, &p.Email, &p.CreatedAt, &p.LastSeenAt,
+		&key, &version)
+	if key != "" && version > 0 {
+		p.Avatar = AvatarPath(key, version)
+	}
 	return p, err
+}
+
+// AvatarPath is where a picture is served on fog's own origin.
+func AvatarPath(key string, version int64) string {
+	return fmt.Sprintf("/avatar/%s?v=%d", key, version)
 }
 
 func (s *Store) CreatePerson(handle, displayName, role string) (int64, error) {
@@ -173,6 +188,55 @@ func (s *Store) UpdatePerson(id int64, displayName, role, status string) error {
 	return err
 }
 
+// SetPersonDisplayName is a person renaming themselves.
+func (s *Store) SetPersonDisplayName(id int64, displayName string) error {
+	_, err := s.db.Exec(`UPDATE people SET display_name = ? WHERE id = ?`, displayName, id)
+	return err
+}
+
+// SetPersonAvatar stores the person's picture (a PNG fog encoded), making
+// their avatar key the first time. It returns the new version.
+func (s *Store) SetPersonAvatar(id int64, png []byte) (int64, error) {
+	version := time.Now().UnixMilli()
+	err := s.withTx(func(tx *sql.Tx) error {
+		// A version never goes backwards, even if the clock does: a cache
+		// holding the old ?v= must not be handed it again.
+		var prev int64
+		tx.QueryRow(`SELECT version FROM people_avatars WHERE person_id = ?`, id).Scan(&prev)
+		if version <= prev {
+			version = prev + 1
+		}
+		if _, err := tx.Exec(`UPDATE people SET avatar_key = ? WHERE id = ? AND avatar_key IS NULL`, randx.Token(), id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO people_avatars (person_id, image, version, updated_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (person_id) DO UPDATE SET image = excluded.image, version = excluded.version, updated_at = excluded.updated_at`,
+			id, png, version, now())
+		return err
+	})
+	return version, err
+}
+
+// DeletePersonAvatar removes the picture. The key stays, so a picture set
+// later appears at the address apps already hold.
+func (s *Store) DeletePersonAvatar(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM people_avatars WHERE person_id = ?`, id)
+	return err
+}
+
+// AvatarByKey is the picture served at /avatar/<key>, and its version;
+// ErrNotFound when there is none.
+func (s *Store) AvatarByKey(key string) ([]byte, int64, error) {
+	var img []byte
+	var version int64
+	err := s.db.QueryRow(`SELECT a.image, a.version FROM people_avatars a JOIN people p ON p.id = a.person_id
+		WHERE p.avatar_key = ? AND p.status = ?`, key, PersonStatusActive).Scan(&img, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, ErrNotFound
+	}
+	return img, version, err
+}
+
 func (s *Store) DeletePerson(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM people WHERE id = ?`, id)
 	return err
@@ -201,6 +265,13 @@ func (s *Store) AddPersonCredential(personID int64, kind, data, label string) (i
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// HasPasskey is whether someone has made a passkey.
+func (s *Store) HasPasskey(personID int64) (bool, error) {
+	var has bool
+	err := s.rdb.QueryRow(`SELECT EXISTS (SELECT 1 FROM people_credentials WHERE person_id = ? AND kind = ?)`, personID, CredentialPasskey).Scan(&has)
+	return has, err
 }
 
 func (s *Store) PersonCredentials(personID int64) ([]PersonCredential, error) {
@@ -387,16 +458,22 @@ func (s *Store) CreatePersonSession(personID, deviceID int64, tokenDigest, clien
 // writing.
 func (s *Store) SessionPerson(tokenDigest string) (*PersonSession, *Person, error) {
 	sess, p := &PersonSession{}, &Person{}
-	var expires, lastSeen, amr, authTime string
+	var expires, lastSeen, amr, authTime, avatarKey string
+	var avatarVersion int64
 	err := s.rdb.QueryRow(`SELECT ps.id, ps.person_id, COALESCE(ps.device_id, 0), ps.client_kind, ps.expires_at, ps.last_seen_at,
 			COALESCE(ps.sid, ''), ps.amr, ps.auth_time, ps.remote_addr, ps.issued_as, ps.browser_digest,
-			p.id, p.handle, p.display_name, p.role, p.status, p.identity_key, COALESCE(p.uid, ''), p.email, p.created_at, p.last_seen_at
+			p.id, p.handle, p.display_name, p.role, p.status, p.identity_key, COALESCE(p.uid, ''), p.email, p.created_at, p.last_seen_at,
+			COALESCE(p.avatar_key, ''), COALESCE((SELECT a.version FROM people_avatars a WHERE a.person_id = p.id), 0)
 		FROM people_sessions ps
 		JOIN people p ON p.id = ps.person_id
 		WHERE ps.token_digest = ?`, tokenDigest).
 		Scan(&sess.ID, &sess.PersonID, &sess.DeviceID, &sess.ClientKind, &expires, &lastSeen,
 			&sess.SID, &amr, &authTime, &sess.RemoteAddr, &sess.IssuedAs, &sess.BrowserDigest,
-			&p.ID, &p.Handle, &p.DisplayName, &p.Role, &p.Status, &p.IdentityKey, &p.UID, &p.Email, &p.CreatedAt, &p.LastSeenAt)
+			&p.ID, &p.Handle, &p.DisplayName, &p.Role, &p.Status, &p.IdentityKey, &p.UID, &p.Email, &p.CreatedAt, &p.LastSeenAt,
+			&avatarKey, &avatarVersion)
+	if avatarKey != "" && avatarVersion > 0 {
+		p.Avatar = AvatarPath(avatarKey, avatarVersion)
+	}
 	if err == sql.ErrNoRows {
 		return nil, nil, ErrNotFound
 	}

@@ -21,6 +21,10 @@ class SCIMParseTest < Minitest::Test
     refute S.parse_user(user("active" => false)).active
     assert_raises(S::BadRequest) { S.parse_user(user("schemas" => [])) }
     assert_raises(S::BadRequest) { S.parse_user(user("externalId" => "")) }
+    assert_nil u.photo
+    pic = "https://fog.home.test/avatar/k3y?v=1"
+    assert_equal pic, S.parse_user(user("photos" => [{ "value" => pic, "type" => "photo", "primary" => true }])).photo
+    assert_nil S.parse_user(user("photos" => [{ "value" => "javascript:alert(1)", "primary" => true }])).photo
   end
 
   def test_filter_is_externalid_only

@@ -130,13 +130,55 @@ export interface DnsAdGuardImport {
 export interface ManifestMerge {
   spec: AppSpec;
   changes: ManifestChange[];
-  // From: "repository" (<name>.fog.yaml in the last checkout) or "pasted".
-  from: "repository" | "pasted";
+  // From: "repository" (<name>.fog.yaml in the last checkout), "catalog"
+  // (the entry the app was installed from, as the catalog has it now; File
+  // is then the catalog and entry) or "pasted".
+  from: "repository" | "catalog" | "pasted";
   file?: string;
   // Problem is what a save of this spec would be refused for, if anything
   // (Engine.CheckSpec) — shown beside the changes, so the operator fixes it
   // before saving rather than after.
   problem?: string;
+}
+
+// sidebarPrefs is the person's "sidebar" preference.
+export interface SidebarPrefs {
+  // Order is the sidebar's entries below Home, top to bottom, by key:
+  // one of fog's pages ("inbox", "drive", "docs", "connect",
+  // "maintenance"), an app's own entry ("shell:<app>"), the Apps list
+  // ("apps"), or a folder ("folder:<name>"). One not named keeps its
+  // usual place among those that are.
+  order: string[];
+  // Hidden are the entries taken out, by the same keys, and the apps
+  // taken out of the list ("app:<name>").
+  hidden: string[];
+  // Shown are the apps listed though they would not be: a dependency
+  // the person wants in front of them.
+  shown: string[];
+  // Folders are the folders the person made or kept, by name. A folder
+  // an app prescribes needs no entry here to exist.
+  folders: string[];
+  // Placed is where the person put an app: a folder's name, or "" for
+  // the Apps list. An app not named is where it prescribes.
+  placed: Record<string, string>;
+  // AppOrder is the apps in the person's order. Within the Apps list or
+  // a folder, apps keep this order; one not named follows, by name.
+  appOrder: string[];
+}
+
+// appOriginView is what Config's Manifest section opens with.
+export interface AppOrigin {
+  // Kind: "catalog", "manifest", or "" for an app made by hand or before
+  // origins were kept.
+  kind: "catalog" | "manifest" | "";
+  catalog?: string;
+  entry?: string;
+  installedAt?: string;
+  // Edits is how the app's spec differs from what it was made from: what
+  // was added, changed and removed here. Absent with no recorded origin.
+  edits?: SpecChange[];
+  // Upstream is the source as it stands now, when there is one to read.
+  upstream?: OriginUpstream;
 }
 
 // dnsView is GET /api/dns: the saved config and the server's state.
@@ -237,6 +279,8 @@ export interface DownstreamPatch {
   case?: string;
   fixesError?: string;
   mod?: string;
+  // PatchID is the patch on Patch this one came from or was published as.
+  patchId?: string;
   // Extension says the patch only adds to the app's declared extension
   // directory, so no upstream release can conflict with it (set by the
   // Maintenance drift, which knows the app's manifest).
@@ -295,12 +339,13 @@ export interface ExtensionsManifest {
 // Contrib is how one app's patches go upstream: the forge upstream lives
 // on, the operator's fork there, and a token that may push to the fork and
 // open pull requests. The token is a vault secret; the view says only
-// whether it is set.
+// whether it is set. The fork may be left out: the first proposal then
+// finds or makes one in the token's account and records it here.
 export interface UpstreamContrib {
   forge: "github" | "gitea";
   apiBase: string;
   upstream: string; // owner/name of the repository fog builds from
-  fork: string; // owner/name of the operator's fork
+  fork: string; // owner/name of the operator's fork; "" until fog makes one
   pushUrl: string; // https clone URL of the fork
   // User is the account the token belongs to, for git's basic auth;
   // GitHub ignores it.
@@ -454,6 +499,10 @@ export interface MaintenancePlan {
   onto?: string;
   replaces?: string;
   mod?: string;
+  // Variant is the patch on Patch this case fits, and Envelope what
+  // Patch said of the fit: whether it stays inside the recipe's envelope.
+  variant?: string;
+  envelope?: PatchScan;
   // Config is a config change's plan, in place of a patch's.
   config?: ConfigPreview;
   steps: string[];
@@ -498,6 +547,105 @@ export interface HandoffView {
   updatedAt: string;
   withdrawnAt?: string;
   devop?: DevopAnswer;
+}
+
+// PatchLink is the connection to Patch as the operator sees it.
+export interface PatchLink {
+  url: string;
+  enrolled: boolean;
+  instance?: string;
+  // Pending is an enrollment waiting for the operator's approval on Patch.
+  pending?: PatchEnrollment;
+}
+
+// PatchEnrollment is what the operator needs to approve this fog on Patch.
+// ApproveURL is the page that authorizes it with nothing to type (the code
+// rides in the link); UserCode is shown beside it so the operator can check
+// Patch asks about this fog, and typed at VerificationURL when the link
+// can't be opened.
+export interface PatchEnrollment {
+  userCode: string;
+  verificationUrl: string;
+  approveUrl: string;
+  expiresAt: string;
+}
+
+// PatchInstall is how a patch from Patch came to this box.
+export interface PatchInstall {
+  // Applied is true when the reference diff went onto the stack as it
+  // is; otherwise Case is the case in which the mechanic re-makes it.
+  applied: boolean;
+  method?: "clean" | "three_way" | "";
+  sha?: string;
+  case?: number;
+  reason?: string;
+}
+
+// PublishDraft is what Publish would send: the recipe, the reference diff
+// isolated onto upstream's head, and the commit it was made on.
+export interface PatchPublishDraft {
+  recipe: string;
+  diff: string;
+  base: string;
+  files: string[];
+}
+
+// patchInstallResult is an install: on the stack, or a case fitting it.
+export interface PatchInstallResult {
+  install: PatchInstall;
+  drift: AppDrift;
+}
+
+// Card is a listed patch as Patch shows it in a list.
+export interface PatchCard {
+  id: string;
+  title: string;
+  kind: string;
+  state: string;
+  summary: string;
+  author: PatchAuthor | null;
+  installs: number;
+  revisions: number;
+  status: string;
+  additions: number;
+  deletions: number;
+  updated_at: string;
+  // FixRate is how often the fix held where it was installed (fixes lookup only).
+  fix_rate?: number;
+  fingerprints?: string[];
+}
+
+// Author is who made a patch.
+export interface PatchAuthor {
+  handle: string;
+  name: string;
+}
+
+// Published is a recipe Patch took.
+export interface PatchPublished {
+  id: string;
+  revision: number;
+  url: string;
+  findings: PatchFinding[];
+}
+
+// Scan is whether a local fit stays inside its recipe's envelope.
+export interface PatchScan {
+  inside_envelope: boolean;
+  clean: boolean;
+  findings: PatchFinding[];
+  revoked: boolean;
+  revision: number;
+}
+
+// Finding is something Patch's scan or the envelope check noticed.
+export interface PatchFinding {
+  source: string;
+  severity: string;
+  code: string;
+  message: string;
+  path?: string;
+  line?: number;
 }
 
 // AppSpec is one app's desired state. It is stored as JSON in app_revisions
@@ -554,6 +702,22 @@ export interface AppSpec {
   // Installing an app with a uses list is the operator's grant — it sits
   // in the spec, so the app page shows it and every change is a revision.
   uses?: string[];
+  // Folder is where the app is filed in the sidebar and on Home: a name
+  // such as "Infrastructure", for an app that keeps fog going rather than
+  // one the household opens. An app with none sits in the Apps list. The
+  // app prescribes it (its catalog entry, its manifest) and the operator
+  // may change it at install or on Config. It is where the app starts:
+  // each person may move it, and hide or rename the folder, in their own
+  // sidebar (Settings › Preferences › Sidebar).
+  folder?: string;
+  // Dependencies names the apps this one runs on top of and that nobody
+  // opens for their own sake: Hook's downloader, Fit's collector. While
+  // this app is installed, each one named is left out of the sidebar and
+  // Home and listed on this app's page instead, unless a person adds it
+  // to their own sidebar; search still finds it. A
+  // name no installed app has means nothing. It grants nothing — what the
+  // app may read or reach is still uses and reach.
+  dependencies?: string[];
   // Reach names the other apps this app may call on the network
   // (netwire.go): the operator's approval, one provider at a time.
   // Connecting an integration adds its provider; an app in uses is
@@ -599,6 +763,16 @@ export interface AppSpec {
   // speaking as it to fog's proxy). Ping needs none — ICMP datagram
   // sockets don't. A DHCP server or a network scanner does.
   acknowledgeRawSockets?: boolean;
+  // AcknowledgeLanAccess names, one by one, the household-LAN addresses
+  // this app's processes and sidecars take (lanaccess.go). A service on
+  // the LAN sees and can talk to every device on the network, so each
+  // address is asked for here and approved by an operator; one no service
+  // takes is refused.
+  acknowledgeLanAccess?: string[];
+  // AcknowledgeDevices names, one by one, the host devices this app's
+  // processes and sidecars are handed, each spelled as the service spells
+  // it. Only serial adapters and GPU render nodes are ever handed out.
+  acknowledgeDevices?: string[];
 }
 
 export interface AppStatus {
@@ -628,6 +802,10 @@ export interface AppStatus {
   diskReadBps?: number;
   diskWriteBps?: number;
   currentRev: number;
+  // The newest finished deploy (store.LastFinishedDeploys). CurrentRev is
+  // the configuration and stays put through an update or a rollback; this
+  // moves with every deploy that ends. Zero before the first.
+  lastDeployId?: number;
   image?: string;
   updateAvailable: boolean;
   // Short human-readable versions when an update is available: the running
@@ -651,6 +829,15 @@ export interface AppStatus {
   // absent, not zero, so the dashboard can't show a clean slate it hasn't
   // earned.
   openErrors?: number;
+  // Folder is where the app is filed (AppSpec.Folder); empty for one in
+  // the Apps list.
+  folder?: string;
+  // Dependencies are the installed apps this one names as its
+  // dependencies, and DependencyOf the installed apps that name this one:
+  // while there is one, the app is left out of the sidebar and Home and
+  // shown on theirs. Both by name, in the list's order.
+  dependencies?: string[];
+  dependencyOf?: string[];
 }
 
 // GitInfo returns what the operator needs to wire up their git host.
@@ -736,6 +923,11 @@ export interface AppReview {
   // RawSockets: the app keeps CAP_NET_RAW (acknowledgeRawSockets), with
   // which it can forge addresses on its network.
   rawSockets?: boolean;
+  // Lan is each service on the household LAN, "service at address", and
+  // Devices each host device a service is handed, "service: path"
+  // (lanaccess.go). Confirming the review approves them.
+  lan: string[];
+  devices: string[];
   warnings: string[];
   // Leftovers is what an app deleted under this name, its data kept,
   // left behind — and this app would take over (Engine.Leftovers).
@@ -981,6 +1173,9 @@ export interface UpdateCheckResult {
 export interface IntegrationsList {
   connected: IntegrationEntry[];
   available: IntegrationEntry[];
+  // Restarts: redeploying the app to pick a connection up stops it for a
+  // moment, where most apps swap to a new replica without a gap.
+  restarts?: boolean;
 }
 
 // Entry is one app on the consumer's tab: an app the consumer can connect
@@ -1043,6 +1238,10 @@ export interface CatalogEntry {
   // per host from Preflight, so the store, the install pane, and the
   // server's refusal all say the same thing.
   blocker?: string;
+  // NeedsDomain is whether nobody could sign in to the app on a fog without
+  // a domain. A catalog says it in packs.yaml, not here, where an older fog
+  // would refuse the entry for a key it doesn't know.
+  needsDomain?: boolean;
   // Catalog is the name of the catalog the entry came from, and Trusted
   // whether that is one of fog's own (DefaultRemotes). An entry from any
   // other catalog installs held for review. Neither is the catalog's to
@@ -1076,6 +1275,37 @@ export interface CatalogEntry {
   // Footprint (footprint.go) is what the app is expected to cost the
   // machine; the fit in /api/capacity holds it against the host.
   footprint?: Footprint;
+}
+
+// Pack is one answer to "how will you use fog": a thing a
+// person wants to do, and the apps that do it. Setup offers them, and a
+// choice of several installs each app once, whichever packs name it.
+//
+// A pack says only which apps. What an app can't do without comes from the
+// app's own entry (its default companions), and how the apps connect from
+// what each declares it wants (docs/integrations-contract.md), so neither is
+// written twice.
+export interface CatalogPack {
+  id: string;
+  title: string; // an answer to the question: "Watch videos"
+  blurb: string;
+  // Apps are entry ids, from any catalog the fog reads. In a catalog's
+  // file they are the apps the pack is about; once merged, each default
+  // companion they bring stands before the app that needs it, so the list
+  // is also the order to install in.
+  apps: string[];
+  // Extra marks one that is not a use of its own but adds to the others
+  // (AI, developer tools): offered apart from them, on a step of their own.
+  extra?: boolean;
+  // KeyApps are the apps that can ask an outside provider's models through
+  // this pack's app, once it is given the provider's key and allows them.
+  // Setup shows which of them were chosen beside the key, and has them
+  // allowed.
+  keyApps?: string[];
+  // Catalog and Blocker are fog's to fill in, as on an Entry: where the
+  // pack came from, and why this machine can't run one of its apps.
+  catalog?: string;
+  blocker?: string;
 }
 
 // Host is what the machine has, and what it is using right now — memory
@@ -1112,6 +1342,11 @@ export interface Fit {
 // catalogResponse is GET /api/catalog.
 export interface CatalogResponse {
   entries: CatalogEntry[];
+  // Packs are the uses setup offers, each a set of the entries.
+  packs: CatalogPack[];
+  // FirstSteps is what is left for a person once an app is running, by
+  // entry id.
+  firstSteps: Record<string, string>;
   enabled: string[];
   unsourced: number;
   // Catalogs is every catalog the store is built from, in order, and how
@@ -1208,6 +1443,9 @@ export interface Issue {
   resolvedAt?: string;
   ackedAt?: string;
   category: string;
+  // Explained is what the app's manual says of the issue: the code its id
+  // carries (docs/docs-contract.md, "Error codes"), and where to read it.
+  explained?: IssueExplained;
 }
 
 export interface ErrorGroup {
@@ -1422,6 +1660,9 @@ export interface PersonAdmin {
   email?: string;
   createdAt: string;
   lastSeenAt?: string;
+  // Avatar is where the person's picture is served, relative to fog's
+  // own origin — /avatar/<key>?v=<version> — or "" when they have none.
+  avatar?: string;
   credentials: string[];
 }
 
@@ -1444,6 +1685,21 @@ export interface MCPToken {
   // own data, credential stores among it) and dotfiles. Without it those
   // are out of reach. Off unless the operator checked it at creation.
   canReadAllFiles: boolean;
+  // CanMaintain lets the token's Maintenance tools change what an app
+  // runs: approve a case's plan, edit a patch stack, restack, detach,
+  // send a patch upstream or to Patch. Reading Maintenance and talking to
+  // a case need no right. Off unless the operator checked it at creation.
+  canMaintain: boolean;
+  // RFC3339. LastUsedAt is empty until the token authenticates a request,
+  // and lags by up to lastSeenThrottle after that.
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
+export interface AdminToken {
+  id: number;
+  name: string;
+  scope: "read" | "write";
   // RFC3339. LastUsedAt is empty until the token authenticates a request,
   // and lags by up to lastSeenThrottle after that.
   createdAt: string;
@@ -2144,6 +2400,8 @@ export interface SystemStatus {
 // decides which shell the UI mounts. Its fields are in alphabetical order,
 // as they came out when this was built as a map.
 export interface Me {
+  // Avatar is the person's picture on fog's own origin, if they set one.
+  avatar?: string;
   displayName: string;
   handle: string;
   operator: boolean;
@@ -2164,12 +2422,47 @@ export interface PersonMe {
   person: Person;
 }
 
+// profileView is what the profile page edits: the person as apps see them.
+export interface Profile {
+  avatar?: string;
+  displayName: string;
+  handle: string;
+}
+
 // setupStatus is what /api/setup/status answers: whether the box still
 // wants its first operator, and which fog it is.
 export interface SetupStatus {
+  // Guide: an operator exists, and the rest of setup (the guide) is still
+  // to be finished.
+  guide: boolean;
   needsSetup: boolean;
   setupDone: boolean;
   version: string;
+}
+
+// setupGuideView is GET /api/setup/guide.
+export interface SetupGuide {
+  // Screen is where it was left; empty at the start.
+  screen?: string;
+  // Packs are the uses chosen (catalog.Pack ids).
+  packs?: string[];
+  // AI is where the models come from, when AI was chosen; AIKey whether
+  // the provider's key was given.
+  ai?: "anthropic" | "openrouter" | "local";
+  aiKey?: boolean;
+  // Apps are what it installed, in the order they install.
+  apps?: string[];
+  progress: SetupGuideApp[];
+}
+
+export interface SetupGuideApp {
+  name: string;
+  state: "waiting" | "installing" | "running" | "failed" | "review";
+}
+
+// setupMoveView is where setup carries on.
+export interface SetupMove {
+  url: string;
 }
 
 // federationInfo is the Connect page's one read. Its fields are in
@@ -2309,6 +2602,22 @@ export interface PasskeyCeremony {
 export interface PostgresStatus {
   cluster: PostgresCluster;
   upgrade: PostgresUpgrade;
+  // Outages are the latest stretches the cluster could not be reached,
+  // newest first (internal/pgwatch).
+  outages: PostgresOutage[];
+}
+
+// PGOutage is one stretch the shared Postgres could not be reached
+// (internal/pgwatch). EndedAt is "" while it lasts. Errors counts, per app,
+// the connection errors that arrived during it and were filed under it
+// instead of each opening an error group.
+export interface PostgresOutage {
+  id: number;
+  startedAt: string;
+  endedAt?: string;
+  planned: boolean;
+  reason?: string;
+  errors: Record<string, number>;
 }
 
 // signingKeyView is one key as Settings shows it: when it signs, and when
@@ -2375,9 +2684,33 @@ export interface ReachStatus {
 export interface ManifestChange {
   section: string;
   item?: string;
-  // What: "added", "changed", or "kept" — something the app has that the
-  // manifest doesn't name, left as it is.
-  what: "added" | "changed" | "kept";
+  // What: "added", "changed", "kept" — something the app has that the
+  // manifest doesn't name, left as it is — or "removed", which only an
+  // apply does (ApplyManifest): the last manifest applied named it and
+  // this one doesn't.
+  what: "added" | "changed" | "kept" | "removed";
+}
+
+// SpecChange is one line of how one spec differs from another: a section,
+// the item in it when there is one, and what happened to it going from the
+// first to the second.
+export interface SpecChange {
+  section: string;
+  item?: string;
+  what: "added" | "changed" | "removed";
+}
+
+export interface OriginUpstream {
+  from: "catalog" | "repository";
+  label: string;
+  // Guessed: no origin was recorded, and the catalog entry was matched
+  // by the app's name and what it runs.
+  guessed?: boolean;
+  // Since is what the source has changed since the app was made from it.
+  // Absent with no recorded origin.
+  since?: SpecChange[];
+  // Behind is what bringing the app up to date would add or change.
+  behind: ManifestChange[];
 }
 
 // Conflict is a patch that does not apply where a replay put it.
@@ -2530,6 +2863,11 @@ export interface HealthSpec {
 export interface ProcessSpec {
   name: string;
   command: string[];
+  // Lan puts this process on the household LAN too, at an address of its
+  // own (lanaccess.go); Devices are host devices handed to it. Each needs
+  // its acknowledgement, and an operator's approval.
+  lan?: LanAccess;
+  devices?: Device[];
 }
 
 // AuxService is a sidecar container. Env values are rendered inline in the
@@ -2544,6 +2882,15 @@ export interface AuxService {
   volumes?: Volume[];
   command?: string[];
   shmSize?: string; // e.g. "128mb" (Immich's postgres)
+  // Mounts are volumes declared elsewhere in this spec — the app's own or
+  // another sidecar's — that this sidecar also mounts, at a path of its
+  // own: an API and its background worker that read the same uploads.
+  // The volume is still one volume, declared once, so its backups,
+  // placement and host-access checks are the declaration's.
+  mounts?: AuxMount[];
+  // Lan and Devices are a worker process's (Process), for a sidecar.
+  lan?: LanAccess;
+  devices?: Device[];
 }
 
 export interface AppNeeds {
@@ -2603,12 +2950,14 @@ export interface Connection {
 // folders) this app is handed, which connecting grants through Uses.
 // As renames a variable the offer sets to the one this app reads, and
 // Capabilities, when set, say what connecting gives this app in place of
-// the offer's own.
+// the offer's own. Signals, on an offer want, are what this app will send
+// the provider; fog hands the provider the list.
 export interface Want {
   offer?: string;
   app?: string;
   as?: Record<string, string>;
   capabilities?: string[];
+  signals?: Signal[];
 }
 
 // Manifest is the signin block of an app's fog.yaml.
@@ -2807,6 +3156,12 @@ export interface QueueStatus {
   // LastError is the most recent attempt's failure, while fog is still
   // retrying it (filled on read).
   lastError?: string;
+}
+
+export interface IssueExplained {
+  code: string;
+  title: string;
+  url: string;
 }
 
 // diskUses is what lives on a disk. Fog is the data directory itself: the
@@ -3179,6 +3534,9 @@ export interface Person {
   email?: string;
   createdAt: string;
   lastSeenAt?: string;
+  // Avatar is where the person's picture is served, relative to fog's
+  // own origin — /avatar/<key>?v=<version> — or "" when they have none.
+  avatar?: string;
 }
 
 // DeploySnapshot is what the UI polls while a deploy runs.
@@ -3407,6 +3765,32 @@ export interface DevopIssue {
   fix?: DevopFix;
 }
 
+// LanAccess puts a service on the household LAN at Address.
+export interface LanAccess {
+  // Address is the service's own IPv4 address on the LAN: one the
+  // router's DHCP will never hand out, and that nothing else holds.
+  address: string;
+}
+
+// Device is one host device handed to a service.
+export interface Device {
+  // Path is the device on the host: a serial adapter (/dev/serial/by-id/…,
+  // /dev/ttyUSB0, /dev/ttyACM0) or a GPU render node (/dev/dri/renderD128).
+  // The by-id spelling follows the adapter across ports and restarts.
+  path: string;
+  // Mount is where the service sees it; left out, at the same path.
+  mount?: string;
+}
+
+// AuxMount is a sidecar's mount of a volume the spec declares elsewhere.
+// It can only narrow what the declaration grants: a volume declared
+// read-only stays read-only wherever it is mounted.
+export interface AuxMount {
+  volume: string; // the declared volume's name
+  mount: string; // container path
+  readOnly?: boolean;
+}
+
 // PostgresNeed provisions role + database(s) + extensions in Fog's managed
 // Postgres and injects connection details as env vars. Inject maps env var
 // name -> field (host|port|user|password|dbname).
@@ -3437,6 +3821,19 @@ export interface Offer {
   // Consent: a person approves each connection at the provider before
   // fog can claim the credential — one minted in their name.
   consent?: boolean;
+}
+
+// Signal is one named thing a consumer will send a provider: a kind of
+// notification a home hub sends a router of them, say. Fog hands the provider the list when
+// the consumer is connected and at each of its deploys
+// (docs/integrations-contract.md), so a person there chooses what happens
+// for each. Urgency is a word in the provider's own vocabulary, which fog
+// does not interpret.
+export interface Signal {
+  id: string;
+  title: string;
+  blurb?: string;
+  urgency?: string;
 }
 
 // ProbeStep is one thing the probe tried.

@@ -4,6 +4,7 @@ package apps
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"gitea.lan/matthew/fog/internal/dockerx"
@@ -34,13 +35,17 @@ type AppStatus struct {
 	MemLimit *uint64 `json:"memLimit,omitempty"`
 	// Bytes per second between the sampler's last two readings, summed like
 	// the rest. Nil until two readings exist for one of the containers.
-	NetInBps        *float64 `json:"netInBps,omitempty"`
-	NetOutBps       *float64 `json:"netOutBps,omitempty"`
-	DiskReadBps     *float64 `json:"diskReadBps,omitempty"`
-	DiskWriteBps    *float64 `json:"diskWriteBps,omitempty"`
-	CurrentRev      int64    `json:"currentRev"`
-	Image           string   `json:"image,omitempty"`
-	UpdateAvailable bool     `json:"updateAvailable"`
+	NetInBps     *float64 `json:"netInBps,omitempty"`
+	NetOutBps    *float64 `json:"netOutBps,omitempty"`
+	DiskReadBps  *float64 `json:"diskReadBps,omitempty"`
+	DiskWriteBps *float64 `json:"diskWriteBps,omitempty"`
+	CurrentRev   int64    `json:"currentRev"`
+	// The newest finished deploy (store.LastFinishedDeploys). CurrentRev is
+	// the configuration and stays put through an update or a rollback; this
+	// moves with every deploy that ends. Zero before the first.
+	LastDeployID    int64  `json:"lastDeployId,omitempty"`
+	Image           string `json:"image,omitempty"`
+	UpdateAvailable bool   `json:"updateAvailable"`
 	// Short human-readable versions when an update is available: the running
 	// commit/digest and the one waiting on the remote.
 	UpdateFrom string `json:"updateFrom,omitempty"`
@@ -62,6 +67,15 @@ type AppStatus struct {
 	// absent, not zero, so the dashboard can't show a clean slate it hasn't
 	// earned.
 	OpenErrors *int64 `json:"openErrors,omitempty"`
+	// Folder is where the app is filed (AppSpec.Folder); empty for one in
+	// the Apps list.
+	Folder string `json:"folder,omitempty"`
+	// Dependencies are the installed apps this one names as its
+	// dependencies, and DependencyOf the installed apps that name this one:
+	// while there is one, the app is left out of the sidebar and Home and
+	// shown on theirs. Both by name, in the list's order.
+	Dependencies []string `json:"dependencies,omitempty"`
+	DependencyOf []string `json:"dependencyOf,omitempty"`
 }
 
 // ShortRef trims a commit sha or "sha256:…" digest to a display length —
@@ -102,15 +116,21 @@ func (e *Engine) Statuses(ctx context.Context, withStats bool) ([]AppStatus, err
 	// per-app read used to.
 	specs, _ := LatestSpecs(e.Store)
 	updates, _ := e.Store.AppUpdates()
+	// A failed read leaves every LastDeployID zero: absent, as before.
+	lastDeploys, _ := e.Store.LastFinishedDeploys()
 	// Error-group counts feed the dashboard badges. On failure the field
 	// stays nil for every app — unknown, not "no errors".
 	errCounts, errCountsErr := e.Store.CountOpenErrorGroups()
 	domain, _ := e.Store.GetSetting(store.SettingBaseDomain)
 
+	deps, parents := dependencyLinks(list, specs)
+
 	out := make([]AppStatus, 0, len(list))
 	for _, a := range list {
-		st := AppStatus{ID: a.ID, Name: a.Name, DesiredState: a.DesiredState, State: "missing", CurrentRev: a.CurrentRev, HostPort: a.HostPort}
+		st := AppStatus{ID: a.ID, Name: a.Name, DesiredState: a.DesiredState, State: "missing", CurrentRev: a.CurrentRev, LastDeployID: lastDeploys[a.ID], HostPort: a.HostPort}
+		st.Dependencies, st.DependencyOf = deps[a.Name], parents[a.Name]
 		if spec := specs[a.ID]; spec != nil {
+			st.Folder = spec.Folder
 			for _, r := range spec.Routes {
 				if h := RouteHost(a.Name, r, domain); h != "" {
 					st.Hosts = append(st.Hosts, h)
@@ -158,4 +178,32 @@ func (e *Engine) Statuses(ctx context.Context, withStats bool) ([]AppStatus, err
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// dependencyLinks reads every app's dependencies both ways: the installed
+// apps each one names, and the installed apps that name each one. A name no
+// installed app has is in neither, and an app naming itself is ignored.
+func dependencyLinks(list []store.App, specs map[int64]*AppSpec) (deps, parents map[string][]string) {
+	installed := map[string]bool{}
+	for _, a := range list {
+		installed[a.Name] = true
+	}
+	deps, parents = map[string][]string{}, map[string][]string{}
+	for _, a := range list {
+		spec := specs[a.ID]
+		if spec == nil {
+			continue
+		}
+		for _, d := range spec.Dependencies {
+			if d == a.Name || !installed[d] || slices.Contains(deps[a.Name], d) {
+				continue
+			}
+			deps[a.Name] = append(deps[a.Name], d)
+			parents[d] = append(parents[d], a.Name)
+		}
+	}
+	for _, v := range deps {
+		slices.Sort(v)
+	}
+	return deps, parents
 }

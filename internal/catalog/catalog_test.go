@@ -39,7 +39,7 @@ func TestPreflight(t *testing.T) {
 		{"unreadable", hostcpu.Info{Arch: "amd64"}, false, ""},
 	}
 	for _, c := range cases {
-		got := bookorbit.Preflight(c.host)
+		got := bookorbit.Preflight(c.host, true)
 		if (got != "") != c.block {
 			t.Errorf("%s: blocked=%v, want %v (%q)", c.name, got != "", c.block, got)
 		}
@@ -52,7 +52,7 @@ func TestPreflight(t *testing.T) {
 	}
 	// An entry with no requirements never blocks, whatever the host.
 	for _, e := range fixtureEntries(t) {
-		if e.Requires == nil && e.Preflight(kvm64) != "" {
+		if e.Requires == nil && e.Preflight(kvm64, true) != "" {
 			t.Errorf("%s: blocked with no requirements", e.ID)
 		}
 	}
@@ -327,8 +327,8 @@ func TestPreflightHoldsAFogThatIsTooOld(t *testing.T) {
 	host := hostcpu.Info{Arch: "arm64", Known: true}
 	for have, blocked := range map[string]bool{"v0.14.45": true, "v0.15.0": false, "v0.15.1-rc.1": false, "v1.0.0": false, "dev": false, "": false} {
 		FogVersion = func() string { return have }
-		if got := e.Preflight(host) != ""; got != blocked {
-			t.Errorf("fog %q: blocked = %v, want %v (%s)", have, got, blocked, e.Preflight(host))
+		if got := e.Preflight(host, true) != ""; got != blocked {
+			t.Errorf("fog %q: blocked = %v, want %v (%s)", have, got, blocked, e.Preflight(host, true))
 		}
 		spec := apps.AppSpec{Source: apps.Source{Type: "git", Repo: "https://example.com/chat.git"}}
 		if got := PreflightSpec([]Entry{e}, spec, host) != ""; got != blocked {
@@ -336,7 +336,7 @@ func TestPreflightHoldsAFogThatIsTooOld(t *testing.T) {
 		}
 	}
 	FogVersion = func() string { return "v0.14.45" }
-	if why := e.Preflight(host); !strings.Contains(why, "v0.15.0") || !strings.Contains(why, "v0.14.45") {
+	if why := e.Preflight(host, true); !strings.Contains(why, "v0.15.0") || !strings.Contains(why, "v0.14.45") {
 		t.Errorf("the refusal doesn't say which versions: %s", why)
 	}
 }

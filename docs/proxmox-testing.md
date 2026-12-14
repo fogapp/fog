@@ -4,6 +4,36 @@
 with no image to copy: as a VM, [proxmox-vm.md](proxmox-vm.md), or as an LXC
 container, [proxmox-lxc.md](proxmox-lxc.md).)
 
+## Trying a build before it is released
+
+From a checkout, on a machine the node can reach:
+
+    scripts/test-on-proxmox
+
+It builds fogd from the working tree, serves it, and prints one line to paste
+in the node's shell. That creates a VM called `fog-test` with `proxmox-vm.sh`,
+as anyone would, but from this build. The catalog it reads has the apps that
+aren't published yet, and each builds from what is committed on that app's
+`main` in `~/src`, pushed or not. Nothing is published, and only the test VM
+is told about any of it.
+
+- Leave it running until the VM has installed its apps, then Ctrl+C.
+- It serves private repositories to this network, under a path nobody can
+  guess, for as long as it runs.
+- Don't give the test server your real domain. The domain step points
+  `*.<domain>` at it, and whatever answers there now would stop.
+- For offsite backups, untick **Lock backups against deletion**, or the test
+  bucket can't be emptied for three weeks.
+- Flags go on the end of the line, as for `proxmox-vm.sh`: `--ram 16384`.
+
+If it hangs or fails, press Ctrl+C on the node and keep
+`/var/log/fog-proxmox-vm-<vmid>.log`: it has what the VM said and what state it
+was in.
+
+Throw the VM away with `qm stop <vmid> && qm destroy <vmid> --purge`.
+
+## The installer image
+
 Boot `fog-installer-x86_64.img` in a Proxmox VM: the image becomes a small
 boot disk attached beside a blank target disk, and the wizard installs from
 one to the other exactly as it would from a USB stick on metal. For the

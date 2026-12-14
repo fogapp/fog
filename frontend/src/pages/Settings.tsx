@@ -40,7 +40,9 @@ const PAGES: Record<PageTo, LazyExoticComponent<ComponentType>> = {
   "access/signin": lazy(() => import("./settings/SignIn")),
   "access/ssh": lazy(() => import("./settings/Ssh")),
   "access/ai": lazy(() => import("./settings/Ai")),
+  "access/tokens": lazy(() => import("./settings/Tokens")),
   "preferences/appearance": lazy(() => import("./settings/Appearance")),
+  "preferences/sidebar": lazy(() => import("./settings/Sidebar")),
   "preferences/notifications": lazy(() => import("./settings/Notifications")),
 };
 
@@ -61,6 +63,8 @@ export default function Settings() {
   if (!area) return <Navigate to={fromOldSettingsTab(areaId) ?? paths.settings()} replace />;
   // The app store's settings moved to the store itself, behind its cog.
   if (areaId === "preferences" && pageId === "app-store") return <Navigate to={paths.storeSettings} replace />;
+  // v0.15.23's App list page is the Sidebar page now.
+  if (areaId === "preferences" && pageId === "apps") return <Navigate to={paths.settings("preferences/sidebar")} replace />;
   const page = settingsPage(areaId, pageId);
   if (!page) return <Navigate to={paths.settings(`${area.id}/${area.pages[0].id}` as SettingsTo)} replace />;
   const Page = PAGES[`${area.id}/${page.id}` as PageTo];

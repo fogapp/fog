@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/build"
@@ -212,6 +213,26 @@ func TestSearchRelay(t *testing.T) {
 	// Only q goes on: the rest of a reader's query isn't the app's business.
 	if r.URL.Query().Has("admin") {
 		t.Errorf("relayed %s", r.URL.RawQuery)
+	}
+}
+
+// newtab drops an app's search at the next keystroke or after 1.2 seconds.
+// That is the reader leaving, not the app failing, so it is no 5xx.
+func TestSearchRelayReaderGone(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := newWidgetsFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		cancel() // the reader hangs up while the app is still searching
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	w := do(t, f.h, "GET", "/app/v1/search/hook?q=x", "", withBearer(f.newtab), func(r *http.Request) { *r = *r.WithContext(ctx) })
+	if w.Code != statusReaderGone {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 

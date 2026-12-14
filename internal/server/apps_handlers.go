@@ -62,7 +62,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	// "not here, and why" before an install is attempted. A first-party app
 	// this fog has no source for isn't offered at all; the App store
 	// settings page says how many are waiting on one.
-	host := hostcpu.Detect()
+	host, domain := hostcpu.Detect(), s.baseDomain() != ""
 	entries := []catalog.Entry{}
 	unsourced := 0
 	for _, e := range s.catalogEntries() {
@@ -70,11 +70,13 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			unsourced++
 			continue
 		}
-		e.Blocker = e.Preflight(host)
+		e.Blocker = e.Preflight(host, domain)
 		entries = append(entries, e)
 	}
 	writeJSON(w, http.StatusOK, catalogResponse{
 		Entries:    entries,
+		Packs:      catalog.PacksFor(s.catalogs.Packs(), entries),
+		FirstSteps: s.catalogs.FirstSteps(),
 		Enabled:    s.enabledCatalogIDs(),
 		Unsourced:  unsourced,
 		Catalogs:   s.catalogs.Statuses(),
@@ -84,9 +86,14 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 
 // catalogResponse is GET /api/catalog.
 type catalogResponse struct {
-	Entries   []catalog.Entry `json:"entries"`
-	Enabled   []string        `json:"enabled"`
-	Unsourced int             `json:"unsourced"`
+	Entries []catalog.Entry `json:"entries"`
+	// Packs are the uses setup offers, each a set of the entries.
+	Packs []catalog.Pack `json:"packs"`
+	// FirstSteps is what is left for a person once an app is running, by
+	// entry id.
+	FirstSteps map[string]string `json:"firstSteps"`
+	Enabled    []string          `json:"enabled"`
+	Unsourced  int               `json:"unsourced"`
 	// Catalogs is every catalog the store is built from, in order, and how
 	// each stands; CatalogKey the public key private ones are cloned with.
 	Catalogs   []catalog.Status `json:"catalogs"`
@@ -123,6 +130,11 @@ type createAppReq struct {
 	// the audit log. One that isn't fog's own installs with Review set:
 	// somebody else's spec is read before it runs.
 	Catalog string `json:"catalog,omitempty"`
+	// CatalogEntry is the id of the entry in it the install was made from.
+	// With Catalog it names what to keep as the app's origin: the entry is
+	// read from the server's own copy of the catalog, not taken from the
+	// request (origin_handlers.go).
+	CatalogEntry string `json:"catalogEntry,omitempty"`
 }
 
 type restoreFromReq struct {
@@ -188,6 +200,43 @@ func (s *Server) artifactCopy(b *store.Backup) (string, func(), error) {
 	return f.Name(), func() { os.Remove(f.Name()) }, nil
 }
 
+// createRefused is the engine turning an app down as it was asked for: a
+// name taken, a spec that doesn't hold together.
+type createRefused struct{ error }
+
+// createApp makes an app exist, undeployed: wired to the apps it uses, its
+// origin kept, and either approved as the operator's own install or held
+// for review (req.Review). Deploying it is the caller's.
+func (s *Server) createApp(ctx context.Context, req *createAppReq, actor string) error {
+	// Mount what it needs of the apps it uses before the first revision,
+	// so the install is wired from its very first deploy.
+	s.wireSpec(req.Name, &req.Spec)
+	create := s.engine.Create
+	if req.Review {
+		create = s.engine.CreateForReview
+	}
+	if err := create(ctx, req.Name, &req.Spec, req.Secrets, actor); err != nil {
+		return createRefused{err}
+	}
+	if e, ok := s.catalogEntry(req.Catalog, req.CatalogEntry); ok && req.CatalogEntry != "" {
+		s.recordOrigin(req.Name, store.AppOrigin{Kind: "catalog", Catalog: e.Catalog, Entry: e.ID}, e.Spec)
+	}
+	if req.Review {
+		from := "compose"
+		if req.Catalog != "" {
+			from = "catalog:" + req.Catalog
+		}
+		s.auditAs(actor, "app.import", req.Name, map[string]any{"from": from})
+		return nil
+	}
+	// The operator's own install: what it acknowledges, they approve.
+	if err := s.engine.ApproveSpec(req.Name, &req.Spec, actor); err != nil {
+		return err
+	}
+	s.goSafe("wiring", func() { s.wireConsumersOf(s.bgContext(), req.Name, actor) })
+	return nil
+}
+
 func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 	var req createAppReq
 	if !readJSON(w, r, &req) {
@@ -240,32 +289,19 @@ func (s *Server) handleCreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := s.actor(r)
-	// Mount what it needs of the apps it uses before the first revision,
-	// so the install is wired from its very first deploy.
-	s.wireSpec(req.Name, &req.Spec)
-	if req.Review {
-		if err := s.engine.CreateForReview(r.Context(), req.Name, &req.Spec, req.Secrets, actor); err != nil {
+	if err := s.createApp(r.Context(), &req, actor); err != nil {
+		var refused createRefused
+		if errors.As(err, &refused) {
 			badRequest(w, err.Error())
-			return
+		} else {
+			writeError(w, err)
 		}
-		from := "compose"
-		if req.Catalog != "" {
-			from = "catalog:" + req.Catalog
-		}
-		s.auditAs(actor, "app.import", req.Name, map[string]any{"from": from})
+		return
+	}
+	if req.Review {
 		writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "name": req.Name, "reviewPending": true})
 		return
 	}
-	if err := s.engine.Create(r.Context(), req.Name, &req.Spec, req.Secrets, actor); err != nil {
-		badRequest(w, err.Error())
-		return
-	}
-	// The operator's own install: what it acknowledges, they approve.
-	if err := s.engine.ApproveSpec(req.Name, &req.Spec, actor); err != nil {
-		writeError(w, err)
-		return
-	}
-	s.goSafe("wiring", func() { s.wireConsumersOf(s.bgContext(), req.Name, actor) })
 	if artifact != "" {
 		if err := s.backup.StageArtifact(req.Name, &req.Spec, artifact, req.RestoreFrom.ConfirmIdentity, false, "fog-create"); err != nil {
 			writeError(w, fmt.Errorf("app created but staging the restore failed: %w", err))
@@ -475,6 +511,11 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 			resp["git"] = gi
 		}
 	}
+	// A manifest has been applied to it from outside (admin_handlers.go):
+	// the next apply puts back whatever of it is changed here.
+	if d, err := s.store.AppDeclaration(app.ID); err == nil {
+		resp["declared"] = map[string]string{"by": d.Actor, "at": d.AppliedAt}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -540,6 +581,16 @@ func (s *Server) handleUpdateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := s.actor(r)
+	// A held app's settings can be saved from its review, before it first
+	// runs, but it deploys only through the confirmation of what was read:
+	// refuse the pair before anything is saved, rather than save and then
+	// fail the deploy in the background.
+	if req.Deploy {
+		if held, _ := s.engine.ReviewPending(name); held {
+			conflict(w, (&apps.ErrReviewPending{App: name}).Error())
+			return
+		}
+	}
 	if err := s.engine.UpdateSpec(r.Context(), name, &req.Spec, req.Secrets, req.Comment, actor); err != nil {
 		badRequest(w, err.Error())
 		return

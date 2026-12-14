@@ -5,35 +5,45 @@
 // short of the end until the deploy really finishes. An app with no history
 // (or an update still snapshotting, before its deploy starts) gets a
 // sweeping bar and its stage alone. A finished row says how it ended;
-// successes clear themselves, failures wait to be dismissed.
+// successes clear themselves, failures wait to be dismissed — or for the
+// app's next deploy to end, even one too quick (or run while the tab was
+// hidden) for the live list to catch.
+//
+// The tray floats over the page's bottom-left corner, which on some pages is
+// where the work is (a reply box, a save bar), so it can always be closed.
+// Closing hides the deploys running at that moment and nothing else: the
+// next deploy to start brings the tray back, and so does one of the hidden
+// ones failing. Meanwhile the sidebar says they are still running, and a
+// click there reopens the tray (lib/deployTray).
 
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { get, type DeployStatusResponse, type LiveDeploysResponse } from "../api";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { get, type DeployStatusResponse } from "../api";
 import { Spinner } from "./Async";
 import { appsKey } from "../lib/useApps";
 import { deployStatusKey } from "../lib/useAppData";
+import { closedDeploys, liveDeploysQuery, setClosedDeploys, useClosedDeploys } from "../lib/deployTray";
 import { Hint } from "@/fog-ui/fog/hint";
-
-const liveDeploysKey = ["deploys", "live"] as const;
+import { useSidebar } from "@/fog-ui/ui/sidebar";
 
 // How long a finished success stays on screen before it clears itself.
 const successLinger = 8_000;
 
-type Ended = { app: string; status: "succeeded" | "failed" | "cancelled" | "unknown"; at: number };
+// finishedAt is the deploy the row reports on, so a later one can replace it.
+type Ended = { app: string; status: "succeeded" | "failed" | "cancelled" | "unknown"; at: number; finishedAt?: string };
 
 export default function DeployTray() {
   const qc = useQueryClient();
-  const { data, dataUpdatedAt } = useQuery({
-    queryKey: liveDeploysKey,
-    queryFn: () => get<LiveDeploysResponse>("/api/deploys"),
-    refetchInterval: (q) => ((q.state.data?.deploys.length ?? 0) > 0 ? 1500 : 5000),
-  });
+  const { data, dataUpdatedAt } = useQuery(liveDeploysQuery);
   const live = data?.deploys ?? [];
   const [ended, setEnded] = useState<Ended[]>([]);
   const [open, setOpen] = useState(true);
-  const now = useNow(live.length > 0);
+  // The apps whose running deploy the tray was closed on.
+  const closed = useClosedDeploys();
+  const shown = live.filter((d) => !closed.has(d.app));
+  const now = useNow(shown.length > 0);
+  const { state: sidebar, isMobile } = useSidebar();
 
   // An app that leaves the list has finished: ask how it went, and refresh
   // what the rest of the UI shows about it.
@@ -46,15 +56,54 @@ export default function DeployTray() {
     // An app deploying again drops the row saying how its last one ended.
     setEnded((prev) => (prev.some((e) => names.has(e.app)) ? prev.filter((e) => !names.has(e.app)) : prev));
     if (gone.length === 0) return;
+    // A deploy the tray was closed on stays out of sight if it went well;
+    // any other ending is news, and gets its row. Either way the app's next
+    // deploy is a new one, and shows.
+    const hidden = new Set(gone.filter((n) => closedDeploys().has(n)));
+    if (hidden.size > 0) setClosedDeploys(new Set([...closedDeploys()].filter((n) => !hidden.has(n))));
     qc.invalidateQueries({ queryKey: appsKey });
     for (const app of gone) {
       qc.invalidateQueries({ queryKey: deployStatusKey(app) });
       get<DeployStatusResponse>(`/api/apps/${app}/deploy-status`)
-        .then((s) => statusOf(s))
-        .catch(() => "unknown" as const)
-        .then((status) => setEnded((prev) => [...prev.filter((e) => e.app !== app), { app, status, at: Date.now() }]));
+        .then((s) => ({ status: statusOf(s), finishedAt: s.last?.finishedAt }))
+        .catch(() => ({ status: "unknown" as const, finishedAt: undefined }))
+        .then((r) => {
+          if (hidden.has(app) && r.status === "succeeded") return;
+          setEnded((prev) => [...prev.filter((e) => e.app !== app), { app, ...r, at: Date.now() }]);
+        });
     }
   }, [data, qc]);
+
+  // A row still standing (failed, cancelled, unknown) keeps asking how the
+  // app's latest deploy went: the live list only sees deploys that outlast
+  // a poll, and polls pause in a hidden tab, so an automated redeploy can
+  // come and go unseen. A newer finished deploy replaces the row.
+  const held = ended.filter((e) => e.status !== "succeeded" && !live.some((d) => d.app === e.app));
+  const latest = useQueries({
+    queries: held.map((e) => ({
+      queryKey: deployStatusKey(e.app),
+      queryFn: () => get<DeployStatusResponse>(`/api/apps/${e.app}/deploy-status`),
+      refetchInterval: 5000,
+    })),
+  });
+  const latestKey = latest.map((q) => `${q.dataUpdatedAt}:${q.data?.last?.finishedAt}:${q.data?.last?.status}`).join("|");
+  useEffect(() => {
+    const newer = new Map<string, Ended>();
+    held.forEach((e, i) => {
+      const q = latest[i];
+      const last = q?.data?.last;
+      // Only an answer fetched after the row appeared, about a deploy that
+      // ended after the one it reports: the shared cache may still hold
+      // what the app said before this deploy began.
+      if (!last || last.status === "running" || q.dataUpdatedAt <= e.at) return;
+      if (e.finishedAt && !(Date.parse(last.finishedAt) > Date.parse(e.finishedAt))) return;
+      newer.set(e.app, { app: e.app, status: statusOf(q.data!), at: Date.now(), finishedAt: last.finishedAt });
+    });
+    if (newer.size === 0) return;
+    setEnded((prev) => prev.map((e) => newer.get(e.app) ?? e));
+    qc.invalidateQueries({ queryKey: appsKey });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- latestKey stands for latest and held
+  }, [latestKey]);
 
   // Successes clear themselves.
   useEffect(() => {
@@ -65,12 +114,12 @@ export default function DeployTray() {
     return () => clearTimeout(t);
   }, [ended]);
 
-  if (live.length === 0 && ended.length === 0) return null;
+  if (shown.length === 0 && ended.length === 0) return null;
   const sinceFetch = Math.max(0, now - dataUpdatedAt);
   const failed = ended.filter((e) => e.status === "failed").length;
   const title =
-    live.length > 0
-      ? `Deploying ${live.length === 1 ? live[0].app : `${live.length} apps`}`
+    shown.length > 0
+      ? `Deploying ${shown.length === 1 ? shown[0].app : `${shown.length} apps`}`
       : failed > 0
         ? `${failed === 1 ? "A deploy" : `${failed} deploys`} failed`
         : "Deployed";
@@ -78,25 +127,36 @@ export default function DeployTray() {
   return (
     <aside
       aria-label="Deploys"
-      className="fixed bottom-4 left-4 z-30 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-veil-edge bg-fog-900 text-xs shadow-2xl shadow-black/40 lg:left-[calc(218px+1rem)]"
+      // Beside the sidebar at whatever width it has just now: a sheet on a
+      // phone (so the tray keeps to the screen's edge), a rail when folded.
+      // Collapsed, the tray is only as wide as its title.
+      style={{ left: isMobile ? "1rem" : `calc(var(${sidebar === "expanded" ? "--sidebar-width" : "--sidebar-width-icon"}) + 1rem)` }}
+      className={`fixed bottom-4 z-30 max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border border-veil-edge bg-fog-900 text-xs shadow-2xl shadow-black/40 transition-[left] duration-200 ease-linear motion-reduce:transition-none ${open ? "w-80" : "w-auto sm:max-w-80"}`}
     >
-      <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
-        {live.length > 0 && <Spinner />}
+      <div className={`flex items-center gap-2 px-3 py-2 ${open ? "border-b border-hair" : ""}`}>
+        {shown.length > 0 && <Spinner />}
         <span className="min-w-0 flex-1 truncate font-medium text-ink" aria-live="polite">{title}</span>
         <Hint text={open ? "Collapse" : "Expand"}>
           <button onClick={() => setOpen((o) => !o)} className="text-ink-muted hover:text-ink" aria-label={open ? "Collapse" : "Expand"} aria-expanded={open}>
             {open ? "▾" : "▸"}
           </button>
         </Hint>
-        {live.length === 0 && (
-          <Hint text="Clear">
-            <button onClick={() => setEnded([])} className="text-ink-muted hover:text-ink" aria-label="Clear finished deploys">✕</button>
-          </Hint>
-        )}
+        <Hint text={shown.length > 0 ? "Hide until the next deploy" : "Clear"}>
+          <button
+            onClick={() => {
+              setClosedDeploys(new Set(live.map((d) => d.app)));
+              setEnded([]);
+            }}
+            className="text-ink-muted hover:text-ink"
+            aria-label={shown.length > 0 ? "Hide these deploys" : "Clear finished deploys"}
+          >
+            ✕
+          </button>
+        </Hint>
       </div>
       {open && (
         <ul className="max-h-72 divide-y divide-divider/60 overflow-y-auto">
-          {live.map((d) => {
+          {shown.map((d) => {
             const p = progress(d.elapsedMs, d.typicalMs, sinceFetch);
             return (
               <li key={d.app} className="px-3 py-2">

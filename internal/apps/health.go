@@ -197,6 +197,12 @@ func (e *Engine) pruneAppState(list []store.App) {
 		}
 		return true
 	})
+	e.stoppedAt.Range(func(k, _ any) bool {
+		if dead(k) {
+			e.stoppedAt.Delete(k)
+		}
+		return true
+	})
 	e.liveDeploys.Range(func(k, v any) bool {
 		// Never drop one that is mid-operation: the app row can disappear
 		// while a delete is still running, and CurrentDeploy is what the UI

@@ -1,21 +1,21 @@
 ---
 name: release
-description: Publish the current fog release to the public GitHub repo (fogapp/fog) as a single commit, without the private git history, plus the matching GitHub release of its signed files. Run after /ship.
+description: Publish the current fog release to the public GitHub repo (fogapp/fog) as a single commit, without the private git history, plus the matching GitHub release of its signed files. Run after /deploy.
 disable-model-invocation: true
 ---
 
 # Release: publish to public GitHub
 
-`/ship` cuts a release on gitea.lan. This publishes it to
+`/deploy` cuts a release on gitea.lan. This publishes it to
 `github.com/fogapp/fog` in two parts:
 
 1. the release's tree as one `Sync to vX.Y.Z` commit — private commits,
    subjects and tags stay private;
 2. the GitHub release `vX.Y.Z`, tagged at that commit, carrying the signed
-   files `/ship` left in `bin/release/` (binaries and their `.zst` twins,
+   files `/deploy` left in `bin/release/` (binaries and their `.zst` twins,
    `latest.json` and its `.sig`, `install.sh`, `flash.sh`, `fogd.service`,
-   `fogd.socket`, `fogd-rollback`, the installer image
-   `fog-installer-x86_64.img`, `SHA256SUMS`). This is what strangers install from and what their
+   `fogd.socket`, `fogd-rollback`, `SHA256SUMS`) plus the USB installer
+   image `fog-installer-x86_64.img`, which only the GitHub release carries. This is what strangers install from and what their
    servers update from: `https://github.com/fogapp/fog` is the public
    default source, and it reads `releases/latest/download/latest.json`.
 
@@ -26,10 +26,10 @@ history, and that can't be taken back.
 
 ## 0. Preconditions
 
-- `/ship` ran for this version **on this machine**, so `bin/release/` holds
+- `/deploy` ran for this version **on this machine**, so `bin/release/` holds
   its signed files. The script checks the version, the signature against the
   pinned key, that the manifest is the relative one, and `SHA256SUMS`; if any
-  check fails, rebuild with `./scripts/release.sh vX.Y.Z` (what `/ship`
+  check fails, rebuild with `./scripts/release.sh vX.Y.Z` (what `/deploy`
   runs) — never edit `bin/release/` by hand.
 - This clone names the public identity the sync commit is made under —
   never the owner's personal git identity:
@@ -75,7 +75,7 @@ history, and that can't be taken back.
 This changes nothing on GitHub. It also runs the GitHub release check
 (`bin/release/` and `gh`). If it stops, report why and don't work around it:
 
-- **Not released:** run `/ship` first, or ask the user.
+- **Not released:** run `/deploy` first, or ask the user.
 - **Dirty tree or main differs from origin:** tell the user; don't commit or
   push to fix it unasked.
 - **`public/main` has commits this script didn't make:** someone changed the
@@ -119,7 +119,10 @@ and say which you accepted.
 ```
 
 Invoking `/release` is the user's go-ahead for this step, as long as step 2
-was clean. It pushes the sync commit, then creates the GitHub release at that
+was clean. It first builds the USB installer image, runs its QEMU gate and
+adds it to `bin/release/`'s signed manifest (`scripts/release-image`):
+Docker must be running and `qemu-system-x86_64` installed, and it takes
+~30 minutes, so run it in the background with a long timeout. Then it pushes the sync commit, then creates the GitHub release at that
 commit — or, if the release already exists, replaces its assets in place
 (`--clobber`), never a second release. If the commit went out but the release
 step failed, fix the cause and run the same command again: it skips the push

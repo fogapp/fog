@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/build"
@@ -48,6 +49,10 @@ type Engine struct {
 	Builder *build.Builder
 	PG      *pg.Manager
 	Log     *slog.Logger
+	// LanSegment answers the household LAN as this machine sits on it, for
+	// an app that asks for a place there (lanaccess.go). Nil reads the
+	// machine's own routes.
+	LanSegment func() (LanSegment, error)
 	// DevPermissiveProbe relaxes swap health checks on dev machines where
 	// container IPs aren't host-routable (Docker Desktop on macOS).
 	DevPermissiveProbe bool
@@ -61,6 +66,14 @@ type Engine struct {
 	// created, revised, or deleted — not on a deploy — once the app lock is
 	// released, so the wiring that follows it can revise other apps.
 	OnSpecChanged func(ctx context.Context, name string)
+	// SyncSignals is called at the end of each deploy of app, after its
+	// repo's declaration is recorded: was is what the repo declared before
+	// this deploy and now what it declares, either nil for none. It tells
+	// the providers app is connected to which signals app sends them
+	// (wired to integrations.Service.SyncSignals), and answers one line
+	// for each provider that could not be told, for the deploy's log. It
+	// never fails the deploy.
+	SyncSignals func(ctx context.Context, app *store.App, spec *AppSpec, was, now *Declared) []string
 	// RemoveBackups deletes an app's snapshot files on delete-with-data
 	// (wired to the backup manager; the layout is its concern, not ours).
 	RemoveBackups func(appName string) error
@@ -114,6 +127,17 @@ type Engine struct {
 	// waiting: app name -> why it waits, stopped, for its storage to mount
 	// (rerender.go).
 	waiting sync.Map
+	// bootPassDone is when ReapplyRules finished (unix nanoseconds; 0
+	// before): a container that exits after it didn't go down with the
+	// host (superviseExits).
+	bootPassDone atomic.Int64
+	// stoppedAt: app name -> when fog last stopped its containers while
+	// leaving it to run (unix nanoseconds; NoteStopped). A container that
+	// exited by then was stopped on purpose, and stays down until fog
+	// starts it (superviseExits).
+	stoppedAt sync.Map
+	// supervised: container ID -> exitState, fogd's restarts of it.
+	supervised sync.Map
 	// grandfatherMu runs the one-time upgrade passes once, first.
 	grandfatherMu sync.Mutex
 	// bringUpSeam stands in for bringUp in tests that exercise which apps
@@ -203,6 +227,17 @@ func (e *Engine) tryLock(name string) (func(), bool) {
 		mu.Unlock()
 		e.forgetContainers()
 	}, true
+}
+
+// NoteStopped records that fog has just stopped app's containers on
+// purpose while its desired state still says running — parked, powering
+// off, mid-restore — so the exit supervisor leaves them down. Call it once
+// the stop has finished.
+func (e *Engine) NoteStopped(name string) {
+	if e == nil {
+		return
+	}
+	e.stoppedAt.Store(name, time.Now().UnixNano())
 }
 
 // WithLock runs fn holding the app's mutex — the same exclusion a deploy

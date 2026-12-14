@@ -1,10 +1,10 @@
 ---
-name: ship
+name: deploy
 description: Commit the working tree to main, push, and cut the next patch release of fog via scripts/release.sh. Use when the user says "ship", "release", "cut a release", or "commit and release".
 argument-hint: "[commit subject] [--minor | vX.Y.Z]"
 ---
 
-# Ship: commit → push → patch release
+# Deploy: commit → push → patch release
 
 Every fog release is the same four moves. Do them in order; each step's
 check is what makes the next one safe.
@@ -92,8 +92,7 @@ version if they gave one. Confirm the tag does not already exist
 ```
 
 Run it with a long timeout (it builds the frontend with `npm ci`, cross-compiles
-the binaries, builds and QEMU-gates the installer image, and uploads to
-gitea.lan — allow 30 minutes; run in the
+the binaries, and uploads to gitea.lan — allow 15 minutes; run in the
 background if the harness's foreground limit is shorter). It:
 
 1. refuses to start unless the tree is fully clean (untracked files too —
@@ -135,13 +134,15 @@ curl -fsS http://gitea.lan/api/v1/repos/matthew/fog/releases/tags/vX.Y.Z \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r["name"], [a["name"] for a in r["assets"]])'
 ```
 
-Expect thirteen assets: `fogd-linux-amd64`, `fogd-linux-arm64`, each with its
-`.zst` twin (four), `fogd.service`, `fogd.socket`, `fogd-rollback`,
-`install.sh`, `flash.sh`, `latest.json`, `latest.json.sig`, `SHA256SUMS`
-and `download.html`; the installer image itself goes to the package
-registry, not the release. Every release builds the image and runs its QEMU gate, so
-release.sh needs Docker running and `qemu-system-x86_64` (brew install qemu);
-allow ~30 minutes. Only `FOG_RELEASE_IMAGE=0` leaves the image out, and only
+Expect sixteen assets: `fogd-linux-amd64`, `fogd-linux-arm64`, each with its
+`.zst` twin (four), the command line as `fog-linux-amd64`, `fog-linux-arm64`,
+`fog-darwin-arm64` and `fog-darwin-amd64`, `fogd.service`, `fogd.socket`, `fogd-rollback`,
+`install.sh`, `flash.sh`, `latest.json`, `latest.json.sig` and `SHA256SUMS`.
+The USB installer image is not built here: only the public GitHub release
+carries it, and `/release` builds and QEMU-gates it then
+(`scripts/release-image`). `FOG_RELEASE_IMAGE=1` builds it into a Gitea
+release too (Docker and `qemu-system-x86_64` needed, ~30 more minutes; the
+image goes to the package registry, plus a `download.html` asset), only
 when the user asks for that. `release/latest.json.sig`
 must be in the manifest commit too: a server refuses a manifest without its
 signature. fog.lan picks the release up on its next self-update poll;

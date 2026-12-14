@@ -10,6 +10,7 @@ backend:
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/$(BINARY) ./cmd/fogd
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-setup ./cmd/fog-setup
 	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-locker ./cmd/fog-locker
+	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog ./cmd/fog
 
 frontend:
 	cd frontend && npm ci
@@ -24,6 +25,11 @@ build-linux: frontend
 	# The locker reader: runs anywhere, reads a bucket back without a fog.
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-locker-linux-amd64 ./cmd/fog-locker
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-locker-darwin-arm64 ./cmd/fog-locker
+	# The command line: drives a fog over /admin/v1 from any machine.
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-linux-amd64 ./cmd/fog
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-linux-arm64 ./cmd/fog
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-darwin-arm64 ./cmd/fog
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' -o bin/fog-darwin-amd64 ./cmd/fog
 
 dev-backend:
 	FOG_DATA_DIR=./.devdata FOG_DEV=1 go run ./cmd/fogd

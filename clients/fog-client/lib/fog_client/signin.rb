@@ -88,9 +88,16 @@ module FogClient
     # fog_session_exp), and never later than SESSION_CAP — VISITOR_CAP for a
     # visitor — after the sign-in, whatever the provider says or doesn't.
     # expires_at is the same as a Time.
+    #
+    # picture is the person's profile picture (fog:docs/signin-contract.md
+    # "Profile"): an https URL the app's pages may draw as an <img> — in its
+    # sidebar, beside what they write — or nil when they have none. It is
+    # fog's, and stays the same when the person changes their picture, so an
+    # app stores it on the account at each sign-in and never copies the
+    # image.
     Identity = Struct.new(:issuer, :subject, :handle, :name, :email, :email_verified, :roles,
                           :acr, :amr, :sid, :auth_time, :home, :visitor, :id_token, :session_exp,
-                          :previous_subjects, keyword_init: true) do
+                          :previous_subjects, :picture, keyword_init: true) do
       def role = Array(roles).first
       def visitor? = visitor == true
       # The subs this person had under the same issuer before their fog
@@ -110,6 +117,18 @@ module FogClient
       cap = now + (claims["fog_visitor"] == true ? VISITOR_CAP : SESSION_CAP)
       stated = claims["fog_session_exp"]
       stated.is_a?(Integer) ? [stated, cap].min : cap
+    end
+
+    # picture is a picture claim an app may put in an <img src>: an https
+    # URL with a host and no credentials, else nil — never javascript:,
+    # data: or a relative path a provider slipped in.
+    def self.picture(value)
+      return nil unless value.is_a?(String) && value.length <= 2048 && !value.match?(/[\s\\]/)
+
+      uri = URI.parse(value)
+      uri.is_a?(URI::HTTPS) && !uri.host.to_s.empty? && uri.userinfo.nil? ? value : nil
+    rescue URI::InvalidURIError
+      nil
     end
 
     # previous_subjects is Identity#previous_subjects for verified claims:
@@ -407,7 +426,8 @@ module FogClient
                      acr: c["acr"], amr: Array(c["amr"]), sid: c["sid"],
                      auth_time: c["auth_time"].is_a?(Integer) ? Time.at(c["auth_time"]) : nil, home: c["fog_home"],
                      visitor: c["fog_visitor"] == true, id_token: raw, session_exp: Signin.session_exp(c, now),
-                     previous_subjects: Signin.previous_subjects(c))
+                     previous_subjects: Signin.previous_subjects(c),
+                     picture: c["fog_visitor"] == true ? nil : Signin.picture(c["picture"]))
       end
 
       # end_session_url signs the person out of the provider too, returning

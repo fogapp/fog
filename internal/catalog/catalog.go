@@ -118,6 +118,10 @@ type Entry struct {
 	// per host from Preflight, so the store, the install pane, and the
 	// server's refusal all say the same thing.
 	Blocker string `json:"blocker,omitempty"`
+	// NeedsDomain is whether nobody could sign in to the app on a fog without
+	// a domain. A catalog says it in packs.yaml, not here, where an older fog
+	// would refuse the entry for a key it doesn't know.
+	NeedsDomain bool `json:"needsDomain,omitempty"`
 	// Catalog is the name of the catalog the entry came from, and Trusted
 	// whether that is one of fog's own (DefaultRemotes). An entry from any
 	// other catalog installs held for review. Neither is the catalog's to
@@ -152,10 +156,14 @@ func cpuLevel(tag string) int {
 	return 0
 }
 
-// Preflight checks the entry's requirements against the host and returns
+// Preflight checks the entry's requirements against the host, and whether
+// this fog has the domain it may need, and returns
 // the reason it can't be installed here, or "" when it can. Silence when
 // the host is unreadable: a check that can't run doesn't get to refuse.
-func (e Entry) Preflight(host hostcpu.Info) string {
+func (e Entry) Preflight(host hostcpu.Info, domain bool) string {
+	if e.NeedsDomain && !domain {
+		return e.Title + " needs a domain to sign you in. Add one under Settings › Network, then install it."
+	}
 	if e.Requires == nil {
 		return ""
 	}
@@ -195,7 +203,9 @@ func PreflightSpec(entries []Entry, spec apps.AppSpec, host hostcpu.Info) string
 	if spec.Source.Type != "image" || spec.Source.Image == "" {
 		return e.fogTooOld()
 	}
-	return e.Preflight(host)
+	// What it needs of a domain is for the store to say before an install: a
+	// spec someone wrote, or a restore, may well come first.
+	return e.Preflight(host, true)
 }
 
 // sameImage compares repositories, ignoring the tag: a pinned BookOrbit is

@@ -36,6 +36,11 @@ const BUSY: Record<string, string> = {
   deploy: "Redeploying…",
 };
 
+// When each app's page last asked about updates on being opened, so going
+// back and forth between pages doesn't ask its source over and over.
+const autoChecked = new Map<string, number>();
+const AUTO_CHECK_EVERY_MS = 60_000;
+
 export function useAppActions({ name, status, statusKnown, deploying, onAction, awaitDeploy }: {
   name: string;
   status?: AppStatus;
@@ -83,19 +88,40 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
   // The check asks about this app and reports what came back. It waits for
   // the refreshed status too, so the verdict and the update pill can never
   // disagree — a 200 alone isn't grounds for saying "up to date".
+  //
+  // Opening the page asks too (below), quietly: nobody asked, so it clears
+  // no error and reports only an answer — an update, or none. That it
+  // couldn't ask (offline, a deploy running, a failure) is said to someone
+  // who pressed the button, not to someone who opened a page.
   const check = useMutation({
-    mutationFn: () => post<UpdateCheckResponse>(`/api/updates/check?app=${encodeURIComponent(name)}`),
-    onMutate: err.clear,
-    onSuccess: async (res) => {
+    mutationFn: (v: { app: string; quiet: boolean }) =>
+      post<UpdateCheckResponse>(`/api/updates/check?app=${encodeURIComponent(v.app)}`),
+    onMutate: (v) => {
+      if (!v.quiet) err.clear();
+    },
+    onSuccess: async (res, v) => {
       await onAction();
       const r = res.results[0];
-      setVerdict({ app: name, available: !!r?.updateAvailable, verdict: appCheckVerdict(r) });
+      const answered = !!r && !r.deploying && !r.offline && !r.error && (r.updateAvailable || r.comparable);
+      if (v.quiet && !answered) return;
+      setVerdict({ app: v.app, available: !!r?.updateAvailable, verdict: appCheckVerdict(r) });
     },
-    onError: (e) => {
+    onError: (e, v) => {
+      if (v.quiet) return;
       setVerdict(null);
       err.set(errorText(e, "Update check failed"));
     },
   });
+  // Opening an app's page checks it for updates, so what the page says of
+  // its version is current without a press of "Check now". Once per visit,
+  // and not again within a minute of the last time this app was asked about.
+  const { mutate: runCheck } = check;
+  useEffect(() => {
+    const last = autoChecked.get(name);
+    if (last && Date.now() - last < AUTO_CHECK_EVERY_MS) return;
+    autoChecked.set(name, Date.now());
+    runCheck({ app: name, quiet: true });
+  }, [name, runCheck]);
   // A delete that keeps the data stops when the app can't confirm revoking
   // what it gave paired households through Connect (409
   // connect_revoke_failed): those credentials live in its data. The
@@ -164,7 +190,7 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
     ? BUSY[action.variables!] ?? "Working…"
     : versionOp === "rollback" ? "Rolling back…"
     : versionOp === "update" ? "Updating…"
-    : check.isPending ? "Checking for updates…" : deploying ? "Deploying…" : "";
+    : check.isPending && !check.variables?.quiet ? "Checking for updates…" : deploying ? "Deploying…" : "";
 
   return {
     act: (a: "start" | "stop" | "restart" | "deploy") => action.mutate(a),
@@ -175,7 +201,7 @@ export function useAppActions({ name, status, statusKnown, deploying, onAction, 
     update,
     rollback,
     updating,
-    check: () => check.mutate(),
+    check: () => check.mutate({ app: name, quiet: false }),
     checking: check.isPending,
     verdict: check.isPending || !verdict || verdict.app !== name
       || (statusKnown && !!status?.updateAvailable !== verdict.available)
@@ -402,15 +428,19 @@ export function MoreMenu({ name, actions, onClose, onUninstall }: {
 // back to. When it does, the operator can leave it out of this one run: the
 // escape hatch for a snapshot that is itself what fails or hangs. The spec
 // is untouched, so the next update snapshots again.
-export function UpdateModal({ name, detail, status, onClose, onUpdate }: {
+export function UpdateModal({ name, detail, status, initialSkip = false, onClose, onUpdate }: {
   name: string;
   detail: AppDetailT;
   status?: AppStatus;
+  // Shift held on the button that opened this: start with the skip ticked.
+  initialSkip?: boolean;
   onClose: () => void;
   onUpdate: (skipSnapshot: boolean) => void;
 }) {
-  const [skip, setSkip] = useState(false);
   const configured = useSnapshotsBeforeUpdate(detail.spec);
+  const [wantSkip, setSkip] = useState(initialSkip);
+  // Only a snapshot that would have been taken can be skipped.
+  const skip = configured && wantSkip;
   const snapshot = configured && !skip;
   const isGit = detail.spec.source.type === "git";
   const to = status?.updateTo ? status.updateTo.slice(0, 12) : "";

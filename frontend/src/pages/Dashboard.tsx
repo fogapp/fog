@@ -13,6 +13,9 @@ import { paths } from "../lib/paths";
 import { appOpenURL, useNamesDown } from "../lib/connectivity";
 import { Hint } from "@/fog-ui/fog/hint";
 import { DataTable, type Column } from "@/fog-ui/fog/data-table";
+import { layoutApps, orderedSections, topEntries, useArrangement } from "../lib/arrangement";
+import { useStarredApps } from "../lib/useStarredApps";
+import { StateDot } from "../components/StateBadge";
 
 // Home is the host and every app. What needs a human — errors, issues,
 // notices, a fog release — is the bell's job in the header, and saying it
@@ -31,6 +34,13 @@ export default function Dashboard() {
   );
 }
 
+// The apps are laid out as the person arranged their sidebar
+// (lib/arrangement.ts): the Apps list, then each folder in view under its
+// own heading, in the sidebar's order. An app another depends on has no
+// row of its own unless they added it — it rides on the row of the app
+// that needs it, as a link with its state — and what is left out
+// altogether is counted at the foot, with the way to change that.
+//
 // Apps as a control surface, not a gallery: every row can be started, stopped,
 // updated, or backed up right here — the app page is for digging in, and a
 // click on the row goes there.
@@ -83,6 +93,14 @@ function AppsTable() {
   });
 
   const phase = phaseOf(apps, data?.length);
+  const arrangement = useArrangement();
+  const starred = useStarredApps();
+  const layout = layoutApps(data ?? [], arrangement, starred);
+  // The folders in the sidebar's order. The Apps table leads whatever its
+  // place there: it carries the page's heading and the way to add an app.
+  const sections = orderedSections(layout, topEntries(data ?? [], arrangement, { shell: [], maintenance: false }))
+    .filter((sec) => sec.apps.length > 0);
+  const byName = new Map((data ?? []).map((a) => [a.name, a]));
 
   const columns: Column<AppStatus>[] = [
     {
@@ -113,6 +131,23 @@ function AppsTable() {
               restore staged
             </span>
           )}
+          {/* What it runs on. Each has a row of its own only for someone
+              who asked to see dependencies; here is where it is found. */}
+          {(a.dependencies ?? []).map((d) => {
+            const dep = byName.get(d);
+            return (
+              <Link
+                key={d}
+                to={paths.app(d)}
+                data-row-click="ignore"
+                title={`${a.name} depends on ${d}`}
+                className="ml-2 inline-flex items-center gap-1.5 rounded-full border border-veil-edge px-1.5 py-px align-middle text-[11px] text-ink-muted hover:text-ink"
+              >
+                {dep && <StateDot app={dep} />}
+                {d}
+              </Link>
+            );
+          })}
         </>
       ),
     },
@@ -266,15 +301,36 @@ function AppsTable() {
           <p className="mt-1 text-sm text-ink-muted">Add your first app — a container image is all you need.</p>
         </div>
       ) : (
-        <DataTable
-          caption="Apps"
-          columns={columns}
-          rows={data ?? []}
-          rowKey={(a) => a.name}
-          onRowClick={(a) => navigate(paths.app(a.name))}
-          inset={false}
-          tableClassName="text-cell"
-        />
+        <>
+          {layout.main.length > 0 && (
+            <DataTable
+              caption="Apps"
+              columns={columns}
+              rows={layout.main}
+              rowKey={(a) => a.name}
+              onRowClick={(a) => navigate(paths.app(a.name))}
+              inset={false}
+              tableClassName="text-cell"
+            />
+          )}
+          {sections.map((sec) => (
+            <section key={sec.folder} aria-label={sec.folder} className={layout.main.length > 0 ? "mt-8" : ""}>
+              <h2 className={`m-0 pb-3 ${GUTTER_L} ${GUTTER_R}`}>
+                <SectionHead title={sec.folder} right={<span className="text-xs text-ink-muted">{sec.apps.length}</span>} />
+              </h2>
+              <DataTable
+                caption={sec.folder}
+                columns={columns}
+                rows={sec.apps}
+                rowKey={(a) => a.name}
+                onRowClick={(a) => navigate(paths.app(a.name))}
+                inset={false}
+                tableClassName="text-cell"
+              />
+            </section>
+          ))}
+          {layout.hidden.length > 0 && <HiddenNote hidden={layout.hidden} />}
+        </>
       )}
 
       {apps.isError && data && (
@@ -283,6 +339,22 @@ function AppsTable() {
         </div>
       )}
     </div>
+  );
+}
+
+// What is installed and not listed, so a short Home never reads as a short
+// server: how many, and where that is decided.
+function HiddenNote({ hidden }: { hidden: AppStatus[] }) {
+  const one = hidden.length === 1;
+  return (
+    <p className={`pt-4 text-hint text-ink-muted ${GUTTER_L} ${GUTTER_R}`}>
+      {hidden.length} more {one ? "app is" : "apps are"} installed and not listed here: {one ? "it is" : "they are"} out
+      of your sidebar, or {one ? "serves" : "serve"} another app. Search finds {one ? "it" : "them"}, and{" "}
+      <Link to={paths.settings("preferences/sidebar")} className="underline hover:text-ink">
+        Sidebar
+      </Link>{" "}
+      in Settings is where to put {one ? "it" : "them"} back.
+    </p>
   );
 }
 

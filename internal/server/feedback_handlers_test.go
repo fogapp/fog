@@ -288,9 +288,15 @@ func TestFeedbackResolutionReachesOrigin(t *testing.T) {
 	}
 	do(t, p.aH, "POST", fmt.Sprintf("/api/feedback/%d/status", onA.ID), `{"status":"open"}`, withCookie(p.aCookie))
 	do(t, p.aH, "POST", fmt.Sprintf("/api/feedback/%d/status", onA.ID), `{"status":"closed"}`, withCookie(p.aCookie))
+	// The push follows the row's commit, so wait for both before counting.
+	pushCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(pushes)
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if v := readB(); v.Status == "closed" && v.StatusBy == p.aPeerOnB.DisplayName() {
+		if v := readB(); v.Status == "closed" && v.StatusBy == p.aPeerOnB.DisplayName() && pushCount() >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -308,7 +314,7 @@ func TestFeedbackResolutionReachesOrigin(t *testing.T) {
 	do(t, p.aH, "POST", fmt.Sprintf("/api/feedback/%d/status", onA.ID), `{"status":"open"}`, withCookie(p.aCookie))
 	deadline = time.Now().Add(5 * time.Second)
 	for {
-		if v := readB(); v.Status == "open" && v.StatusBy == p.aPeerOnB.DisplayName() && v.ClosedAt == "" {
+		if v := readB(); v.Status == "open" && v.StatusBy == p.aPeerOnB.DisplayName() && v.ClosedAt == "" && pushCount() >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {

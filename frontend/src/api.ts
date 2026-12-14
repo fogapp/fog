@@ -70,6 +70,9 @@ export const post = <T,>(path: string, body?: unknown) =>
   request<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
 export const put = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: "PUT", body: JSON.stringify(body) });
+// A raw upload: the body is the file itself (a profile picture).
+export const putBlob = <T,>(path: string, body: Blob) =>
+  request<T>(path, { method: "PUT", body, headers: { "Content-Type": body.type || "application/octet-stream" } });
 // Multipart upload (backup artifacts): request leaves the Content-Type to
 // the browser, which sets the multipart boundary itself.
 export const postForm = <T,>(path: string, form: FormData) =>
@@ -249,6 +252,9 @@ export interface AppDetail {
   // Imported and not yet reviewed: no deploy touches it until the operator
   // confirms its review (pages/app/ImportReview.tsx).
   reviewPending?: boolean;
+  // A manifest was applied to it from outside, with the fog command or
+  // another client of /admin/v1: by which token, and when.
+  declared?: { by: string; at: string };
 }
 
 // GET /api/capacity: the machine, the apps on it, and how each catalog

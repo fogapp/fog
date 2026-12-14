@@ -154,3 +154,23 @@ func TestSecurityHeadersForwardsHijackAndFlush(t *testing.T) {
 		t.Error("Hijack not forwarded")
 	}
 }
+
+// A page framed by another origin names it in frame-ancestors, and gets no
+// X-Frame-Options that would contradict it.
+func TestFramingByNamedOrigins(t *testing.T) {
+	for policy, want := range map[string]string{
+		"default-src 'none'; frame-ancestors 'none'":                   "DENY",
+		"default-src 'none'; frame-ancestors 'self'":                   "SAMEORIGIN",
+		"default-src 'none'; frame-ancestors https://stream.home.test": "",
+	} {
+		h := http.Header{}
+		h.Set("Content-Security-Policy", policy)
+		finishFraming(h)
+		if got := h.Get("X-Frame-Options"); got != want {
+			t.Errorf("%q: X-Frame-Options %q, want %q", policy, got, want)
+		}
+		if len(h.Values("Content-Security-Policy")) != 1 {
+			t.Errorf("%q: a second policy was added: %v", policy, h.Values("Content-Security-Policy"))
+		}
+	}
+}

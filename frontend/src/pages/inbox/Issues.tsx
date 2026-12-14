@@ -31,6 +31,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   runtime: "Runtime",
   host: "Fog host",
   app: "Reported by an app",
+  docs: "A manual",
 };
 
 const SEVERITY_RANK: Record<string, number> = { critical: 0, warning: 1, info: 2 };
@@ -288,6 +289,21 @@ export default function Issues({ archive }: { archive?: boolean }) {
                     </a>
                   </>
                 )}
+              </p>
+            )}
+
+            {current.explained && (
+              <p className="mt-3 text-hint text-ink-muted">
+                <span className="font-mono text-xs">{current.explained.code}</span>: {current.explained.title}.{" "}
+                <Link to={current.explained.url} className="font-medium text-accent underline underline-offset-2">
+                  What this means
+                </Link>
+              </p>
+            )}
+
+            {current.kind === "docs-report" && (
+              <p className="mt-3 text-hint text-ink-muted">
+                Someone said a page of {current.appName ? `${current.appName}'s` : "fog's"} manual is wrong; the words are theirs.
               </p>
             )}
 

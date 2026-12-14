@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -445,6 +446,28 @@ func (s *Store) ListDeploySummaries(appID int64, limit, tailBytes int) ([]Deploy
 		WHERE d.app_id = ? ORDER BY d.id DESC LIMIT ?`, tailBytes, tailBytes, appID, limit)
 }
 
+// LastFinishedDeploys maps each app to the id of its newest deploy that has
+// finished, succeeded or failed. A reader that follows deploys from outside
+// (Glass's markers) asks for the history only when this moves: the config
+// revision does not, since an update or a rollback deploys the revision
+// already current. One still running is left out, so it is not taken as
+// seen before it has an outcome.
+func (s *Store) LastFinishedDeploys() (map[int64]int64, error) {
+	out := map[int64]int64{}
+	err := queryEach(s.rdb, func(sc scanner) error {
+		var appID, id int64
+		if err := sc.Scan(&appID, &id); err != nil {
+			return err
+		}
+		out[appID] = id
+		return nil
+	}, `SELECT app_id, MAX(id) FROM deploys WHERE status != 'running' GROUP BY app_id`)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SucceededDeployIDs lists the app's most recent succeeded deploys that
 // still have their log, newest first.
 func (s *Store) SucceededDeployIDs(appID int64, limit int) ([]int64, error) {
@@ -504,39 +527,64 @@ func (s *Store) ListFailedDeploys(appID int64, since string, limit, tailBytes in
 		ORDER BY d.id DESC LIMIT ?`, tailBytes, tailBytes, appID, since, limit)
 }
 
+// MarkDeployNewVersion records that the deploy is building a version other
+// than the one the app runs, which DeployTiming compares it by.
+func (s *Store) MarkDeployNewVersion(deployID int64) error {
+	_, err := s.db.Exec(`UPDATE deploys SET new_version = 1 WHERE id = ?`, deployID)
+	return err
+}
+
 // DeployTiming is what the shell's deploy tray estimates progress from: when
 // the app's running deploy began ("" while none has — an update's snapshot
-// and pull come before its deploy row), and how long its recent successful
-// deploys took, the median of the last five (0 before the first).
+// and pull come before its deploy row), and how long a deploy like it
+// usually takes (0 before the first).
+//
+// "Like it" is whether it builds a new version: a rebuild of the running
+// commit answers from the build cache and a new commit does not, so each is
+// measured against its own kind — the last five that succeeded — and against
+// every kind only until there is one of its own. Usual is the slowest of
+// those, not their middle: half of all deploys outlast a median, the tray
+// says "longer than usual" of each one that does, and a deploy done sooner
+// than it was said to be is the better way to be wrong.
 func (s *Store) DeployTiming(appID int64) (startedAt string, typical time.Duration, err error) {
+	type running struct {
+		started    string
+		newVersion bool
+	}
+	run, err := queryOne(s.rdb, func(sc scanner) (running, error) {
+		var r running
+		err := sc.Scan(&r.started, &r.newVersion)
+		return r, err
+	}, `SELECT started_at, new_version FROM deploys
+		WHERE app_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1`, appID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", 0, err
+	}
 	type span struct{ started, finished string }
-	rows, err := queryAll(s.rdb, func(sc scanner) (span, error) {
+	scan := func(sc scanner) (span, error) {
 		var sp span
 		err := sc.Scan(&sp.started, &sp.finished)
 		return sp, err
-	}, `SELECT started_at, COALESCE(finished_at, '') FROM deploys
-		WHERE app_id = ? AND status IN ('running', 'succeeded') ORDER BY id DESC LIMIT 6`, appID)
+	}
+	rows, err := queryAll(s.rdb, scan, `SELECT started_at, COALESCE(finished_at, '') FROM deploys
+		WHERE app_id = ? AND status = 'succeeded' AND new_version = ? ORDER BY id DESC LIMIT 5`, appID, run.newVersion)
+	if err == nil && len(rows) == 0 {
+		rows, err = queryAll(s.rdb, scan, `SELECT started_at, COALESCE(finished_at, '') FROM deploys
+			WHERE app_id = ? AND status = 'succeeded' ORDER BY id DESC LIMIT 5`, appID)
+	}
 	if err != nil {
 		return "", 0, err
 	}
 	var took []time.Duration
-	for i, sp := range rows {
-		if i == 0 && sp.finished == "" {
-			startedAt = sp.started
-			continue
-		}
+	for _, sp := range rows {
 		a, aerr := time.Parse(time.RFC3339, sp.started)
 		b, berr := time.Parse(time.RFC3339, sp.finished)
 		if aerr == nil && berr == nil && b.After(a) {
 			took = append(took, b.Sub(a))
 		}
 	}
-	if len(took) > 5 {
-		took = took[:5]
-	}
 	if len(took) > 0 {
-		slices.Sort(took)
-		typical = took[len(took)/2]
+		typical = slices.Max(took)
 	}
-	return startedAt, typical, nil
+	return run.started, typical, nil
 }

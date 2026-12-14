@@ -131,7 +131,9 @@ GET /app/v1/search/{app}?q=…       relays to GET /fog/search?q=…
 | `502` | The app isn't running, didn't answer in 4 seconds, answered anything else, or sent more than 256 KiB. |
 
 An app's `403` is a `502` here on purpose: a reader takes `403` to mean its own
-grant is gone. Redirects aren't followed. Only `q` reaches the app, and no
+grant is gone. A reader that hangs up before the app answers (newtab drops a
+search at the next keystroke) is recorded as `499`, not `502`: the app didn't
+fail. Redirects aren't followed. Only `q` reaches the app, and no
 response header but `ETag` comes back.
 
 The limit counts every `/app/v1` call by the reader. Polling is about every 15

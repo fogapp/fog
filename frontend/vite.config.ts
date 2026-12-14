@@ -30,6 +30,8 @@ export default defineConfig({
           });
         },
       },
+      // Profile pictures are served by fogd from its own origin.
+      "/avatar": { target: process.env.API_TARGET || "http://localhost:8080", changeOrigin: true },
     },
   },
 });

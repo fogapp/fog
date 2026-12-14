@@ -3,7 +3,9 @@ package build
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -122,4 +124,65 @@ func readDoc(dir, file string) (RepoDocContent, error) {
 		doc.Content = string(buf)
 	}
 	return doc, nil
+}
+
+// ManualFS is the app's manual (docs/docs-contract.md) in the checkout the
+// last deploy left: the directory its fog.yaml names. Every part of that
+// path has to be a real directory in the repo, not a symlink, so a manual
+// can only ever be read from inside the checkout.
+func (b *Builder) ManualFS(app string, d DocsManifest) (fs.FS, error) {
+	rel := strings.Trim(path.Clean("/"+strings.TrimSpace(d.ManualDir())), "/")
+	if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		return nil, ErrNoManual
+	}
+	dir := b.CheckoutDir(app)
+	for _, part := range strings.Split(rel, "/") {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return nil, ErrNoManual
+		}
+	}
+	return os.DirFS(dir), nil
+}
+
+// ErrNoManual is ManualFS's answer for a manual directory that isn't there,
+// or isn't a plain directory of the repo.
+var ErrNoManual = errors.New("no manual")
+
+// ReadRepoFile reads a file of the app's checkout by its path in the repo,
+// at most max bytes, for a document its fog.yaml names (an API document).
+// Like ManualFS, every part of the path has to be a real directory or
+// file of the repo, never a symlink.
+func (b *Builder) ReadRepoFile(app, rel string, max int64) ([]byte, error) {
+	rel = strings.Trim(path.Clean("/"+strings.TrimSpace(rel)), "/")
+	if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		return nil, ErrNoDoc
+	}
+	p := b.CheckoutDir(app)
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return nil, ErrNoDoc
+		}
+		last := i == len(parts)-1
+		if (last && !info.Mode().IsRegular()) || (!last && !info.IsDir()) {
+			return nil, ErrNoDoc
+		}
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, ErrNoDoc
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(buf)) > max {
+		return nil, ErrNoDoc
+	}
+	return buf, nil
 }

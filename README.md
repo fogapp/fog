@@ -6,7 +6,9 @@ own git-repo apps and third-party container apps alike.
 
 ## Principles
 
-1. **Everything through the UI** — Fog is the system of record for all app config.
+1. **Web UI first** — Fog is the system of record for all app config, and its web UI
+   reaches all of it. The same config can be kept as files and applied with the
+   [`fog` command](docs/admin-contract.md), for anyone who would sooner not click.
 2. **No hidden state** — Fog materializes plain compose files and a Caddyfile; stop
    Fog and everything keeps running.
 3. **One app model, many sources** — git-built and image-pulled apps are the same object.
@@ -20,7 +22,8 @@ own git-repo apps and third-party container apps alike.
   compose files, config revisions with rollback, live logs, a web terminal,
   health checks, push-to-deploy, blue-green swaps, worker processes, and
   update polling with manual, notify, or auto policies. Add an app from the
-  app store, a repo, or a compose file.
+  app store, a repo, or a compose file — or keep every app as a file in a
+  repository and [apply it from a terminal](docs/admin-contract.md).
 - **Network** — Caddy with wildcard TLS from one domain, a sign-in gate for any
   route, remote access by port forward, Cloudflare Tunnel, or Tailscale, and
   [sealed apps and LAN-only routes](docs/sealed-network.md).
@@ -98,6 +101,7 @@ make gen-types      # regenerate TypeScript types from the Go structs
 | `fog-setup` | The bootable installer's agent and wizard |
 | `fog-console` | Keeps the machine's own display useful |
 | `fog-locker` | Reads an offsite locker from any machine, without Fog |
+| `fog` | Drives a server from a terminal or a CI job, without the web UI |
 
 The `clients/` directory holds what apps use to integrate:
 [fog-client](clients/fog-client/README.md) (Ruby),
@@ -119,6 +123,8 @@ a problem — [SECURITY.md](SECURITY.md).
 - [Hosting the source elsewhere](docs/hosting-the-source.md)
 - [Maintenance](docs/maintenance.md): keeping your own fixes to an app across
   upstream releases
+- [Without the web UI](docs/admin-contract.md): the `fog` command, and
+  fog-admin/1, the API it speaks
 - [Testing the installer on Proxmox](docs/proxmox-testing.md)
 
 **Building an app for Fog** — the contracts an app can implement:
@@ -132,10 +138,13 @@ a problem — [SECURITY.md](SECURITY.md).
 - [fog-shell/1](docs/shell-contract.md): an app's place in Fog's own pages
 - [Notifying a person](docs/notify-contract.md): Web Push and ntfy, for apps
 - [fog-issues/1](docs/issues-contract.md): an app's own issues, in the Inbox
+- [fog-docs/1](docs/docs-contract.md): an app's manual, for people and agents
 - [fog-catalog/1](docs/catalog-contract.md): publishing apps to the store
 - [The event stream](docs/events-contract.md) and
   [the home view](docs/home-view.md)
 - [Sealed apps and LAN-only routes](docs/sealed-network.md)
+- [The home network and devices](docs/lan-and-devices.md): a place on the
+  LAN for discovery protocols, and serial adapters or a GPU for one service
 
 **Protocols and formats**
 

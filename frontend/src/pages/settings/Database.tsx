@@ -4,12 +4,12 @@
 
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { get, post, type PostgresStatus } from "../../api";
+import { get, post, type PostgresOutage, type PostgresStatus } from "../../api";
 import { StatusLine } from "../../components/Section";
 import { ErrorLine, Loading, Spinner } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, formatDateTime } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import { useErrorLine } from "../../lib/useErrorLine";
 import ContainerFacts from "./ContainerFacts";
@@ -151,10 +151,68 @@ export default function Database() {
             Reclaim under <Link to={paths.settings("storage/orphans")} className="underline">Orphaned data</Link> once you are satisfied with the migrated data.
           </p>
         )}
+        {st && <Outages outages={st.outages} />}
         <ErrorLine error={err.error} />
         {dialog}
       </div>
     </SettingsPage>
   );
+}
+
+// The times the cluster couldn't be reached. While it is gone every app
+// that uses it reports the lost connection; those errors are counted here,
+// against the outage, instead of each opening a group on the Errors tab.
+// The ones fog caused itself — a new setting, an upgrade — are marked so.
+function Outages({ outages }: { outages: PostgresOutage[] }) {
+  if (outages.length === 0) {
+    return <p className="text-hint text-ink-muted">No outages on record.</p>;
+  }
+  return (
+    <div className="space-y-1">
+      <h3 className="text-sm font-medium text-ink">Outages</h3>
+      <p className="text-hint text-ink-muted">
+        The apps' lost-connection errors during an outage are counted here rather than on the Errors tab.
+      </p>
+      <ul className="divide-y divide-divider text-sm">
+        {outages.map((o) => {
+          const total = Object.values(o.errors).reduce((a, b) => a + b, 0);
+          const byApp = Object.entries(o.errors)
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([app, n]) => `${app} ${n}`)
+            .join(", ");
+          return (
+            <li key={o.id} className="py-1.5">
+              <span className="text-ink">{formatDateTime(o.startedAt)}</span>
+              <span className="mx-1.5 text-ink-faint">·</span>
+              {o.endedAt ? (
+                <span className="text-ink-muted">{outageLength(o.startedAt, o.endedAt)}</span>
+              ) : (
+                <span className="text-warn">still unreachable</span>
+              )}
+              <span className="mx-1.5 text-ink-faint">·</span>
+              <span className={o.planned ? "text-ink-muted" : "text-warn"}>
+                {o.planned ? `fog's doing${o.reason ? ` (${o.reason})` : ""}` : "not fog's doing"}
+              </span>
+              {total > 0 && (
+                <span className="block text-xs text-ink-muted">
+                  {total} {total === 1 ? "error" : "errors"} counted: {byApp}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+// "40s", "2m 10s", "1h 5m" — the length pgwatch.Duration gives the notice.
+function outageLength(from: string, to: string): string {
+  const s = Math.max(0, Math.round((new Date(to).getTime() - new Date(from).getTime()) / 1000));
+  if (Number.isNaN(s)) return "";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return s % 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s / 60}m`;
+  const m = Math.floor(s / 60) % 60;
+  return m ? `${Math.floor(s / 3600)}h ${m}m` : `${Math.floor(s / 3600)}h`;
 }
 

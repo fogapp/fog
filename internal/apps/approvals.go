@@ -3,8 +3,8 @@ package apps
 // Approvals: what an app may do beyond fog's own storage and ports is the
 // operator's say, kept as records of the operator's (store.Approval) — not
 // fields of the spec, which an imported manifest writes and a rollback
-// brings back. A spec's acknowledgeHostAccess and acknowledgeRawSockets
-// are what it asks for; they become approvals only
+// brings back. A spec's acknowledgeHostAccess, acknowledgeRawSockets,
+// acknowledgeLanAccess and acknowledgeDevices are what it asks for; they become approvals only
 // when an operator saves them in fog's UI or API, or confirms them by
 // reading an import's review. Every deploy, of any revision, checks what
 // that revision needs against the approvals as they stand.
@@ -23,6 +23,10 @@ import (
 const (
 	ApproveHost = "host"
 	ApproveRaw  = "raw"
+	// A household-LAN address a service takes, and a host device a service
+	// is handed (lanaccess.go).
+	ApproveLan    = "lan"
+	ApproveDevice = "device"
 )
 
 // specApprovals is what a spec's own acknowledgements ask for.
@@ -33,6 +37,12 @@ func specApprovals(s *AppSpec) []store.Approval {
 	}
 	if s.AcknowledgeRawSockets {
 		out = append(out, store.Approval{Kind: ApproveRaw})
+	}
+	for _, a := range s.AcknowledgeLanAccess {
+		out = append(out, store.Approval{Kind: ApproveLan, Value: a})
+	}
+	for _, d := range s.AcknowledgeDevices {
+		out = append(out, store.Approval{Kind: ApproveDevice, Value: d})
 	}
 	return out
 }
@@ -50,8 +60,9 @@ func (e *Engine) ApproveSpec(name string, spec *AppSpec, actor string) error {
 }
 
 // requiredApprovals is what deploying spec as app needs approved: each host
-// path outside fog's storage, and raw sockets. (A host port fog holds is
-// no approval's to give: fogPortErr refuses it outright.)
+// path outside fog's storage, raw sockets, each LAN address a service takes
+// and each device one is handed. (A host port fog holds is no approval's to
+// give: fogPortErr refuses it outright.)
 func (e *Engine) requiredApprovals(name string, spec *AppSpec) []store.Approval {
 	var out []store.Approval
 	if e.Mat != nil {
@@ -72,6 +83,13 @@ func (e *Engine) requiredApprovals(name string, spec *AppSpec) []store.Approval 
 	}
 	if spec.AcknowledgeRawSockets {
 		out = append(out, store.Approval{Kind: ApproveRaw})
+	}
+	// What the services ask for, not what the spec says of itself.
+	for _, u := range spec.LanUses() {
+		out = append(out, store.Approval{Kind: ApproveLan, Value: u.Address})
+	}
+	for _, u := range spec.DeviceUses() {
+		out = append(out, store.Approval{Kind: ApproveDevice, Value: u.Device.Path})
 	}
 	return out
 }
@@ -97,6 +115,10 @@ func (e *Engine) checkApprovals(app *store.App, spec *AppSpec) error {
 			}
 		case ApproveRaw:
 			missing = append(missing, "raw sockets")
+		case ApproveLan:
+			missing = append(missing, "the household LAN at "+a.Value)
+		case ApproveDevice:
+			missing = append(missing, "the device "+a.Value)
 		}
 	}
 	if len(missing) > 0 {
@@ -148,6 +170,8 @@ type securityView struct {
 	SealedPeer            bool
 	AcknowledgeHostAccess []string
 	AcknowledgeRawSockets bool
+	AcknowledgeLanAccess  []string
+	AcknowledgeDevices    []string
 	MemoryLimit           string
 }
 
@@ -158,6 +182,7 @@ func viewOf(s *AppSpec) []byte {
 		Uses: s.Uses, Reach: s.Reach, Connection: s.Connection, Wants: s.Wants, Signin: s.Signin,
 		Network: s.Network, SealedPeer: s.SealedPeer,
 		AcknowledgeHostAccess: s.AcknowledgeHostAccess, AcknowledgeRawSockets: s.AcknowledgeRawSockets,
+		AcknowledgeLanAccess: s.AcknowledgeLanAccess, AcknowledgeDevices: s.AcknowledgeDevices,
 		MemoryLimit: s.MemoryLimit,
 	})
 	return b

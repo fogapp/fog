@@ -50,6 +50,23 @@ const MANAGE_TOOLS: [string, string][] = [
   ["fog_updates_check", "check registries and git remotes for app updates (reports only — applies nothing)"],
 ];
 
+const MAINTENANCE_TOOLS: [string, string][] = [
+  ["fog_maintenance_status / fog_maintenance_drift", "whether Maintenance is on, and each git app's incoming commits and local patches"],
+  ["fog_cases_list / fog_case_get", "maintenance cases: the conversation with the mechanic, its proposal, and the plan"],
+  ["fog_case_open / fog_case_say / fog_case_plan", "open a case, talk to the mechanic, freeze its proposal into a plan — nothing is applied"],
+  ["fog_maintenance_restack", "dry-run replaying an app's patches onto upstream"],
+  ["fog_handoffs_list / fog_patch_registry_search", "what was handed to Devop; patches on Patch for an app"],
+];
+
+const MAINTAIN_TOOLS: [string, string][] = [
+  ["fog_case_approve", "apply a case's plan and deploy it, watched and rolled back on a regression"],
+  ["fog_patch_add / fog_patch_drop / fog_patch_status_set", "edit an app's patch stack"],
+  ["fog_maintenance_restack / fog_maintenance_detach", "move a stack onto upstream; take an app off upstream"],
+  ["fog_upstream_propose / fog_patch_registry_publish", "send a patch upstream as a pull request, or publish it to Patch"],
+  ["fog_handoff_submit / fog_patch_registry_install", "hand an error to Devop; install a patch from Patch"],
+  ["fog_maintenance_settings_set", "turn Maintenance, auto-investigate and handing over on or off"],
+];
+
 export default function Ai() {
   const qc = useQueryClient();
   const list = useQuery(mcpTokensQuery);
@@ -132,6 +149,11 @@ export default function Ai() {
                         reads app data
                       </span>
                     )}
+                    {t.canMaintain && (
+                      <span className="rounded-full border border-warn/30 px-1.5 text-[11px] font-normal text-warn" title="This token may approve maintenance plans and change patch stacks">
+                        maintains apps
+                      </span>
+                    )}
                   </span>
                 }
                 meta={
@@ -166,9 +188,13 @@ export default function Ai() {
       <Section id="tools" title="What it can do">
         <ToolList title="Read" tools={READ_TOOLS} />
         <ToolList title="Manage" tools={MANAGE_TOOLS} />
+        <ToolList title="Maintenance" tools={MAINTENANCE_TOOLS} />
+        <ToolList title="Maintenance, with the right to maintain" tools={MAINTAIN_TOOLS} />
         <p className="text-xs text-ink-muted">
           Deliberately <span className="text-ink-muted">not</span> exposed: deleting apps, editing app configuration
-          (beyond backup settings), restoring backups, rebooting, self-update, and shell access. Those stay in this UI, where a misread instruction
+          (beyond backup settings and approved maintenance plans), restoring backups, rebooting, self-update (including
+          approving a plan for fog itself), approving a config change that changes an app's access, the mechanic's keys,
+          and shell access. Those stay in this UI, where a misread instruction
           can't reach them.
         </p>
       </Section>
@@ -229,10 +255,11 @@ function TokenForm({ onCreated, onCancel }: {
   const qc = useQueryClient();
   const [name, setName] = useState("");
   const [canReadAllFiles, setCanReadAllFiles] = useState(false);
+  const [canMaintain, setCanMaintain] = useState(false);
   const err = useErrorLine();
   const create = useMutation({
     mutationFn: (clientName: string) =>
-      post<MCPToken & { token: string }>("/api/settings/mcp-tokens", { name: clientName, canReadAllFiles }),
+      post<MCPToken & { token: string }>("/api/settings/mcp-tokens", { name: clientName, canReadAllFiles, canMaintain }),
     onMutate: err.clear,
     onSuccess: (created) => {
       onCreated({ id: created.id, name: created.name, token: created.token });
@@ -257,6 +284,12 @@ function TokenForm({ onCreated, onCancel }: {
           hint="Without this, the Drive tools skip Apps/ — every app's own data, including the passwords and keys apps keep there — and hidden (dot) files. Turn it on only for an assistant you'd hand those to."
         >
           <Toggle checked={canReadAllFiles} onChange={setCanReadAllFiles} aria-label="May read app data and hidden files" />
+        </SettingRow>
+        <SettingRow
+          label="May maintain apps"
+          hint="Without this, the Maintenance tools read and talk to cases but change nothing. With it, the assistant can approve the mechanic's plans (which change code or config and deploy), edit patch stacks, restack, and send patches upstream or to Patch. Turn it on only for an assistant you'd let ship changes."
+        >
+          <Toggle checked={canMaintain} onChange={setCanMaintain} aria-label="May maintain apps" />
         </SettingRow>
       </SettingRows>
       <div className="flex items-center gap-2">

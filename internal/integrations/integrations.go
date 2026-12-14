@@ -35,7 +35,8 @@ import (
 )
 
 // Path is the provider's fog-integration/1 surface: POST mints,
-// GET {path}/{id} reports, DELETE {path}/{id} revokes.
+// GET {path}/{id} reports, PUT {path}/{id} takes the consumer's signals,
+// DELETE {path}/{id} revokes.
 const Path = "/fog/integrations"
 
 // ReturnPath is where a provider sends a person back to fog after they
@@ -79,13 +80,20 @@ func refuse(kind error, format string, args ...any) error {
 // errGone is a provider that no longer knows the credential (404).
 var errGone = errors.New("no such integration")
 
+// errNoSignals is a provider that takes no signals (405 to the PUT).
+var errNoSignals = errors.New("takes no signals")
+
 // Refusal reads a provider's no: a 404 to anything but a mint is a
-// credential it no longer knows (already revoked), and otherwise the
+// credential it no longer knows (already revoked), a 405 to the PUT that
+// carries signals is a provider that takes none, and otherwise the
 // provider's own words when it sent {errors: [...]}. The Caller a Service
 // is given reads refusals with it.
 func Refusal(resp *http.Response, raw []byte) error {
 	if resp.StatusCode == http.StatusNotFound && resp.Request.Method != http.MethodPost {
 		return errGone
+	}
+	if resp.StatusCode == http.StatusMethodNotAllowed && resp.Request.Method == http.MethodPut {
+		return errNoSignals
 	}
 	var refusal struct {
 		Errors []string `json:"errors"`
@@ -176,6 +184,9 @@ type Entry struct {
 type List struct {
 	Connected []Entry `json:"connected"`
 	Available []Entry `json:"available"`
+	// Restarts: redeploying the app to pick a connection up stops it for a
+	// moment, where most apps swap to a new replica without a gap.
+	Restarts bool `json:"restarts,omitempty"`
 }
 
 // Running is whether fog can reach the app to ask it anything.
@@ -297,6 +308,131 @@ func capabilities(wants []apps.Want, rows []store.Integration, conn *apps.Connec
 	return out
 }
 
+// world is the installed apps as one listing reads them: every app that
+// isn't held for review (such an app is no one's provider until it is
+// confirmed), with its newest spec and what its repo declares.
+type world struct {
+	apps     map[string]store.App
+	specs    map[string]*apps.AppSpec
+	recorded map[int64]string
+}
+
+func (s *Service) world() (*world, error) {
+	all, err := apps.WithSpecs(s.Store)
+	if err != nil {
+		return nil, err
+	}
+	w := &world{apps: map[string]store.App{}, specs: map[string]*apps.AppSpec{}}
+	held, _ := s.Store.HeldApps()
+	for _, a := range all {
+		if held[a.Name] {
+			continue
+		}
+		w.apps[a.Name] = a.App
+		if a.Spec != nil {
+			w.specs[a.Name] = a.Spec
+		}
+	}
+	if w.recorded, err = s.Store.AllAppIntegrations(); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// wants is what consumer wants of the other apps, from its spec and its
+// repo together, by provider, with the providers in the order it names
+// them. An app wants nothing of itself.
+func (w *world) wants(consumer *store.App, spec *apps.AppSpec) ([]string, map[string][]apps.Want) {
+	var providers []string
+	wants := map[string][]apps.Want{}
+	for _, want := range apps.EffectiveWants(spec, apps.ParseDeclared(w.recorded[consumer.ID])) {
+		p := want.Provider()
+		if p == consumer.Name {
+			continue
+		}
+		if !slices.Contains(providers, p) {
+			providers = append(providers, p)
+		}
+		wants[p] = append(wants[p], want)
+	}
+	return providers, wants
+}
+
+// connection is what the installed app name offers, or nil.
+func (w *world) connection(name string) *apps.Connection {
+	spec := w.specs[name]
+	if spec == nil {
+		return nil
+	}
+	return apps.EffectiveConnection(spec, apps.ParseDeclared(w.recorded[w.apps[name].ID]))
+}
+
+// entry is consumer's entry for the app name: what it wants of it (wants),
+// what is connected (mine, its integrations with that app), and what
+// stands in the way. It asks the provider nothing.
+func (w *world) entry(consumer *store.App, spec *apps.AppSpec, name string, wants []apps.Want, mine []store.Integration) Entry {
+	prov, installed := w.apps[name]
+	provSpec := w.specs[name]
+	conn := w.connection(name)
+	e := Entry{Provider: name, Installed: installed, State: StateAvailable,
+		Capabilities: capabilities(wants, mine, conn)}
+	if len(mine) > 0 || usesApp(spec, name) {
+		e.State = StateConnected
+	}
+	var expired bool
+	for _, in := range mine {
+		if in.State == store.IntegrationPending {
+			e.State = StatePending
+			expired = expired || consentExpired(in)
+		}
+		if e.ConnectedAt == "" || in.CreatedAt < e.ConnectedAt {
+			e.ConnectedAt, e.ConnectedBy = in.CreatedAt, in.CreatedBy
+		}
+	}
+	p := planFor(wants, mine, spec, provSpec, conn, name)
+	for _, o := range p.offers {
+		e.Consent = e.Consent || o.Consent
+		if replaces(spec, wants, o, conn.ConnectionURL(name)) {
+			e.Replaces = true
+		}
+	}
+	e.Incomplete = e.State == StateConnected && !p.empty()
+	switch {
+	case expired:
+		e.Problem = "Nobody approved this in " + name + " in time — cancel it and connect again"
+	case e.State == StatePending:
+		e.Problem = "Waiting for someone to approve this in " + name
+	case !installed:
+		if e.State == StateConnected {
+			e.Problem = name + " is no longer installed"
+		} else {
+			e.Problem = "Install " + name + ", then connect it"
+		}
+	case e.State == StateAvailable && (len(p.missing) > 0 || p.noConn):
+		e.Problem = name + " can't connect to " + consumer.Name + " yet — update " + name + ", then connect"
+	case !Running(&prov):
+		e.Problem = name + " is not running"
+	}
+	if e.Problem == "" {
+		for _, in := range mine {
+			if conn.Offer(in.Offer) == nil {
+				e.Problem = name + " no longer offers part of this — disconnect it"
+			}
+		}
+	}
+	return e
+}
+
+func integrationsWith(rows []store.Integration, provider string) []store.Integration {
+	var out []store.Integration
+	for _, in := range rows {
+		if in.Provider == provider {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
 // List is consumer's tab: one entry per app it can connect to or is
 // connected to, its credentials each asked of their provider in parallel.
 func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) {
@@ -308,24 +444,7 @@ func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) 
 	if err != nil {
 		return nil, err
 	}
-	all, err := apps.WithSpecs(s.Store)
-	if err != nil {
-		return nil, err
-	}
-	specs := map[string]*apps.AppSpec{}
-	byName := map[string]store.App{}
-	// An app held for review is no one's provider until it is confirmed.
-	held, _ := s.Store.HeldApps()
-	for _, a := range all {
-		if held[a.Name] {
-			continue
-		}
-		byName[a.Name] = a.App
-		if a.Spec != nil {
-			specs[a.Name] = a.Spec
-		}
-	}
-	recorded, err := s.Store.AllAppIntegrations()
+	w, err := s.world()
 	if err != nil {
 		return nil, err
 	}
@@ -333,24 +452,9 @@ func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) 
 	// The providers, in the order the consumer's wants name them, then any
 	// it is connected to without wanting (by hand, or before its wants
 	// said so).
-	var providers []string
-	wants := map[string][]apps.Want{}
-	note := func(p string) {
-		if p != consumer.Name && !slices.Contains(providers, p) {
-			providers = append(providers, p)
-		}
-	}
-	for _, w := range apps.EffectiveWants(spec, apps.ParseDeclared(recorded[consumer.ID])) {
-		if w.Provider() == consumer.Name {
-			continue
-		}
-		note(w.Provider())
-		wants[w.Provider()] = append(wants[w.Provider()], w)
-	}
-	byProvider := map[string][]store.Integration{}
+	providers, wants := w.wants(consumer, spec)
 	var extra []string
 	for _, in := range rows {
-		byProvider[in.Provider] = append(byProvider[in.Provider], in)
 		if !slices.Contains(providers, in.Provider) && !slices.Contains(extra, in.Provider) {
 			extra = append(extra, in.Provider)
 		}
@@ -361,71 +465,19 @@ func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) 
 		}
 	}
 	sort.Strings(extra)
-	for _, p := range extra {
-		note(p)
-	}
+	providers = append(providers, extra...)
 
 	entries := make([]Entry, len(providers))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for i, name := range providers {
-		prov, installed := byName[name]
-		provSpec := specs[name]
-		var conn *apps.Connection
-		if provSpec != nil {
-			conn = apps.EffectiveConnection(provSpec, apps.ParseDeclared(recorded[prov.ID]))
-		}
-		mine := byProvider[name]
-		e := Entry{Provider: name, Installed: installed, State: StateAvailable,
-			Capabilities: capabilities(wants[name], mine, conn)}
-		if len(mine) > 0 || usesApp(spec, name) {
-			e.State = StateConnected
-		}
-		var expired bool
-		for _, in := range mine {
-			if in.State == store.IntegrationPending {
-				e.State = StatePending
-				expired = expired || consentExpired(in)
-			}
-			if e.ConnectedAt == "" || in.CreatedAt < e.ConnectedAt {
-				e.ConnectedAt, e.ConnectedBy = in.CreatedAt, in.CreatedBy
-			}
-		}
-		p := planFor(wants[name], mine, spec, provSpec, conn, name)
-		for _, o := range p.offers {
-			e.Consent = e.Consent || o.Consent
-			if replaces(spec, wants[name], o, conn.ConnectionURL(name)) {
-				e.Replaces = true
-			}
-		}
-		e.Incomplete = e.State == StateConnected && !p.empty()
-		switch {
-		case expired:
-			e.Problem = "Nobody approved this in " + name + " in time — cancel it and connect again"
-		case e.State == StatePending:
-			e.Problem = "Waiting for someone to approve this in " + name
-		case !installed:
-			if e.State == StateConnected {
-				e.Problem = name + " is no longer installed"
-			} else {
-				e.Problem = "Install " + name + ", then connect it"
-			}
-		case e.State == StateAvailable && (len(p.missing) > 0 || p.noConn):
-			e.Problem = name + " can't connect to " + consumer.Name + " yet — update " + name + ", then connect"
-		case !Running(&prov):
-			e.Problem = name + " is not running"
-		}
-		if e.Problem == "" {
-			for _, in := range mine {
-				if conn.Offer(in.Offer) == nil {
-					e.Problem = name + " no longer offers part of this — disconnect it"
-				}
-			}
-		}
+		mine := integrationsWith(rows, name)
+		e := w.entry(consumer, spec, name, wants[name], mine)
 		entries[i] = e
 		if e.Problem != "" || e.State != StateConnected {
 			continue
 		}
+		prov := w.apps[name]
 		for _, in := range mine {
 			wg.Add(1)
 			go func() {
@@ -446,12 +498,118 @@ func (s *Service) List(ctx context.Context, consumer *store.App) (*List, error) 
 	}
 	wg.Wait()
 
-	out := &List{Connected: []Entry{}, Available: []Entry{}}
+	out := &List{Connected: []Entry{}, Available: []Entry{}, Restarts: restarts(consumer, spec)}
 	for _, e := range entries {
 		if e.State == StateAvailable {
 			out.Available = append(out.Available, e)
 		} else {
 			out.Connected = append(out.Connected, e)
+		}
+	}
+	return out, nil
+}
+
+// restarts is whether redeploying the running app stops it for a moment,
+// where most apps swap to a new replica without a gap.
+func restarts(app *store.App, spec *apps.AppSpec) bool {
+	return Running(app) && !spec.Swaps()
+}
+
+// Neighbour roles: which end of the want the asking app is on.
+const (
+	// RoleProvider: the asking app wants this one.
+	RoleProvider = "provider"
+	// RoleConsumer: this app wants the asking one.
+	RoleConsumer = "consumer"
+)
+
+// Neighbour is one app on the other end of a want, as an app is told of
+// it (GET /app/v1/integrations): enough to say "connect to Hook" in its
+// own pages, and no more than the two apps' own declarations already say.
+type Neighbour struct {
+	App string `json:"app"`
+	// Title is the app's name as people know it, when the catalog gives
+	// one. The handler sets it.
+	Title string `json:"title,omitempty"`
+	// Role is the other app's part: provider when the asking app wants it,
+	// consumer when it wants the asking app.
+	Role      string `json:"role"`
+	Installed bool   `json:"installed"`
+	// State is available, pending or connected, as on the consumer's tab.
+	State string `json:"state"`
+	// Incomplete: connected, but the consumer has come to want more;
+	// connecting again adds the rest.
+	Incomplete bool `json:"incomplete,omitempty"`
+	// Consent: connecting sends the person to the provider to approve it.
+	Consent bool `json:"consent,omitempty"`
+	// Restarts: connecting stops the consumer for a moment, where most
+	// apps swap to a new replica without a gap.
+	Restarts bool `json:"restarts,omitempty"`
+	// Problem is why it can't be connected now, in words for a person.
+	Problem string `json:"problem,omitempty"`
+	// ConnectURL is the page in fog where an operator connects the two.
+	// The handler sets it, for an entry that Connectable.
+	ConnectURL string `json:"connectUrl,omitempty"`
+	// Replaces: connecting overwrites a value the operator set by hand. For
+	// fog, which then leaves connecting the two to them; not the app's to
+	// know.
+	Replaces bool `json:"-"`
+	// Consumer is the app whose tab connects the two: the asking app when
+	// Role is provider, this one otherwise.
+	Consumer string `json:"-"`
+}
+
+// Connectable is whether an operator could connect the two now.
+func (n Neighbour) Connectable() bool {
+	return n.Problem == "" && (n.State == StateAvailable || n.Incomplete)
+}
+
+// Neighbours is every app on the other end of a want with app: the apps
+// it wants, in the order it names them, then the installed apps that want
+// it, by name. An app learns of no app but those. Nothing is asked of any
+// provider: an app calls this as its pages load.
+func (s *Service) Neighbours(app *store.App) ([]Neighbour, error) {
+	w, err := s.world()
+	if err != nil {
+		return nil, err
+	}
+	out := []Neighbour{}
+	add := func(consumer *store.App, spec *apps.AppSpec, provider string, wants []apps.Want, role string) error {
+		rows, err := s.Store.ListIntegrations(consumer.ID)
+		if err != nil {
+			return err
+		}
+		e := w.entry(consumer, spec, provider, wants, integrationsWith(rows, provider))
+		n := Neighbour{Role: role, Installed: e.Installed, State: e.State, Incomplete: e.Incomplete,
+			Consent: e.Consent, Replaces: e.Replaces, Problem: e.Problem, Consumer: consumer.Name}
+		if n.App = provider; role == RoleConsumer {
+			n.App, n.Installed = consumer.Name, true
+		}
+		n.Restarts = n.Connectable() && restarts(consumer, spec)
+		out = append(out, n)
+		return nil
+	}
+	if spec := w.specs[app.Name]; spec != nil {
+		providers, wants := w.wants(app, spec)
+		for _, p := range providers {
+			if err := add(app, spec, p, wants[p], RoleProvider); err != nil {
+				return nil, err
+			}
+		}
+	}
+	var others []string
+	for name := range w.specs {
+		if name != app.Name {
+			others = append(others, name)
+		}
+	}
+	sort.Strings(others)
+	for _, name := range others {
+		other := w.apps[name]
+		if _, wants := w.wants(&other, w.specs[name]); len(wants[app.Name]) > 0 {
+			if err := add(&other, w.specs[name], app.Name, wants[app.Name], RoleConsumer); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -609,7 +767,7 @@ func (s *Service) Connect(ctx context.Context, consumer *store.App, req ConnectR
 		}
 	}
 	for _, o := range plain {
-		m, err := s.mint(ctx, consumer, prov, o, nil)
+		m, err := s.mint(ctx, consumer, prov, o, signalsOf(findWant(wants, o.ID)), nil)
 		if err != nil {
 			revokeAll()
 			undoAsk()
@@ -651,10 +809,22 @@ type mint struct {
 	consent string
 }
 
-// mint asks the provider for one offer's credential for consumer; extra
+// signalsOf are the signals want declares; none for no want.
+func signalsOf(want *apps.Want) []apps.Signal {
+	if want == nil {
+		return nil
+	}
+	return want.Signals
+}
+
+// mint asks the provider for one offer's credential for consumer, naming
+// the signals the consumer's want declares, when it declares any; extra
 // goes in the ask (a consent offer's return_to).
-func (s *Service) mint(ctx context.Context, consumer, prov *store.App, offer *apps.Offer, extra map[string]string) (mint, error) {
-	ask := map[string]string{"consumer": consumer.Name, "offer": offer.ID}
+func (s *Service) mint(ctx context.Context, consumer, prov *store.App, offer *apps.Offer, signals []apps.Signal, extra map[string]string) (mint, error) {
+	ask := map[string]any{"consumer": consumer.Name, "offer": offer.ID}
+	if len(signals) > 0 {
+		ask["signals"] = signals
+	}
 	for k, v := range extra {
 		ask[k] = v
 	}
@@ -696,7 +866,7 @@ func (s *Service) MintFor(ctx context.Context, consumer string, prov *store.App,
 	case !Running(prov):
 		return "", nil, refuse(ErrProvider, "%s isn't running — start it, then try again", prov.Name)
 	}
-	m, err := s.mint(ctx, &store.App{Name: consumer}, prov, offer, nil)
+	m, err := s.mint(ctx, &store.App{Name: consumer}, prov, offer, nil, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -739,7 +909,7 @@ func (s *Service) RevokeFor(ctx context.Context, prov *store.App, remoteID strin
 func (s *Service) ask(ctx context.Context, consumer, prov *store.App, spec *apps.AppSpec, wants []apps.Want,
 	offer *apps.Offer, returnBase string, deploy bool, actor string) (*store.Integration, string, error) {
 	state, stateDigest := auth.NewToken()
-	m, err := s.mint(ctx, consumer, prov, offer, map[string]string{
+	m, err := s.mint(ctx, consumer, prov, offer, signalsOf(findWant(wants, offer.ID)), map[string]string{
 		"return_to": returnBase + ReturnPath + "?state=" + url.QueryEscape(state)})
 	if err != nil {
 		return nil, "", err
@@ -1044,6 +1214,84 @@ func (s *Service) RevokeAll(ctx context.Context, list []store.Integration) {
 			s.revoke(ctx, prov, in.RemoteID)
 		}
 	}
+}
+
+// SyncSignals runs at the end of each deploy of consumer
+// (apps.Engine.SyncSignals): every provider it is connected to is told the
+// signals its want of that offer declares now, with PUT {path}/{id}. A
+// want that declared signals in was, the repo's declaration before this
+// deploy, and declares none in now is sent an empty list, so the provider
+// forgets them; a want that never declared any is sent nothing. The
+// providers are told side by side, each within callTimeout. It answers one
+// line for each that could not be told, for the deploy's log; a provider
+// that takes no signals (404 or 405) is not one of them.
+func (s *Service) SyncSignals(ctx context.Context, consumer *store.App, spec *apps.AppSpec, was, now *apps.Declared) []string {
+	rows, err := s.Store.ListIntegrations(consumer.ID)
+	if err != nil {
+		s.Log.Warn("integration: signals", "app", consumer.Name, "err", err)
+		return []string{fmt.Sprintf("the apps %s is connected to weren't told which signals it sends: %v", consumer.Name, err)}
+	}
+	wants := apps.EffectiveWants(spec, now)
+	var before []apps.Want
+	if was != nil {
+		before = was.Wants
+	}
+	type telling struct {
+		in      store.Integration
+		signals []apps.Signal
+	}
+	var tell []telling
+	for _, in := range rows {
+		if in.State != store.IntegrationConnected {
+			continue
+		}
+		signals := signalsOf(apps.FindWant(wants, in.Provider, in.Offer))
+		if len(signals) == 0 {
+			if len(signalsOf(apps.FindWant(before, in.Provider, in.Offer))) == 0 {
+				continue
+			}
+			signals = []apps.Signal{} // sent as [], which forgets them
+		}
+		tell = append(tell, telling{in, signals})
+	}
+	warnings := make([]string, len(tell))
+	var wg sync.WaitGroup
+	for i, t := range tell {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			warnings[i] = s.putSignals(ctx, consumer, t.in, t.signals)
+		}()
+	}
+	wg.Wait()
+	return slices.DeleteFunc(warnings, func(w string) bool { return w == "" })
+}
+
+// putSignals tells one provider the signals behind one credential, and
+// answers what to say in the deploy's log when it could not, or "".
+func (s *Service) putSignals(ctx context.Context, consumer *store.App, in store.Integration, signals []apps.Signal) string {
+	failed := func(why string, err error) string {
+		s.Log.Warn("integration: signals", "app", consumer.Name, "provider", in.Provider, "offer", in.Offer, "err", err)
+		return fmt.Sprintf("%s wasn't told which signals %s sends: %s", in.Provider, consumer.Name, why)
+	}
+	prov, err := s.Store.AppByName(in.Provider)
+	if errors.Is(err, store.ErrNotFound) {
+		return failed("it is no longer installed", err)
+	}
+	if err != nil {
+		return failed(err.Error(), err)
+	}
+	if !Running(prov) {
+		return failed("it is not running", nil)
+	}
+	_, err = s.call(ctx, prov, http.MethodPut, Path+"/"+in.RemoteID, map[string]any{"signals": signals})
+	switch {
+	case err == nil, errors.Is(err, errGone), errors.Is(err, errNoSignals):
+		return ""
+	case errors.Is(err, appcall.ErrUnreachable):
+		return failed("it couldn't be reached", err)
+	}
+	return failed(err.Error(), err)
 }
 
 // revoke is revokeAt, best-effort: fifteen seconds at most, and less when

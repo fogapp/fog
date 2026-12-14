@@ -138,8 +138,18 @@ func (s *Server) decideFor(appID int64, p *store.Person, sess *store.PersonSessi
 	if client != nil {
 		policy.RoleMap, policy.Roles, policy.ACR = client.RoleMap, client.Roles, client.ACR
 	}
+	who := identity.Person{ID: p.ID, Role: p.Role, Status: p.Status}
+	// Asked only where it decides something: this runs on every gated request.
+	if (policy.ACR == identity.ACRPhishingResistant || req.ACR == identity.ACRPhishingResistant) &&
+		identity.Level(sess.AMR) != identity.ACRPhishingResistant {
+		has, err := s.store.HasPasskey(p.ID)
+		if err != nil {
+			return identity.Decision{}, err
+		}
+		who.NoPasskey = !has
+	}
 	return identity.Decide(
-		identity.Person{ID: p.ID, Role: p.Role, Status: p.Status},
+		who,
 		policy,
 		identity.Assurance{AMR: sess.AMR, AuthTime: sess.AuthTime},
 		req, time.Now(),

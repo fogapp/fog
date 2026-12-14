@@ -19,7 +19,7 @@ import { useFlash } from "../../lib/useFlash";
 import { paths } from "../../lib/paths";
 import { filesCrumbs } from "../../lib/volumePlacement";
 import {
-  AccessEditor, DeployEditor, EnvEditor, FilesEditor, NotesEditor, PortsEditor, PostgresEditor,
+  AccessEditor, DeployEditor, EnvEditor, FilesEditor, NotesEditor, OrganizationEditor, PortsEditor, PostgresEditor,
   RoutesEditor, RuntimeEditor, SecretsEditor, SourceEditor, VolumesEditor,
   draftFromSpec, draftToPayload, type SpecDraft,
 } from "../../components/SpecEditor";
@@ -243,6 +243,11 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
       editor: <RuntimeEditor {...props} />,
       doc: (
         <>
+          {/* Set by the app's manifest or catalog entry; shown so it is
+              plain the app has one, though this page can't edit it. */}
+          {!!draft.base?.command?.length && (
+            <Row label="Start command" mono><Mono>{draft.base.command.join(" ")}</Mono></Row>
+          )}
           <Row label="Health check"><HealthCheck name={name} path={draft.healthPath} /></Row>
           <Row label="Memory limit">{val(draft.memoryLimit)}</Row>
           {!isGit && <Row label="Update policy">{POLICY[draft.updatePolicy]}</Row>}
@@ -302,6 +307,29 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
       ),
     },
     {
+      // Where the app sits in the sidebar and on Home: its folder, and
+      // the apps that are listed here instead of there.
+      id: "organization", title: "Organization", available: true,
+      present: !!draft.folder.trim() || !!draft.dependencies.trim(),
+      editor: <OrganizationEditor {...props} />,
+      doc: (
+        <>
+          <Row label="Folder">{draft.folder.trim() || <Dim>none: in the Apps list</Dim>}</Row>
+          {draft.dependencies.trim() && (
+            <Row label="Depends on">
+              {draft.dependencies.split(",").map((d) => d.trim()).filter(Boolean).map((d, i) => (
+                <span key={d}>
+                  {i > 0 && ", "}
+                  <Link to={paths.app(d)} className="hover:underline">{d}</Link>
+                </span>
+              ))}
+              <Dim>{" · left out of the app list while this app is installed"}</Dim>
+            </Row>
+          )}
+        </>
+      ),
+    },
+    {
       id: "notes", title: "Notes", available: true, present: !!draft.notes.trim(),
       editor: <NotesEditor {...props} />,
       doc: <Markdown>{draft.notes}</Markdown>,
@@ -333,7 +361,15 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
     <div className="min-w-0">
       {saved && <p className="pb-2 text-sm font-medium text-accent">✓ {saved}</p>}
 
-      <ManifestUpdate name={name} isGit={isGit} dirty={dirty}
+      {detail.declared && (
+        <p className="mb-6 rounded-lg border border-warn/30 bg-warn/10 p-4 text-sm text-ink">
+          This app is managed from outside, by <span className="font-mono text-[13px]">{detail.declared.by}</span>. What
+          you change here stays until that manifest is applied again; then every setting the manifest names goes back
+          to what it says. What it doesn't name is left alone.
+        </p>
+      )}
+
+      <ManifestUpdate name={name} isGit={isGit} dirty={dirty} rev={detail.latestRev}
         onSaved={async (message) => { await onSaved(); setOpen(null); flashSaved(message); }} />
 
       {shown.map((s) => (
@@ -473,7 +509,7 @@ function tidy(d: SpecDraft): SpecDraft {
     ...d,
     buildArgs: d.buildArgs.filter((e) => !blank(e.k, e.v)),
     env: d.env.filter((e) => !blank(e.k, e.v)),
-    secrets: d.secrets.filter((e) => e.existing || !blank(e.k, e.v)),
+    secrets: d.secrets.filter((e) => e.existing || e.declared || !blank(e.k, e.v)),
     volumes: d.volumes.filter((v) => !blank(v.name, v.mount, v.files, v.host, v.owner)),
     files: d.files.filter((f) => !blank(f.name, f.mount, f.content)),
     routes: d.routes.filter((r) => !blank(r.host, r.port)),

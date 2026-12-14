@@ -3,13 +3,15 @@
 // statuses and lifecycle, logs, the issues inbox, update checks — through
 // the same service layer the web UI uses. Read plus safe-manage only:
 // nothing destructive (delete, restore, reboot, self-update, exec) is
-// exposed here; those stay behind the UI.
+// exposed here; those stay behind the UI. fogd adds Maintenance's tools to
+// this server from package server (server/mcp_maintenance.go).
 //
 // Auth is the operator's MCP bearer token, enforced by the HTTP layer
 // (server.mcpAuthed) before a request ever reaches this handler. Two rights
-// beyond that are per token and off unless the operator chose it at
-// creation: Drive reads that reach Apps/ and dotfiles (tools_files.go). It
-// rides the context (actor.go).
+// beyond that are per token and off unless the operator chose them at
+// creation: Drive reads that reach Apps/ and dotfiles (tools_files.go), and
+// Maintenance changes to what an app runs (CanMaintain). They ride the
+// context (actor.go).
 package mcpserver
 
 import (
@@ -68,13 +70,30 @@ func Handler(srv *mcp.Server, log *slog.Logger) http.Handler {
 // mechanic reads fog through the same tools any client gets.
 func NewServer(deps Deps) *mcp.Server {
 	s := &server{deps}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "fog", Version: config.Version}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fog", Version: config.Version}, &mcp.ServerOptions{Instructions: instructions})
 	s.addReadTools(srv)
 	s.addManageTools(srv)
 	s.addFilesTools(srv)
 	s.addErrorTools(srv)
 	return srv
 }
+
+// instructions are what an agent is told before its first call. Most of
+// it is where the manuals are, because every app's is laid out the same
+// way (docs/docs-contract.md): the index is the same for every server and
+// every version, so it can be said here once, and a short index the agent
+// always has does more than docs it has to think to look for.
+const instructions = `Fog runs this household's apps: it deploys them, signs people in to them, backs them up and connects them to each other. These tools read and manage fog and its apps.
+
+Before changing an app, read its manual. fog_docs_search searches every manual and fog's own pages; fog_docs_read reads a page, or one section of it. Every app's manual has the same places:
+- overview: what it is and how it fits with the other apps
+- troubleshooting: symptoms, why, and the fix; search it first when something is wrong
+- tasks/...: how to do things in it
+- reference/running, reference/environment, reference/fog: how fog runs it, what it is given, and what it is connected to, written by fog from what it runs now
+- reference/api: its API, when it has one
+Not every app has written the first three; every app has the reference. Fog's own pages are the manual called fog.
+
+A page says which commit it was read from; it describes the version running. If what a page says doesn't match what you find, say so with fog_docs_report, and say what is true instead.`
 
 var (
 	errNoEngine  = errors.New("the app engine is not available")

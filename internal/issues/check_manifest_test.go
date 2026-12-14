@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
 
@@ -90,5 +91,58 @@ spec:
 	files["clerk.fog.yaml"] = "name: [clerk"
 	if rep := sc.checkManifestNews(context.Background(), sn); len(rep.evaluated) != 0 {
 		t.Fatalf("unparseable manifest assessed: %+v", rep)
+	}
+}
+
+// An app installed from a catalog has no repository to keep a manifest in:
+// the entry it was installed from, as the catalog has it now, is read
+// instead, and the issue says where to bring it in from.
+func TestManifestNewsReadsTheCatalogEntryOfAnInstalledApp(t *testing.T) {
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	clip, err := st.CreateApp("paperclip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateRevision(clip.ID, `{"source":{"type":"image","image":"clip:1"},"env":{"MODE":"private"}}`, "", "t"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := apps.LatestSpec(st, clip.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &apps.AppSpec{Source: apps.Source{Type: "image", Image: "clip:1"}, Env: map[string]string{"MODE": "private", "FEED": "false"}}
+	sc := &Scanner{Store: st, CatalogManifest: func(app store.App, _ *apps.AppSpec) (*apps.AppSpec, string, bool) {
+		return entry, "fog-catalog · paperclip", app.ID == clip.ID
+	}}
+	sn := &snapshot{apps: []appInfo{{app: *clip, spec: current}}}
+	rep := sc.checkManifestNews(context.Background(), sn)
+	if len(rep.evaluated) != 1 || len(rep.findings) != 1 {
+		t.Fatalf("report = %+v", rep)
+	}
+	f := rep.findings[0]
+	if !strings.Contains(f.Detail, "`FEED`") || !strings.Contains(f.Detail, "fog-catalog · paperclip") || !strings.Contains(f.Fix, "Read from catalog") {
+		t.Errorf("finding = %+v", f)
+	}
+	// What its store page asked for is the person's answer, not news.
+	entry.Env = map[string]string{"MODE": "public"}
+	if rep := sc.checkManifestNews(context.Background(), sn); len(rep.findings) != 1 {
+		t.Fatalf("a changed value is news: %+v", rep)
+	}
+	sc.Asked = func(store.App, *apps.AppSpec) []string { return []string{"MODE"} }
+	if rep := sc.checkManifestNews(context.Background(), sn); len(rep.evaluated) != 1 || len(rep.findings) != 0 {
+		t.Fatalf("an answer given at install: %+v", rep)
+	}
+	// Up to date with its entry, or from no catalog at all: clear.
+	entry.Env = map[string]string{"MODE": "private"}
+	if rep := sc.checkManifestNews(context.Background(), sn); len(rep.evaluated) != 1 || len(rep.findings) != 0 {
+		t.Fatalf("up to date: %+v", rep)
+	}
+	sc.CatalogManifest = nil
+	if rep := sc.checkManifestNews(context.Background(), sn); len(rep.evaluated) != 1 || len(rep.findings) != 0 {
+		t.Fatalf("no catalog: %+v", rep)
 	}
 }

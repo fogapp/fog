@@ -502,6 +502,9 @@ func (m *Mechanic) toolbox(ctx context.Context, c *store.Case, proposed *string)
 	if c.App != "" && m.Engine != nil {
 		tools = append(tools, m.workspaceTools(c, m.workspaceFor(c), proposed)...)
 		tools = append(tools, m.stackTools(c)...)
+		if strings.HasPrefix(c.Source, PatchSourcePrefix) {
+			tools = append(tools, m.patchTools(c, m.workspaceFor(c))...)
+		}
 		if m.AskPeers != nil && strings.HasPrefix(c.Source, "error:") {
 			tools = append(tools, m.knownFixTools(c, m.workspaceFor(c))...)
 		}
@@ -591,6 +594,12 @@ func (m *Mechanic) brief(req OpenCase) (framing, brief, title string, err error)
 		fmt.Fprintf(&b, "Started from fog's configuration issue %d (%s): %s\n%s\nFog's suggested fix: %s\n", is.ID, is.Severity, is.Title, is.Detail, is.Fix)
 	case req.App == FogApp && req.Source == "":
 		f.WriteString("\nThis case is about fog itself: the Go server (fogd) and its React frontend that run this box. A change to it is built here into a new fogd and installed with a guard that puts the previous one back if the new one doesn't come up. Be conservative: fog runs everything else.\n")
+	case strings.HasPrefix(req.Source, PatchSourcePrefix):
+		text, err := m.patchBrief(strings.TrimPrefix(req.Source, PatchSourcePrefix))
+		if err != nil {
+			return "", "", "", err
+		}
+		b.WriteString(text)
 	case strings.HasPrefix(req.Source, "restack:"):
 		if title == "" {
 			title = "Port the local patches of " + req.App + " onto the new upstream version"

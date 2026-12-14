@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -183,10 +184,13 @@ func (u *Updater) resolveManifest(ctx context.Context, base string) (*Manifest, 
 	}
 	var errs []string
 	var stale *release.StaleError
+	looked := false
 	for _, c := range s.candidates(branch) {
 		m, err := u.fetchManifestURL(ctx, c.Manifest)
 		if err != nil {
 			errs = append(errs, err.Error())
+			var dnsErr *net.DNSError
+			looked = looked || errors.As(err, &dnsErr)
 			var se *release.StaleError
 			if errors.As(err, &se) && (stale == nil || se.Issued.After(stale.Issued)) {
 				stale = se
@@ -203,8 +207,19 @@ func (u *Updater) resolveManifest(ctx context.Context, base string) (*Manifest, 
 	if stale != nil {
 		return nil, fmt.Errorf("no current release manifest found (%s): %w", strings.Join(errs, "; "), stale)
 	}
-	return nil, fmt.Errorf("no release manifest found (%s)", strings.Join(errs, "; "))
+	err = fmt.Errorf("no release manifest found (%s)", strings.Join(errs, "; "))
+	if looked {
+		return nil, lookupFailed{err}
+	}
+	return nil, err
 }
+
+// lookupFailed is a manifest fetch where a host's name could not be
+// looked up: on a server that is the house's DNS, maybe only because that
+// server isn't answering yet (Updater.WaitDNS).
+type lookupFailed struct{ error }
+
+func (e lookupFailed) Unwrap() error { return e.error }
 
 // releaseNotes asks a Gitea/Forgejo or GitHub repo for the release body of
 // version, shown in the header's update dropdown. Best effort: a source

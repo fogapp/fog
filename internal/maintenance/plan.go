@@ -12,6 +12,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/loop"
+	"gitea.lan/matthew/fog/internal/patchreg"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -43,6 +44,10 @@ type Plan struct {
 	Onto     string `json:"onto,omitempty"`
 	Replaces string `json:"replaces,omitempty"`
 	Mod      string `json:"mod,omitempty"`
+	// Variant is the patch on Patch this case fits, and Envelope what
+	// Patch said of the fit: whether it stays inside the recipe's envelope.
+	Variant  string         `json:"variant,omitempty"`
+	Envelope *patchreg.Scan `json:"envelope,omitempty"`
 	// Config is a config change's plan, in place of a patch's.
 	Config *ConfigPreview `json:"config,omitempty"`
 	Steps  []string       `json:"steps"`
@@ -128,6 +133,22 @@ func (m *Mechanic) planFor(ctx context.Context, c *store.Case) (*Plan, error) {
 			return nil, errors.New("the restack this port was for is no longer the one in the way; open a new case from the conflict")
 		}
 		p.Replaces = lc.Conflict.SHA
+	}
+	if id, ok := strings.CutPrefix(c.Source, PatchSourcePrefix); ok {
+		p.Variant = id
+		if diff, err := wsGit(ctx, workspaceDir(m.DataDir, c.ID), "diff", "--no-color", c.Proposal+"^", c.Proposal); err == nil {
+			if s, err := m.scanFit(ctx, id, diff); err == nil {
+				p.Envelope = s
+			} else {
+				p.Steps = append(p.Steps, "Patch couldn't check the fit against the recipe's envelope ("+oneLine(err.Error(), 200)+"); read the change yourself")
+			}
+		}
+		if p.Envelope != nil && p.Envelope.Revoked {
+			return nil, errors.New("Patch has revoked this patch since the case opened; close the case")
+		}
+		if p.Envelope != nil && !p.Envelope.InsideEnvelope {
+			p.Steps = append(p.Steps, "Note: the fit goes OUTSIDE the recipe's envelope (see below); approve only if that is what you want")
+		}
 	}
 	if p.Snapshot {
 		p.Steps = append(p.Steps, "Take a snapshot of "+app.Name)
@@ -260,6 +281,10 @@ func (m *Mechanic) apply(ctx context.Context, p *Plan, actor string) error {
 		return err
 	}
 	m.Store.Audit(actor, "maintenance.plan.applied", app.Name, store.AuditDetail(map[string]any{"case": p.Case, "commit": app.DeployedCommit}))
+	if p.Variant != "" {
+		m.config().patchBeacon(ctx, patchreg.Beacon{Variant: p.Variant, Event: "installed"},
+			patchreg.Beacon{Variant: p.Variant, Event: "fitted", Fit: &patchreg.Fit{Method: "ai", Attempts: 1, Passed: true}})
+	}
 	return m.Store.SetCaseStatus(p.Case, StatusWatching, "")
 }
 

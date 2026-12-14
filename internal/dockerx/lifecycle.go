@@ -36,6 +36,11 @@ func (c *Client) SetRestartPolicy(ctx context.Context, id, policy string) error 
 		map[string]any{"RestartPolicy": map[string]any{"Name": policy}})
 }
 
+// Start starts a stopped container. One already running is not an error.
+func (c *Client) Start(ctx context.Context, id string) error {
+	return c.lifecycle(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil)
+}
+
 // Stop asks a container to stop, killing it once timeoutSec seconds have
 // passed. A container that is already stopped is not an error.
 func (c *Client) Stop(ctx context.Context, id string, timeoutSec int) error {

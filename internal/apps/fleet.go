@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
+
+	"gitea.lan/matthew/fog/internal/execx"
+	"gitea.lan/matthew/fog/internal/store"
 )
 
 // PostgresUpgradeActor is who the audit log says stopped and started the
@@ -75,22 +79,70 @@ func (e *Engine) appsUnder(mountPoint string) ([]string, error) {
 }
 
 // RestartAppsUnder restarts, one after another, every running app with a
-// volume on the NAS share mounted at mountPoint. Docker's restart policy
-// brings app containers up before the NAS mount loop runs, so such a
-// container is bound to the bare directory underneath the share; restarting
-// it once the share mounts is the same guarantee EnsureMounts gives a
-// deploy, applied late.
+// volume on the NAS share mounted at mountPoint whose containers started
+// before the share mounted. Such a container is bound to the bare directory
+// underneath the share; restarting it once the share mounts is the same
+// guarantee EnsureMounts gives a deploy, applied late. Since RestartPolicy
+// Docker no longer starts apps at boot ahead of the mounts, but a container
+// from an older render can still have been, and a share that drops and
+// comes back leaves running apps on the folder underneath. An app with
+// nothing running (one parked waiting for this share) is started.
+//
+// An app whose containers all started after the mount (the boot pass
+// starts apps while the shares come up) already sees the share, and a
+// restart would only take it down a second time. Each app is judged under
+// its lock, so a start in flight is seen once it has happened.
 func (e *Engine) RestartAppsUnder(ctx context.Context, mountPoint, shareName string) {
+	mountedAt := time.Now()
 	names, err := e.appsUnder(mountPoint)
 	if err != nil {
 		return
 	}
 	for _, name := range names {
-		e.Log.Info("restarting app: its NAS share mounted after the app started", "app", name, "share", shareName)
-		if err := e.Restart(ctx, name, "system"); err != nil {
+		restarted := false
+		err := e.composeLifecycleIf(ctx, name, "system", "running", "restart", func(*store.App) bool {
+			if !e.needsShare(ctx, name, mountedAt) {
+				return false
+			}
+			e.Log.Info("restarting app: its NAS share mounted after the app started", "app", name, "share", shareName)
+			restarted = true
+			return true
+		})
+		if err != nil && restarted {
 			e.Log.Warn("restart after late NAS mount", "app", name, "err", err)
 		}
 	}
+}
+
+// needsShare says whether the app has yet to see a share mounted at t:
+// nothing of it is running, or a container that is started before t and
+// binds what its host paths held then. When Docker can't say, it answers
+// yes: a needless restart costs a moment, an app writing to the local disk
+// under an unmounted share costs data.
+func (e *Engine) needsShare(ctx context.Context, name string, t time.Time) bool {
+	if e.Docker == nil {
+		return true
+	}
+	cs, err := e.Docker.ListByLabel(ctx, "fog.app="+name)
+	if err != nil {
+		return true
+	}
+	running := false
+	for _, c := range cs {
+		if c.State != "running" {
+			continue
+		}
+		running = true
+		d, err := e.Docker.Inspect(ctx, c.ID)
+		if err != nil {
+			return true
+		}
+		started, err := time.Parse(time.RFC3339Nano, d.State.StartedAt)
+		if err != nil || started.Before(t) {
+			return true
+		}
+	}
+	return !running
 }
 
 // DeployingAny names an app with a deploy-shaped operation in flight, the
@@ -209,4 +261,101 @@ func (e *Engine) DeployRecovered(ctx context.Context, name, artifactPath string)
 		return err
 	}
 	return e.Deploy(ctx, name, 0, "offsite")
+}
+
+// powerOffConcurrency is how many apps stop at once before a reboot or
+// shutdown: enough that twenty apps are down in seconds, few enough that
+// twenty compose processes don't land on the box at once.
+const powerOffConcurrency = 6
+
+// QuiesceForPowerOff stops every app that is meant to be running, before
+// fogd powers the host off. Left to the host's own shutdown, Docker stops
+// every container at once: the shared Postgres goes down under apps still
+// serving requests and running jobs, and each one reports the lost
+// connection as an error. Stopped here first, nothing is connected to
+// Postgres (or anything else fog runs) when it goes.
+//
+// Within an app the processes that do the work (the main service and its
+// workers) stop before the helpers they use (aux services such as Redis),
+// which compose's depends_on alone doesn't promise for workers.
+//
+// Desired state is left as it is: these apps are to run again after the
+// reboot, and the boot pass (ReapplyRules) starts them. Each app's lock is
+// taken and kept, so no health restart, retry or deploy brings an app back
+// up between here and the power going off; a deploy that holds its lock
+// past ctx is not waited for, and its app is stopped anyway.
+//
+// resume undoes it for when the power-off itself fails: it lets the locks
+// go and starts the apps it stopped.
+func (e *Engine) QuiesceForPowerOff(ctx context.Context) (resume func(context.Context)) {
+	names := e.runningApps()
+	var (
+		mu      sync.Mutex
+		unlocks []func()
+		stopped []string
+		sem     = make(chan struct{}, powerOffConcurrency)
+		wg      sync.WaitGroup
+		began   = time.Now()
+	)
+	for _, name := range names {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			unlock := e.lockBy(ctx, name)
+			if err := e.stopForPowerOff(ctx, name); err != nil {
+				e.Log.Warn("stopping an app before power-off", "app", name, "err", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if unlock != nil {
+				unlocks = append(unlocks, unlock)
+			}
+			stopped = append(stopped, name)
+		})
+	}
+	wg.Wait()
+	e.Log.Info("apps stopped for power-off", "apps", len(stopped), "took", time.Since(began).Round(time.Millisecond))
+	return func(ctx context.Context) {
+		for _, u := range unlocks {
+			u()
+		}
+		if err := e.StartApps(ctx, stopped, "system"); err != nil {
+			e.Log.Warn("starting apps again after a failed power-off", "err", err)
+		}
+	}
+}
+
+// lockBy takes the app's lock, waiting no later than ctx's end; nil means
+// it wasn't had in time.
+func (e *Engine) lockBy(ctx context.Context, name string) func() {
+	for {
+		if unlock, ok := e.tryLock(name); ok {
+			return unlock
+		}
+		select {
+		case <-ctx.Done():
+			e.Log.Warn("app busy at power-off; stopping it anyway", "app", name)
+			return nil
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// stopForPowerOff stops one app's containers, its workers before its
+// helpers, without touching its desired state or the audit log (the
+// reboot or shutdown is the entry there).
+func (e *Engine) stopForPowerOff(ctx context.Context, name string) error {
+	if app, err := e.Store.AppByName(name); err == nil && app.CurrentRev > 0 {
+		if _, spec, err := SpecAt(e.Store, app.ID, app.CurrentRev); err == nil && len(spec.Aux) > 0 {
+			front := []string{"stop", name}
+			for _, p := range spec.Processes {
+				front = append(front, name+"-"+p.Name)
+			}
+			if err := execx.Step(ctx, lifecycleTimeout, "stop", e.Mat.ComposeCmd(ctx, name, front...)); err != nil {
+				e.Log.Warn("stopping an app's processes before its helpers", "app", name, "err", err)
+			}
+		}
+	}
+	defer e.NoteStopped(name)
+	return execx.Step(ctx, lifecycleTimeout, "stop", e.Mat.ComposeCmd(ctx, name, "stop"))
 }

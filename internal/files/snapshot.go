@@ -435,6 +435,25 @@ func (m *Manager) scheduledHour() (int, bool) {
 	return h, true
 }
 
+// overdue says whether Drive's newest snapshot, taken at last ("" for none
+// yet), is too old. Before the first one, what counts is how long there has
+// been an hour to take it at: a server set up this afternoon owes nothing
+// until a night has passed. Nor does an empty Drive, ever.
+func (m *Manager) overdue(last string, now time.Time) bool {
+	since, err := time.Parse(time.RFC3339, last)
+	if last == "" {
+		since, err = m.Store.SettingChangedAt(backup.SettingBackupHourUTC)
+	}
+	if err != nil || now.Sub(since) <= staleAfter {
+		return false
+	}
+	if last == "" {
+		has, _ := hasContent(m.Root())
+		return has
+	}
+	return true
+}
+
 // checkStaleness is the dead-man's switch: scheduled, and the newest
 // snapshot missing or older than staleAfter, raises a notice (and one
 // ntfy a day). Nothing to say when there is nothing to back up yet.
@@ -447,21 +466,9 @@ func (m *Manager) checkStaleness(now time.Time) {
 		return
 	}
 	last, _ := m.Store.LatestFileSnapshotAt()
-	stale := last == ""
-	if !stale {
-		if t, err := time.Parse(time.RFC3339, last); err == nil {
-			stale = now.Sub(t) > staleAfter
-		}
-	}
-	if !stale {
+	if !m.overdue(last, now) {
 		m.Store.DismissNoticeByKind(NoticeFilesBackupStale, "")
 		return
-	}
-	// A fresh install with an empty root has nothing overdue.
-	if last == "" {
-		if has, _ := hasContent(m.Root()); !has {
-			return
-		}
 	}
 	m.Store.CreateNotice(NoticeFilesBackupStale, "", "Drive backup is overdue",
 		"The nightly Drive snapshot has not landed in over a day. If the backup directory is on a NAS, check that the share is mounted (Settings → Storage → Disks & shares).")
@@ -522,17 +529,7 @@ func (m *Manager) BackupStatus(now time.Time) BackupStatus {
 				next = next.Add(24 * time.Hour)
 			}
 			st.NextAt = next.Format(time.RFC3339)
-			st.Stale = st.LastAt == ""
-			if !st.Stale {
-				if t, err := time.Parse(time.RFC3339, st.LastAt); err == nil {
-					st.Stale = now.Sub(t) > staleAfter
-				}
-			}
-			if st.LastAt == "" {
-				if has, _ := hasContent(m.Root()); !has {
-					st.Stale = false
-				}
-			}
+			st.Stale = m.overdue(st.LastAt, now)
 		}
 	}
 	return st

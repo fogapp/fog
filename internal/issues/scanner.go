@@ -82,6 +82,23 @@ type Scanner struct {
 	// or checkout is an fs.ErrNotExist.
 	RepoFile func(app, name string) ([]byte, error)
 
+	// CatalogManifest is the catalog entry an app was installed from, as
+	// the catalog has it now, and what to call it (check_manifest.go); nil,
+	// or false, when the app didn't come from a catalog fog still reads.
+	CatalogManifest func(app store.App, current *apps.AppSpec) (spec *apps.AppSpec, label string, ok bool)
+
+	// Asked names the environment an app's store page asks for when it is
+	// installed (check_manifest.go); nil answers none.
+	Asked func(app store.App, current *apps.AppSpec) []string
+
+	// Wants names the apps an app can be connected to from its Integrations
+	// tab; nil answers none.
+	Wants func(app store.App) ([]string, error)
+
+	// SettingUp answers whether first-run setup is still installing apps.
+	// The loops wait for it: half of what they'd find is only not done yet.
+	SettingUp func() bool
+
 	// Apps asks the apps that report their own issues (check_reported.go);
 	// nil asks none.
 	Apps *appcall.Caller
@@ -104,7 +121,22 @@ type Scanner struct {
 // late enough for NAS mounts and the boot reconcile to settle, early
 // enough that the Inbox isn't empty all morning.
 func (sc *Scanner) Loop(ctx context.Context, interval time.Duration) {
-	loop.Every(ctx, 3*time.Minute, interval, sc.Sweep)
+	loop.Run(ctx, 3*time.Minute, nil, sc.unlessSettingUp(interval, sc.Sweep))
+}
+
+// setupWait is how soon a loop looks again while setup is installing apps.
+const setupWait = time.Minute
+
+// unlessSettingUp is fn as a loop's pass: every interval, but not while
+// first-run setup is installing apps. A scan someone asks for still runs.
+func (sc *Scanner) unlessSettingUp(interval time.Duration, fn func(context.Context)) func(context.Context) time.Duration {
+	return func(ctx context.Context) time.Duration {
+		if sc.SettingUp != nil && sc.SettingUp() {
+			return setupWait
+		}
+		fn(ctx)
+		return interval
+	}
 }
 
 // LastScan reports when the last sweep completed ("" before the first).

@@ -5,10 +5,11 @@
 // Below them, what recently happened to your sign-in: fog also tells you of
 // each change through your notifications (push, ntfy), set just below.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, type AccountEvent, type PersonCredential } from "../../api";
-import { confirmFirst } from "../../lib/reauth";
+import { passkeyTrouble } from "../../lib/passkeyOffer";
+import { confirmFirst, resumed } from "../../lib/reauth";
 import { ErrorLine, LoadError, Loading, errorText, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
 import { useConfirm } from "../../components/ConfirmDialog";
@@ -16,22 +17,11 @@ import Field from "../../components/Field";
 import { StatusLine } from "../../components/Section";
 import SettingsLink from "../../components/SettingsLink";
 import NotificationSettings from "../../components/NotificationSettings";
-import { passkeysSupported, registerPasskey } from "../../lib/webauthn";
+import { deviceLabel, passkeysSupported, registerPasskey } from "../../lib/webauthn";
 import { useErrorLine } from "../../lib/useErrorLine";
 import { formatDate, formatDateTime } from "../../lib/format";
 import { SettingsPage } from "./Frame";
 import { personMeQuery } from "../../queries";
-
-// A guess at the device for a new passkey's label, editable before adding.
-function deviceLabel(): string {
-  const ua = navigator.userAgent;
-  if (/iPhone/.test(ua)) return "iPhone";
-  if (/iPad/.test(ua)) return "iPad";
-  if (/Android/.test(ua)) return "Android";
-  if (/Mac/.test(ua)) return "Mac";
-  if (/Windows/.test(ua)) return "Windows PC";
-  return "This device";
-}
 
 export default function SignIn() {
   const [ask, dialog] = useConfirm();
@@ -41,11 +31,23 @@ export default function SignIn() {
   const [adding, setAdding] = useState(false);
   const err = useErrorLine();
   const add = useMutation({
-    mutationFn: () => registerPasskey(label.trim() || deviceLabel()),
+    mutationFn: (name: string) => registerPasskey(name.trim() || deviceLabel()),
     onMutate: err.clear,
     onSuccess: () => { setAdding(false); setLabel(""); return qc.invalidateQueries({ queryKey: personMeQuery.queryKey }); },
-    onError: (e) => { if (!confirmFirst(e, "Your sign-in")) err.set(errorText(e, "The passkey wasn't added")); },
+    onError: (e, name) => { if (!confirmFirst(e, "Your sign-in", { act: "passkey", data: name })) err.set(errorText(passkeyTrouble(e), "The passkey wasn't added")); },
   });
+  // Back from confirming: carry on with the passkey they were adding. Some
+  // browsers make one only on a press, so the form is open too, saying so.
+  const { mutate: addNamed } = add;
+  useEffect(() => {
+    const was = resumed("passkey");
+    if (!was) return;
+    setLabel(was.data ?? "");
+    setAdding(true);
+    addNamed(was.data ?? "", {
+      onError: (e) => { if (e instanceof DOMException && e.name === "NotAllowedError") err.set("That's confirmed. Press Add passkey to finish."); },
+    });
+  }, [addNamed, err]);
   const remove = useMutation({
     mutationFn: (id: number) => del(`/api/people/me/credentials/${id}`),
     onMutate: err.clear,
@@ -59,7 +61,7 @@ export default function SignIn() {
 
   return (
     <SettingsPage
-      description={<>How you, <span className="font-mono">{me.data?.person.handle ?? "…"}</span>, sign in to fog — and to the apps that sign you in with fog. An app that asks for a passkey takes one of these.</>}
+      description={<>How you, <span className="font-mono">{me.data?.person.handle ?? "…"}</span>, sign in to fog — and to the apps that sign you in with fog. An app that asks for a passkey takes your password until you add one, and only a passkey after.</>}
       actions={
         !adding && canAdd && (
           <Button onClick={() => { setAdding(true); setLabel(deviceLabel()); err.clear(); }}>Add passkey</Button>
@@ -110,7 +112,7 @@ export default function SignIn() {
           className="space-y-4 rounded-lg border border-veil-edge bg-veil p-4"
           onSubmit={(e) => {
             e.preventDefault();
-            add.mutate();
+            add.mutate(label);
           }}
         >
           <div className="max-w-sm">

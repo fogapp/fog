@@ -521,8 +521,13 @@ type Review struct {
 	Reaches []string `json:"reaches"`
 	// RawSockets: the app keeps CAP_NET_RAW (acknowledgeRawSockets), with
 	// which it can forge addresses on its network.
-	RawSockets bool     `json:"rawSockets,omitempty"`
-	Warnings   []string `json:"warnings"`
+	RawSockets bool `json:"rawSockets,omitempty"`
+	// Lan is each service on the household LAN, "service at address", and
+	// Devices each host device a service is handed, "service: path"
+	// (lanaccess.go). Confirming the review approves them.
+	Lan      []string `json:"lan"`
+	Devices  []string `json:"devices"`
+	Warnings []string `json:"warnings"`
 	// Leftovers is what an app deleted under this name, its data kept,
 	// left behind — and this app would take over (Engine.Leftovers).
 	// Confirming needs the operator's say-so to adopt it.
@@ -572,7 +577,7 @@ func BuildReview(app string, s *AppSpec, dataDirs ...string) Review {
 		Env:        reviewEnvNames(s),
 		RawSockets: s.AcknowledgeRawSockets,
 		EnvLinks:   reviewEnvLinks(s), ReachAsked: append([]string{}, s.Reach...),
-		Reaches:  []string{},
+		Reaches: []string{}, Lan: []string{}, Devices: []string{},
 		Warnings: []string{}, Leftovers: []string{}, Network: "shared", SealedPeer: s.SealedPeer,
 		Signin: s.Signin != nil, Postgres: s.Needs != nil && s.Needs.Postgres != nil,
 	}
@@ -622,6 +627,11 @@ func BuildReview(app string, s *AppSpec, dataDirs ...string) Review {
 		for _, v := range a.Volumes {
 			add(a.Name, v)
 		}
+		for _, mt := range a.Mounts {
+			if v, ok := s.MountedVolume(mt); ok {
+				add(a.Name, v)
+			}
+		}
 	}
 	for _, p := range s.Ports {
 		rp := ReviewPort{HostPort: p.EffectiveHostPort(), Port: p.Port, Protocol: p.EffectiveProtocol(), LowPort: p.EffectiveHostPort() < 1024}
@@ -644,6 +654,14 @@ func BuildReview(app string, s *AppSpec, dataDirs ...string) Review {
 		if f.Exec {
 			r.ExecFiles = append(r.ExecFiles, f.Mount)
 		}
+	}
+	for _, u := range s.LanUses() {
+		r.Lan = append(r.Lan, u.Service+" at "+u.Address)
+		r.Warnings = append(r.Warnings, fmt.Sprintf("%s joins your home network at %s — it can see and talk to every device on it", u.Service, u.Address))
+	}
+	for _, u := range s.DeviceUses() {
+		r.Devices = append(r.Devices, u.Service+": "+u.Device.Path)
+		r.Warnings = append(r.Warnings, fmt.Sprintf("%s is handed the device %s", u.Service, u.Device.Path))
 	}
 	return r
 }

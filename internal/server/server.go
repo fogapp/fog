@@ -43,6 +43,7 @@ import (
 	"gitea.lan/matthew/fog/internal/offsite"
 	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/pg"
+	"gitea.lan/matthew/fog/internal/pgwatch"
 	"gitea.lan/matthew/fog/internal/proxy"
 	"gitea.lan/matthew/fog/internal/push"
 	"gitea.lan/matthew/fog/internal/selfupdate"
@@ -61,6 +62,9 @@ import (
 
 type Server struct {
 	cfg config.Config
+	// manuals holds fog's docs and each app's manual, read once per
+	// deployed commit (manual_handlers.go).
+	manuals manualCache
 	// mechanic runs the Maintenance page's cases.
 	mechanic *maintenance.Mechanic
 	// self is fog's own entry on the Maintenance page; nil without an
@@ -99,12 +103,15 @@ type Server struct {
 	// pgUpgrader moves the shared Postgres to a newer major; nil (tests)
 	// makes the Postgres surface report itself as not wired.
 	pgUpgrader *pg.Upgrader
+	pgWatch    *pgwatch.Watcher
 	limiter    *auth.RateLimiter
 	// signinLimitsState is sign-in's per-account and per-address buckets
 	// (signin_handlers_limits.go), built on first use.
 	signinLimitsState signinLimiters
 	// ceremonies holds in-flight WebAuthn challenges for people (passkeys).
 	ceremonies *people.Ceremonies
+	// setupMoves holds setup's moves to fog's own address (setup_passkey.go).
+	setupMoves *ttlmap.Map[string, setupMove]
 	// push reaches a person where they asked to be reached (internal/push):
 	// fog's own account notices and any app's (/app/v1/notify).
 	push *push.Sender
@@ -150,6 +157,11 @@ type Server struct {
 	catalogs    *catalog.Registry
 	catalogWake chan struct{}
 	startedAt   time.Time
+	// The setup guide (setup_guide.go): guideMu serializes what it saves,
+	// setupJobMu the work it set off, and setupWake starts that at once.
+	guideMu    sync.Mutex
+	setupJobMu sync.Mutex
+	setupWake  chan struct{}
 
 	// Background work handlers start (goSafe): its parent context, and what
 	// Shutdown waits on. bgClosed refuses new tasks once shutdown began.
@@ -219,6 +231,9 @@ type Deps struct {
 	Offsite *offsite.Manager
 	// Connectivity is the Internet monitor; nil (tests) reads as online.
 	Connectivity *connectivity.Monitor
+	// PGWatch is the shared Postgres's outage record; nil (tests) files
+	// every error as it comes.
+	PGWatch *pgwatch.Watcher
 	// HomeDNS is the household's DNS server; nil (tests) gets one over the
 	// same store that is never run.
 	HomeDNS *homedns.Server
@@ -245,6 +260,10 @@ type Hooks struct {
 	// another app's folders hear when its spec changes (wiring.go). It runs
 	// off the request, since it may revise other apps.
 	SpecChanged func(ctx context.Context, name string)
+	// SyncSignals is apps.Engine's SyncSignals: at each deploy of an app,
+	// the providers it is connected to are told the signals it sends them
+	// (integrations.Service.SyncSignals).
+	SyncSignals func(ctx context.Context, app *store.App, spec *apps.AppSpec, was, now *apps.Declared) []string
 }
 
 // Hooks returns the server's hooks, for main to install.
@@ -255,6 +274,9 @@ func (s *Server) Hooks() Hooks {
 		FilesChanged: s.notifyAppsFilesChanged,
 		SpecChanged: func(_ context.Context, name string) {
 			s.goSafe("wiring", func() { s.onSpecChanged(s.bgContext(), name) })
+		},
+		SyncSignals: func(ctx context.Context, app *store.App, spec *apps.AppSpec, was, now *apps.Declared) []string {
+			return s.integrations().SyncSignals(ctx, app, spec, was, now)
 		},
 	}
 }
@@ -296,8 +318,10 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		conn:          deps.Connectivity,
 		homeDNS:       deps.HomeDNS,
 		pgUpgrader:    deps.PGUpgrader,
+		pgWatch:       deps.PGWatch,
 		limiter:       auth.NewRateLimiter(10, 15*time.Minute),
 		ceremonies:    people.NewCeremonies(),
+		setupMoves:    ttlmap.New[string, setupMove](setupMoveTTL, 16),
 		connectNonces: ttlmap.New[string, []byte](connectNonceTTL, 0),
 		flareProc:     &flare.Processor{Store: st, Log: log, Forward: flareForward},
 		feedbackFwd:   deps.Feedback,
@@ -315,6 +339,9 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 	srv.bgCtx, srv.bgCancel = context.WithCancel(context.Background())
 	srv.diskSizer.docker = srv.dockerDiskUsage
 	srv.flareProc.Notify = srv.notify
+	if deps.PGWatch != nil {
+		srv.flareProc.Outages = deps.PGWatch
+	}
 	srv.pushNotify = srv.notify
 	srv.push = deps.Push
 	mcpSrv := mcpserver.NewServer(mcpserver.Deps{
@@ -346,6 +373,8 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		srv.mechanic.Sweep, srv.mechanic.LastSweep = deps.Issues.Sweep, deps.Issues.LastScan
 	}
 	srv.mechanic.Recover()
+	srv.addMaintenanceTools(mcpSrv)
+	srv.addDocsTools(mcpSrv)
 	srv.flareProc.OnTransition = srv.mechanic.Noticed
 	// Both reach apps at their public names, which stop resolving when the
 	// Internet is down; this client then dials the proxy on this machine.
@@ -355,6 +384,7 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 	})
 	srv.scim = &signin.Provisioner{Store: st, Vault: deps.Vault, Log: log,
 		Instance: srv.fed.RequireInstanceID,
+		Base:     srv.fogURL,
 		HTTP:     ownApps,
 	}
 	srv.logouts = &signin.Deliverer{
@@ -369,6 +399,7 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 	}
 	srv.catalogs = newCatalogRegistry(srv)
 	srv.catalogWake = make(chan struct{}, 1)
+	srv.setupWake = make(chan struct{}, 1)
 	return srv
 }
 
@@ -414,6 +445,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/setup/restore-kit", s.handleRestoreKit)
 	mux.HandleFunc("POST /api/setup/restore-offsite", s.handleRestoreOffsite)
 	mux.HandleFunc("GET /api/setup/claim", s.handleSetupClaim)
+	mux.HandleFunc("GET /api/setup/continue", s.handleSetupContinue)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	// Git-push webhooks: token-in-path auth, no session.
 	mux.HandleFunc("POST /hooks/{name}/{token}", s.handleWebhook)
@@ -460,6 +492,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /app/v1/events", s.handleAppEventsPublish)
 	mux.HandleFunc("GET /app/v1/events", s.handleAppEventsRead)
 	mux.HandleFunc("GET /app/v1/connections", s.handleAppConnections)
+	// The apps on the other end of a want with the caller, and where an
+	// operator connects them (integrations_handlers.go).
+	mux.HandleFunc("GET /app/v1/integrations", s.handleAppIntegrations)
 	// An app notifying a person, where they asked to be reached
 	// (app_notify_handlers.go, docs/notify-contract.md).
 	mux.HandleFunc("POST /app/v1/notify", s.handleAppNotify)
@@ -536,6 +571,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/people/logout", s.handleLogout)
 	// A signed-in person (member or operator) managing their own self.
 	person("GET /api/people/me", s.handlePersonMe)
+	// The person's profile: the name and picture every app shows
+	// (profile_handlers.go). The picture itself is public by its key.
+	person("PATCH /api/people/me", s.handleUpdateOwnProfile)
+	person("PUT /api/people/me/avatar", s.handlePutOwnAvatar)
+	person("DELETE /api/people/me/avatar", s.handleDeleteOwnAvatar)
+	mux.HandleFunc("GET /avatar/{key}", s.handleAvatar)
+	// "Continue as": the person choosing to sign in to an app as themselves.
+	person("POST /api/signin/continue", s.handleSigninContinue)
 	// Whether the Internet can be reached: for every signed-in person, so
 	// a member's home page can say why an app's name will not open.
 	person("GET /api/connectivity", s.handleConnectivity)
@@ -550,12 +593,19 @@ func (s *Server) Handler() http.Handler {
 	// Push subscriptions, their ntfy topic, their quiet hours.
 	person("GET /api/people/me/notifications", s.handleNotifyPrefs)
 	person("PUT /api/people/me/notifications", s.handlePutNotifyPrefs)
+	// The person's sidebar (sidebar_handlers.go): its order, what they
+	// took out of it, their folders and which app is in which.
+	person("GET /api/people/me/sidebar", s.handleSidebarPrefs)
+	person("PUT /api/people/me/sidebar", s.handlePutSidebarPrefs)
 	person("GET /api/push/vapid", s.handlePushVAPID)
 	person("PUT /api/push/subscription", s.handlePushSubscribe)
 	person("DELETE /api/push/subscription", s.handlePushUnsubscribe)
 	// MCP tool server: bearer MCP token, no session. How AI clients manage
 	// the box (see internal/mcpserver).
 	mux.Handle("/mcp", s.mcpAuthed(s.mcpHandler))
+	// fog-admin/1: bearer admin token, no session. How a script or the fog
+	// CLI drives the box without a browser (docs/admin-contract.md).
+	s.adminRoutes(mux)
 	// Files for desktops: WebDAV behind an app password (files_access_handlers.go).
 	dav := s.davAuthed(davHeaders(s.files.DAVHandler("/dav")))
 	mux.Handle("/dav", dav)
@@ -567,6 +617,14 @@ func (s *Server) Handler() http.Handler {
 	// Authenticated API.
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	person("GET /api/auth/me", s.handleMe)
+	// The rest of first-run setup, once there is an account (setup_guide.go).
+	admin("GET /api/setup/guide", s.handleGetGuide)
+	admin("PUT /api/setup/guide", s.handlePutGuide)
+	admin("POST /api/setup/guide/install", s.handleGuideInstall)
+	admin("GET /api/setup/guide/passphrase", s.handleGuidePassphrase)
+	admin("POST /api/setup/guide/move", s.handleSetupMove)
+	admin("POST /api/setup/guide/finish", s.handleFinishGuide)
+
 	admin("GET /api/system", s.handleSystem)
 	admin("GET /api/system/metrics", s.handleSystemMetrics)
 	admin("GET /api/settings", s.handleGetSettings)
@@ -574,6 +632,9 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/settings/mcp-tokens", s.handleListMCPTokens)
 	admin("POST /api/settings/mcp-tokens", s.handleCreateMCPToken)
 	admin("DELETE /api/settings/mcp-tokens/{id}", s.handleDeleteMCPToken)
+	admin("GET /api/settings/admin-tokens", s.handleListAdminTokens)
+	admin("POST /api/settings/admin-tokens", s.handleCreateAdminToken)
+	admin("DELETE /api/settings/admin-tokens/{id}", s.handleDeleteAdminToken)
 	admin("GET /api/maintenance/provider", s.handleGetMaintenanceProvider)
 	admin("PUT /api/maintenance/provider", s.handlePutMaintenanceProvider)
 	admin("POST /api/maintenance/provider/think", s.handleConnectMechanicThink)
@@ -605,6 +666,16 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/maintenance/handoffs", s.handleListHandoffs)
 	admin("POST /api/maintenance/handoffs", s.handleHandOff)
 	admin("DELETE /api/maintenance/handoffs/{id}", s.handleTakeBack)
+	admin("GET /api/maintenance/patch", s.handleGetPatchLink)
+	admin("PUT /api/maintenance/patch", s.handlePutPatchLink)
+	admin("DELETE /api/maintenance/patch", s.handleForgetPatch)
+	admin("POST /api/maintenance/patch/enroll", s.handleEnrollPatch)
+	admin("POST /api/maintenance/patch/enroll/poll", s.handlePollPatchEnroll)
+	admin("POST /api/maintenance/cases/{id}/share-fit", s.handleShareFit)
+	admin("GET /api/maintenance/apps/{name}/patch/listings", s.handlePatchListings)
+	admin("POST /api/maintenance/apps/{name}/patch/install", s.handleInstallFromPatch)
+	admin("GET /api/maintenance/apps/{name}/patches/{sha}/publish", s.handleDraftPublish)
+	admin("POST /api/maintenance/apps/{name}/patches/{sha}/publish", s.handlePublishToPatch)
 	admin("GET /api/maintenance/settings", s.handleGetMaintenanceSettings)
 	admin("PUT /api/maintenance/settings", s.handlePutMaintenanceSettings)
 	admin("GET /api/audit", s.handleAudit)
@@ -641,11 +712,24 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/apps/{name}/integrations", s.handleListIntegrations)
 	admin("POST /api/apps/{name}/integrations", s.handleConnectIntegration)
 	admin("DELETE /api/apps/{name}/integrations/{provider}", s.handleDisconnectIntegration)
+	admin("GET /api/apps/{name}/integrations/{provider}/return", s.handleIntegrationReturnAddress)
 	admin("GET "+integrations.ReturnPath, s.handleIntegrationReturn)
 	admin("DELETE /api/apps/{name}", s.handleDeleteApp)
 	admin("GET /api/apps/{name}/logs", s.handleAppLogs)
 	admin("GET /api/apps/{name}/container", s.handleAppContainer)
 	admin("POST /api/apps/{name}/volumes/{volume}/move", s.handleAppVolumeMove)
+	// Manuals (manual_handlers.go, docs/docs-contract.md): every person
+	// reads the manuals of the apps they may open, and fog's own.
+	person("GET /api/docs", s.handleDocsIndex)
+	person("GET /api/docs/search", s.handleDocsSearch)
+	person("GET /api/docs/{source}/{path...}", s.handleDocsPage)
+	person("POST /api/docs/report", s.handleDocsReport)
+	mux.HandleFunc("GET /docs/llms.txt", s.handleDocsLLMs)
+	// The help sheet an app opens over itself (docs_help.go): framed by the
+	// app, so rendered here, read-only, with no script.
+	mux.HandleFunc("GET /docs-help/{source}", s.handleDocsHelp)
+	mux.HandleFunc("GET /docs-help/{source}/{path...}", s.handleDocsHelp)
+	mux.HandleFunc("GET /docs/{source}/{path...}", s.handleDocsMarkdown)
 	admin("GET /api/apps/{name}/docs", s.handleAppDocs)
 	admin("GET /api/apps/{name}/docs/{file}", s.handleAppDoc)
 	admin("POST /api/apps/{name}/test-connection", s.handleTestConnection)
@@ -655,8 +739,10 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/deploys", s.handleLiveDeploys)
 	admin("POST /api/apps/{name}/deploy/cancel", s.handleCancelDeploy)
 	admin("GET /api/apps/{name}/exec", s.handleAppExec)
+	admin("GET /api/apps/{name}/psql", s.handleAppPsql)
 	admin("GET /api/apps/{name}/export", s.handleExportApp)
 	admin("POST /api/apps/{name}/manifest", s.handleManifestMerge)
+	admin("GET /api/apps/{name}/origin", s.handleAppOrigin)
 	admin("POST /api/apps/import-compose", s.handleImportCompose)
 	admin("POST /api/apps/import", s.handleImportManifest)
 	admin("GET /api/apps/{name}/review", s.handleAppReview)

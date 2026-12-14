@@ -210,7 +210,7 @@ func TestIDTokenStatesWhenFogsSessionEnds(t *testing.T) {
 		t.Fatalf("%s = %v, want %d", oidc.ClaimSessionExpires, c[oidc.ClaimSessionExpires], sess.ExpiresAt.Unix())
 	}
 	disc := do(t, f.srv.Handler(), "GET", "/.well-known/openid-configuration", "", onFogHost)
-	if !strings.Contains(disc.Body.String(), oidc.ClaimSessionExpires) || strings.Contains(disc.Body.String(), `"picture"`) {
+	if !strings.Contains(disc.Body.String(), oidc.ClaimSessionExpires) {
 		t.Fatalf("discovery claims: %s", disc.Body)
 	}
 }

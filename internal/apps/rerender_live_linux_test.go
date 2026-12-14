@@ -599,7 +599,7 @@ func TestLiveImageLabelCannotDodgeTheDisarm(t *testing.T) {
 	if pol, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", oldID); pol != "no" {
 		t.Errorf("the old render, wearing the image's fog.rules=2, kept restart %q", pol)
 	}
-	if pol, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", curID); pol != "unless-stopped" {
+	if pol, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", curID); pol != RestartPolicy {
 		t.Errorf("today's render lost its restart policy: %q", pol)
 	}
 }
@@ -707,7 +707,7 @@ func TestLiveStartsRunTheImagesTheyRan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range cs {
-		if pol, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", c.ID); pol != "unless-stopped" {
+		if pol, _ := docker("inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", c.ID); pol != RestartPolicy {
 			t.Errorf("%s kept restart policy %q", c.ID, pol)
 		}
 	}

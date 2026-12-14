@@ -9,12 +9,12 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
-import { put } from "../../api";
+import { put, type CatalogEntry } from "../../api";
 import AppIcon from "../../components/AppIcon";
 import CertifiedBadge from "../../components/CertifiedBadge";
 import PageHeader from "../../components/PageHeader";
 import { ErrorLine, LoadError, Loading } from "../../components/Async";
-import Field, { FilterInput, TextArea } from "../../components/Field";
+import Field, { TextArea } from "../../components/Field";
 import Toggle from "../../components/Toggle";
 import { useApps } from "../../lib/useApps";
 import { approx } from "../../lib/useCapacity";
@@ -25,6 +25,9 @@ import Catalogs from "./Catalogs";
 import { useSettingsForm } from "../settings/useSettingsForm";
 import { catalogQuery, settingsQuery } from "../../queries";
 import { DataTable } from "@/fog-ui/fog/data-table";
+import { applyConditions } from "@/fog-ui/fog/table-engine";
+import { TableFilterBar, TableFrame, type FilterField } from "@/fog-ui/fog/table-filter-bar";
+import { useUrlConditions } from "../../lib/useUrlConditions";
 
 export default function StoreSettings() {
   const qc = useQueryClient();
@@ -36,6 +39,7 @@ export default function StoreSettings() {
   const [saved, flashSaved] = useFlash(1500);
   const err = useErrorLine();
   const [filter, setFilter] = useState("");
+  const filters = useUrlConditions({ fields: ["category", "inStore"] });
 
   const enabled = new Set(catalog.data?.enabled ?? []);
 
@@ -62,8 +66,20 @@ export default function StoreSettings() {
   }
 
   const entries = catalog.data?.entries ?? [];
+  const categories = [...new Set(entries.map((e) => e.category).filter(Boolean))].sort();
+  const fields: FilterField<CatalogEntry>[] = [
+    { key: "category", label: "Category", kind: "choice", options: categories.map((c) => ({ value: c, label: c })), value: (e) => e.category },
+    {
+      key: "inStore",
+      label: "In store",
+      kind: "choice",
+      options: [{ value: "yes", label: "In the store" }, { value: "no", label: "Hidden" }],
+      value: (e) => (enabled.has(e.id) ? "yes" : "no"),
+      blank: false,
+    },
+  ];
   const q = filter.trim().toLowerCase();
-  const rows = entries.filter(
+  const rows = applyConditions(entries, fields, filters.conditions, filters.matchAll).filter(
     (e) => !q || e.title.toLowerCase().includes(q) || e.category.toLowerCase().includes(q) || e.description.toLowerCase().includes(q),
   );
 
@@ -78,16 +94,6 @@ export default function StoreSettings() {
       <div className="max-w-4xl space-y-4">
         {catalog.data && <Catalogs data={catalog.data} />}
         <AppSources unsourced={catalog.data?.unsourced ?? 0} />
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <FilterInput value={filter} onChange={setFilter} label="Filter the catalog" />
-          <span className="flex-1" />
-          {catalog.data && (
-            <span className="text-hint tabular-nums text-ink-muted">
-              {enabled.size} of {entries.length} in the store
-            </span>
-          )}
-          <span className="h-5 text-sm text-accent">{saved}</span>
-        </div>
         <ErrorLine error={err.error} />
         {/* The columns answer to the table's own width, not the window's:
             inside the Settings frame a wide window is still a narrow table,
@@ -99,13 +105,32 @@ export default function StoreSettings() {
           <LoadError label="Couldn't load the app catalog." error={catalog.error} onRetry={() => catalog.refetch()} />
         )}
         {catalog.data && (
-          <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
+          <TableFrame
+            top="3.5rem" // under the page header (Layout), which sticks too
+            toolbar={
+              <TableFilterBar
+                fields={fields}
+                {...filters}
+                search={{ value: filter, onChange: setFilter, placeholder: "Filter the catalog…" }}
+                count={rows.length}
+                noun="app"
+                actions={
+                  <>
+                    {saved && <span role="status" className="text-xs text-accent">{saved}</span>}
+                    <span className="px-1 text-xs tabular-nums text-ink-muted">
+                      {enabled.size} of {entries.length} in the store
+                    </span>
+                  </>
+                }
+              />
+            }
+          >
             <DataTable
               caption="App catalog"
               rows={rows}
               rowKey={(e) => e.id}
-              filtered={Boolean(q)}
-              noMatch={`Nothing matches “${filter.trim()}”.`}
+              filtered={Boolean(q) || filters.conditions.length > 0}
+              noMatch={q ? `Nothing matches “${filter.trim()}”.` : "Nothing matches these filters."}
               tableClassName="text-cell"
               columns={[
                 {
@@ -190,7 +215,7 @@ export default function StoreSettings() {
                 },
               ]}
             />
-          </div>
+          </TableFrame>
         )}
       </div>
     </div>

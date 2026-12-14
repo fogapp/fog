@@ -66,7 +66,7 @@ export default function Power() {
           <div className="space-y-2 text-center">
             <div className="flex justify-center"><Spinner size="h-6 w-6" /></div>
             <p className="text-sm font-medium text-ink">Rebooting the server…</p>
-            <p className="text-xs text-ink-muted">This page reloads itself when the box is back. Usually a minute or two.</p>
+            <p className="text-xs text-ink-muted">Each app is stopped first, then the box restarts. This page reloads itself when it's back — usually a minute or two.</p>
           </div>
         </div>
       )}
@@ -77,7 +77,7 @@ export default function Power() {
               <>
                 <div className="flex justify-center"><Spinner size="h-6 w-6" /></div>
                 <p className="text-sm font-medium text-ink">Shutting the server down…</p>
-                <p className="text-xs text-ink-muted">This page says so once the box has stopped answering.</p>
+                <p className="text-xs text-ink-muted">Each app is stopped first, then the box powers off. This page says so once it has stopped answering.</p>
               </>
             ) : halt.state === "off" ? (
               <>

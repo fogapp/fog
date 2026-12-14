@@ -78,21 +78,29 @@ function AppsSection() {
     },
     onError: (e) => flash(errorText(e, "Update check failed")),
   });
+  // Shift-click on either button skips the pre-update snapshot for that run
+  // only, as on the app page: the escape hatch when the snapshot is what
+  // fails or hangs. The app's spec is untouched.
+  const applyBody = (skipSnapshot: boolean) => (skipSnapshot ? { skipSnapshot } : undefined);
   const update = useMutation({
-    mutationFn: (name: string) => post(`/api/apps/${name}/update`),
-    onSuccess: refresh,
+    mutationFn: ({ name, skipSnapshot }: { name: string; skipSnapshot: boolean }) =>
+      post(`/api/apps/${name}/update`, applyBody(skipSnapshot)),
+    onSuccess: async (_, { skipSnapshot }) => {
+      await refresh();
+      if (skipSnapshot) flash("Started without a snapshot");
+    },
     onError: (e) => flash(errorText(e, "Update failed")),
   });
   // One at a time, in order, and the count reports what actually started —
   // the engine rejects an update on an app that is already deploying.
   const [applyingAll, setApplyingAll] = useState(false);
-  async function updateAll(names: string[]) {
+  async function updateAll(names: string[], skipSnapshot: boolean) {
     setApplyingAll(true);
     let started = 0;
     const failed: string[] = [];
     for (const name of names) {
       try {
-        await post(`/api/apps/${name}/update`);
+        await post(`/api/apps/${name}/update`, applyBody(skipSnapshot));
         started++;
       } catch (e) {
         failed.push(`${name}: ${errorText(e, "failed")}`);
@@ -100,7 +108,12 @@ function AppsSection() {
     }
     await refresh();
     setApplyingAll(false);
-    flash(failed.length > 0 ? `Started ${started} of ${names.length} — ${failed.join("; ")}` : `Started ${started} update${started === 1 ? "" : "s"}`);
+    const bare = skipSnapshot ? " without snapshots" : "";
+    flash(
+      failed.length > 0
+        ? `Started ${started} of ${names.length}${bare} — ${failed.join("; ")}`
+        : `Started ${started} update${started === 1 ? "" : "s"}${bare}`,
+    );
   }
 
   const rows = [...(status.data?.apps ?? [])].sort((a, b) => Number(b.updateAvailable) - Number(a.updateAvailable));
@@ -127,8 +140,9 @@ function AppsSection() {
           <Button onClick={() => checkAll.mutate()} disabled={checkAll.isPending || applyingAll}>
             {checkAll.isPending ? "Checking…" : "Check all now"}
           </Button>
-          {withUpdate.length > 1 && (
-            <Button variant="info" onClick={() => updateAll(withUpdate)} disabled={applyingAll || update.isPending}>
+          {withUpdate.length > 0 && (
+            <Button variant="info" onClick={(e) => updateAll(withUpdate, e.shiftKey)} disabled={applyingAll || update.isPending}
+              title="Shift-click to update without taking snapshots first">
               {applyingAll ? "Starting…" : `Update all (${withUpdate.length})`}
             </Button>
           )}
@@ -195,9 +209,10 @@ function AppsSection() {
                 srHeader: "Actions",
                 align: "right",
                 cell: (r) => {
-                  const busy = (update.isPending && update.variables === r.app) || deploying(r.app);
+                  const busy = (update.isPending && update.variables?.name === r.app) || deploying(r.app);
                   return r.updateAvailable ? (
-                    <Button size="sm" variant="info" onClick={() => update.mutate(r.app)} disabled={busy || applyingAll}>
+                    <Button size="sm" variant="info" onClick={(e) => update.mutate({ name: r.app, skipSnapshot: e.shiftKey })} disabled={busy || applyingAll}
+                      title="Shift-click to update without taking a snapshot first">
                       {busy ? "…" : "Update"}
                     </Button>
                   ) : null;

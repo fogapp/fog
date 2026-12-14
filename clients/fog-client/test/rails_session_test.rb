@@ -34,6 +34,20 @@ class RailsSessionTest < Minitest::Test
     stub_const_t(utils) { refute takes?(wrapped) }
   end
 
+  # refresh_profile! is optional, and a failing one never fails a sign-in.
+  def test_refresh_profile_is_optional_and_best_effort
+    assert_nil FogClient::Signin::Rails.refresh_profile(Plain.new, :account, :identity)
+
+    seen = []
+    keeps = Class.new { define_method(:refresh_profile!) { |account, identity| seen << [account, identity] } }
+    assert_nil FogClient::Signin::Rails.refresh_profile(keeps.new, :account, :identity)
+    assert_equal [[:account, :identity]], seen
+
+    fails = Class.new { def refresh_profile!(_account, _identity) = raise(ArgumentError, "no") }
+    error = FogClient::Signin::Rails.refresh_profile(fails.new, :account, :identity)
+    assert_kind_of ArgumentError, error
+  end
+
   private
 
   def stub_const_t(utils)

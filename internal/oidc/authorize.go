@@ -18,7 +18,7 @@ type AuthorizeRequest struct {
 	State         string    `json:"state,omitempty"`
 	Nonce         string    `json:"nonce,omitempty"`
 	CodeChallenge string    `json:"code_challenge"`
-	Prompt        string    `json:"prompt,omitempty"` // "", "none" or "login"
+	Prompt        string    `json:"prompt,omitempty"` // "", "none", "login" or "select_account"
 	MaxAge        *Duration `json:"max_age,omitempty"`
 	ACR           string    `json:"acr,omitempty"`
 	LoginHint     string    `json:"login_hint,omitempty"`
@@ -114,12 +114,14 @@ func ParseAuthorize(q url.Values, c *Client, pushed bool) (AuthorizeRequest, *Er
 	}
 
 	switch p := q.Get("prompt"); p {
-	case "", "none", "login":
+	case "", "none", "login", "select_account":
+		// select_account is what fog does anyway for an interactive
+		// sign-in: the "Continue as" page, with a way to switch.
 		req.Prompt = p
 	default:
-		// consent and select_account mean nothing on a household's fog;
-		// several values together is a request we would answer wrongly.
-		return fail(ErrInvalidRequest, "prompt must be none or login")
+		// consent means nothing on a household's fog; several values
+		// together is a request we would answer wrongly.
+		return fail(ErrInvalidRequest, "prompt must be none, login or select_account")
 	}
 
 	if raw := q.Get("max_age"); raw != "" {

@@ -131,13 +131,13 @@ func TestReleaseRefusesAnExposedSigningKey(t *testing.T) {
 }
 
 // Released binaries carry no build-machine paths and no record of this
-// private repo: every go build in release.sh and the Makefile uses
+// private repo: every go build in release.sh, release-image and the Makefile uses
 // -trimpath and -buildvcs=false, and a binary built that way passes
 // check-release-binaries.
 func TestReleaseBuildsTrimPaths(t *testing.T) {
 	t.Parallel()
 
-	for _, f := range []string{"../../scripts/release.sh", "../../Makefile"} {
+	for _, f := range []string{"../../scripts/release.sh", "../../scripts/release-image", "../../Makefile"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

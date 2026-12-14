@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"gitea.lan/matthew/fog/internal/issues"
+	"gitea.lan/matthew/fog/internal/manual"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -15,6 +16,40 @@ import (
 type issueView struct {
 	store.Issue
 	Category string `json:"category"`
+	// Explained is what the app's manual says of the issue: the code its id
+	// carries (docs/docs-contract.md, "Error codes"), and where to read it.
+	Explained *issueExplained `json:"explained,omitempty"`
+}
+
+type issueExplained struct {
+	Code  string `json:"code"`
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+// issueExplainer explains app-reported issues from the error codes of the
+// apps' manuals, read once for a whole list.
+func (s *Server) issueExplainer() func(store.Issue) *issueExplained {
+	list, err := s.readableManuals(docsReader{operator: true})
+	if err != nil {
+		return func(store.Issue) *issueExplained { return nil }
+	}
+	byApp := map[string]*cachedManual{}
+	for _, a := range list {
+		byApp[a.name] = a.c
+	}
+	return func(i store.Issue) *issueExplained {
+		c := byApp[i.AppName]
+		if i.Kind != issues.KindAppReported || c == nil {
+			return nil
+		}
+		code, ok := manual.CodeFor(c.errors, i.Subject)
+		if !ok {
+			return nil
+		}
+		return &issueExplained{Code: i.AppName + "/" + code.Code, Title: code.Title,
+			URL: "/docs/" + i.AppName + "/reference/errors#" + manual.Anchor(code.Code)}
+	}
 }
 
 func (s *Server) handleListIssues(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +79,9 @@ func (s *Server) handleListIssues(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	views := make([]issueView, 0, len(list))
+	explain := s.issueExplainer()
 	for _, i := range list {
-		views = append(views, issueView{Issue: i, Category: issues.Categories[i.Kind]})
+		views = append(views, issueView{Issue: i, Category: issues.Categories[i.Kind], Explained: explain(i)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issues":     views,

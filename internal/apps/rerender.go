@@ -63,6 +63,7 @@ func (e *Engine) waitForStorage(ctx context.Context, name string, err error) err
 // stopContainers stops every container of app, by its project and its
 // label alike.
 func (e *Engine) stopContainers(ctx context.Context, name string) {
+	defer e.NoteStopped(name)
 	execx.Run(e.Mat.ComposeCmd(ctx, name, "stop"))
 	if e.Docker == nil {
 		return
@@ -369,6 +370,7 @@ func (e *Engine) RulesRefused() map[string]string {
 // app for. A step that failed (a database not up yet) is tried again;
 // what the rules refuse is stopped and filed.
 func (e *Engine) ReapplyRules(ctx context.Context) {
+	defer func() { e.bootPassDone.Store(time.Now().UnixNano()) }()
 	e.disarmOldContainers(ctx)
 	e.grandfather(ctx)
 	pending := e.runningApps()
@@ -633,7 +635,7 @@ func (e *Engine) recordContainers(ctx context.Context, name, image string, spec 
 		return
 	}
 	for _, id := range rec.Containers {
-		if err := e.Docker.SetRestartPolicy(ctx, id, "unless-stopped"); err != nil {
+		if err := e.Docker.SetRestartPolicy(ctx, id, RestartPolicy); err != nil {
 			e.Log.Warn("giving a container its restart policy back", "app", name, "container", id, "err", err)
 		}
 	}

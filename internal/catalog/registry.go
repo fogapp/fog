@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -186,6 +187,8 @@ type Registry struct {
 	cats     map[string]*Catalog
 	status   map[string]*Status
 	entries  []Entry
+	packs    []Pack
+	steps    map[string]string
 	featured []string
 }
 
@@ -355,14 +358,26 @@ func (r *Registry) reload() {
 		ordered = append(ordered, c)
 	}
 	entries := Merge(ordered)
-	var featured []string
 	for _, c := range ordered {
+		for i := range entries {
+			entries[i].NeedsDomain = entries[i].NeedsDomain || slices.Contains(c.NeedsDomain, entries[i].ID)
+		}
+	}
+	packs := MergePacks(ordered, entries)
+	var featured []string
+	steps := map[string]string{}
+	for _, c := range ordered {
+		for id, what := range c.FirstSteps {
+			if _, taken := steps[id]; !taken {
+				steps[id] = what
+			}
+		}
 		featured = append(featured, c.Featured...)
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cats, r.entries, r.featured = cats, entries, featured
+	r.cats, r.entries, r.packs, r.steps, r.featured = cats, entries, packs, steps, featured
 	for _, rm := range remotes {
 		st := r.statusFor(rm.Name)
 		rd := reads[rm.Name]
@@ -417,6 +432,21 @@ func (r *Registry) Entries() []Entry {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return slices.Clone(r.entries)
+}
+
+// Packs is every catalog's packs, merged.
+func (r *Registry) Packs() []Pack {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.packs)
+}
+
+// FirstSteps is what is left for a person to do once an app is running, by
+// app id; the catalog higher in the list says it when two do.
+func (r *Registry) FirstSteps() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return maps.Clone(r.steps)
 }
 
 // Featured is what the store shows before the operator has chosen.

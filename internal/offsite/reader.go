@@ -123,17 +123,20 @@ func (r *Reader) FetchKit(ctx context.Context, name string, dst io.Writer) (int6
 	}
 	defer rc.Close()
 	var got atomic.Int64
+	// Read once here, not in the watchdog: the watchdog is not joined, so
+	// it may still be running when a test puts kitReadStall back.
+	stall := kitReadStall
 	go func() {
 		last, since := int64(-1), time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(kitReadStall / 4):
+			case <-time.After(stall / 4):
 			}
 			if n := got.Load(); n != last {
 				last, since = n, time.Now()
-			} else if time.Since(since) >= kitReadStall {
+			} else if time.Since(since) >= stall {
 				cancel()
 				return
 			}

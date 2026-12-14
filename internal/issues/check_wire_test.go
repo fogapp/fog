@@ -2,8 +2,10 @@ package issues
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/store"
@@ -77,8 +79,38 @@ func TestWireUnapprovedIssue(t *testing.T) {
 		{app: store.App{ID: 1, Name: "importer"}, spec: &apps.AppSpec{Env: map[string]string{"V": "http://vault:8200"}}},
 		{app: store.App{ID: 2, Name: "vault"}, spec: &apps.AppSpec{}},
 	}}
-	rep := checkWireUnapproved(context.Background(), sn)
+	sc := &Scanner{}
+	rep := sc.checkWireUnapproved(context.Background(), sn)
 	if len(rep.findings) != 1 || rep.findings[0].AppName != "importer" || rep.findings[0].Subject != "vault" {
 		t.Fatalf("findings = %+v", rep.findings)
+	}
+
+	// Its Integrations tab already offers to connect the two.
+	sc.Wants = func(app store.App) ([]string, error) {
+		if app.Name != "importer" || app.ID != 1 {
+			t.Errorf("asked about %+v", app)
+		}
+		return []string{"vault"}, nil
+	}
+	if rep := sc.checkWireUnapproved(context.Background(), sn); len(rep.findings) != 0 || len(rep.evaluated) != 1 {
+		t.Errorf("an app it can be connected to: %+v", rep)
+	}
+	sc.Wants = func(store.App) ([]string, error) { return nil, errors.New("unreadable") }
+	if rep := sc.checkWireUnapproved(context.Background(), sn); len(rep.evaluated) != 0 {
+		t.Errorf("not knowing must neither file nor resolve: %+v", rep)
+	}
+}
+
+// The loops hold off while setup installs apps, and look again soon.
+func TestLoopsWaitForSetup(t *testing.T) {
+	installing, swept := true, 0
+	sc := &Scanner{SettingUp: func() bool { return installing }}
+	pass := sc.unlessSettingUp(time.Hour, func(context.Context) { swept++ })
+	if wait := pass(context.Background()); swept != 0 || wait != setupWait {
+		t.Errorf("while installing: swept %d, next in %v", swept, wait)
+	}
+	installing = false
+	if wait := pass(context.Background()); swept != 1 || wait != time.Hour {
+		t.Errorf("once installed: swept %d, next in %v", swept, wait)
 	}
 }

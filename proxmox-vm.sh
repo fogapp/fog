@@ -5,8 +5,8 @@
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-vm.sh)"
 #
 # It imports Debian 13's official cloud image as the VM's disk, and cloud-init
-# installs Docker and fogd on first boot, leaving the first-run wizard
-# listening on :8080. With a terminal it asks (default settings / advanced);
+# installs Docker and fogd on first boot, leaving Fog's setup
+# waiting on :8080. With a terminal it asks (default settings / advanced);
 # without one it takes every value from the FOG_* environment variables
 # below.
 #
@@ -29,10 +29,15 @@ else
   BOLD=; DIM=; GRN=; YLW=; RED=; CYN=; RST=
 fi
 
-msg()  { printf '%s  ▸%s %s\n' "$CYN" "$RST" "$*"; }
-ok()   { printf '%s  ✔%s %s\n' "$GRN" "$RST" "$*"; }
-warn() { printf '%s  !%s %s\n' "$YLW" "$RST" "$*" >&2; }
-die()  { printf '%s  ✗ %s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
+# Once there is a VM, what is said here is also kept in a log on the node,
+# beside what the VM's console says.
+LOG=""
+note() { [ -z "$LOG" ] || printf '%s node  %s\n' "$(date +%T)" "$*" >> "$LOG" 2>/dev/null || true; }
+
+msg()  { note "$*"; printf '%s  ▸%s %s\n' "$CYN" "$RST" "$*"; }
+ok()   { note "$*"; printf '%s  ✔%s %s\n' "$GRN" "$RST" "$*"; }
+warn() { note "$*"; printf '%s  !%s %s\n' "$YLW" "$RST" "$*" >&2; }
+die()  { note "failed: $*"; printf '%s  ✗ %s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
 
 header() {
   printf '\n   %s░░░  fog%s\n' "$BOLD" "$RST"
@@ -47,6 +52,7 @@ header() {
 CREATED=0
 on_err() {
   local rc=$? line=${1:-?}
+  note "failed at line $line of proxmox-vm.sh (exit $rc): $BASH_COMMAND"
   printf '\n%s  ✗ failed at line %s (exit %s)%s\n' "$RED" "$line" "$rc" "$RST" >&2
   if [ "$CREATED" = 1 ]; then
     warn "VM $VMID was created and is left as-is:"
@@ -63,9 +69,9 @@ trap 'on_err $LINENO' ERR
 VMID="${FOG_VMID:-}"                        # default: cluster's next free id
 VM_HOSTNAME="${FOG_HOSTNAME:-fog}"          # also the .local name
 VM_PASSWORD="${FOG_ROOT_PASSWORD:-}"        # empty: root has no password
-DISK="${FOG_DISK:-32}"                      # GB — apps, images, backups live here
-CORES="${FOG_CORES:-2}"
-RAM="${FOG_RAM:-4096}"                      # MB
+DISK="${FOG_DISK:-64}"                      # GB — apps, images, backups live here
+CORES="${FOG_CORES:-4}"
+RAM="${FOG_RAM:-8192}"                      # MB
 CPU="${FOG_CPU:-host}"                      # host: every feature the node's CPU has
 STORAGE="${FOG_STORAGE:-}"                  # disk storage; asked/auto-picked
 ISO_STORAGE="${FOG_ISO_STORAGE:-}"          # where the cloud-init seed sits briefly
@@ -94,7 +100,7 @@ FOG_BRANCH="${FOG_BRANCH:-main}"
 FOG_MANIFEST_URL="${FOG_MANIFEST_URL:-}"
 FOG_RAW_BASE="${FOG_RAW_BASE:-}"
 FOG_TZ="${FOG_TZ:-}"                        # default: this node's timezone
-FOG_ADMIN_USER="${FOG_ADMIN_USER:-}"        # set both to skip the web wizard
+FOG_ADMIN_USER="${FOG_ADMIN_USER:-}"        # set both to create the account here
 FOG_ADMIN_PASSWORD="${FOG_ADMIN_PASSWORD:-}"
 FOG_SERVER_NAME="${FOG_SERVER_NAME:-}"      # display name; defaults to hostname
 FOG_BASE_DOMAIN="${FOG_BASE_DOMAIN:-}"      # e.g. home.example.com
@@ -115,9 +121,9 @@ asked for (with a terminal) or defaulted (without one).
   --vmid N                  FOG_VMID               next free id
   --hostname NAME           FOG_HOSTNAME           fog
   --root-password PW        FOG_ROOT_PASSWORD      (none — console login off)
-  --disk GB                 FOG_DISK               32
-  --cores N                 FOG_CORES              2
-  --ram MB                  FOG_RAM                4096
+  --disk GB                 FOG_DISK               64
+  --cores N                 FOG_CORES              4
+  --ram MB                  FOG_RAM                8192
   --cpu TYPE                FOG_CPU                host
   --storage NAME            FOG_STORAGE            asked / only images storage
   --iso-storage NAME        FOG_ISO_STORAGE        asked / only iso storage
@@ -139,18 +145,18 @@ asked for (with a terminal) or defaulted (without one).
   --manifest-url URL        FOG_MANIFEST_URL       resolved from --source
   --raw-base URL            FOG_RAW_BASE           resolved from --source
   --timezone TZ             FOG_TZ                 this node's timezone
-  --admin-user NAME         FOG_ADMIN_USER         (web wizard creates it)
-  --admin-password PW       FOG_ADMIN_PASSWORD     (web wizard creates it)
+  --admin-user NAME         FOG_ADMIN_USER         (created in the browser)
+  --admin-password PW       FOG_ADMIN_PASSWORD     (created in the browser)
   --server-name NAME        FOG_SERVER_NAME        hostname
   --base-domain DOMAIN      FOG_BASE_DOMAIN        none
   --yes                     FOG_YES=1              confirm the summary
   --dry-run                                        print qm create and stop
   --help
 
-Passing --admin-user and --admin-password completes Fog's first-run wizard
-unattended; the dashboard is then ready to sign in to. Passwords given on the
-command line are visible in this node's process list — prefer the env var, or
-leave them out and use the wizard.
+Passing --admin-user and --admin-password creates Fog's admin account
+unattended; the rest of setup is waiting when you first sign in. Passwords
+given on the command line are visible in this node's process list — prefer the
+env var, or leave them out and create the account in the browser.
 EOF
 }
 
@@ -606,8 +612,11 @@ seed_meta_data() {  # <dir>
 }
 
 # Netplan v2, matched by MAC so the name the kernel picks doesn't matter.
+# In lower case: Proxmox writes a MAC in capitals, the kernel doesn't, and
+# cloud-init compares the two as text. It would find no such card, give up on
+# the network config, and leave the VM without a network.
 seed_network_config() {  # <dir> <mac>
-  local d=$1 mac=$2
+  local d=$1 mac; mac=$(printf '%s' "$2" | tr 'A-Z' 'a-z')
   {
     echo 'version: 2'
     echo 'ethernets:'
@@ -703,16 +712,54 @@ STATE=/var/lib/fog-setup
 mkdir -p "$STATE"
 exec >>/var/log/fog-setup.log 2>&1
 echo running > "$STATE/status"
-trap 'echo "line $LINENO: $BASH_COMMAND" > "$STATE/error"; echo failed > "$STATE/status"' ERR
+# The serial console is all the node can hear until the guest agent is up, so
+# each step, and a failure, is said there too.
+tell() { { printf '\r\nfog-setup: %s\r\n' "$*" > /dev/ttyS0; } 2>/dev/null || true; }
+REASON=""  # said instead of the line that failed, where that explains nothing
+trap 'why="${REASON:-line $LINENO: $BASH_COMMAND}"; echo "$why" > "$STATE/error"; echo failed > "$STATE/status"; tell "failed at $why"; tail -n 12 /var/log/fog-setup.log 2>/dev/null | while IFS= read -r l; do tell "| $l"; done' ERR
 . /root/fog-vm.env
 rm -f /root/fog-vm.env
 export DEBIAN_FRONTEND=noninteractive
 
-step() { printf '%s\n' "$*" > "$STATE/step"; printf '  ▸ %s\n' "$*"; }
+step() { printf '%s\n' "$*" > "$STATE/step"; printf '  ▸ %s\n' "$*"; tell "$*"; }
+
+# A step that hangs says nothing, so until this script ends, what usually
+# explains a hang is checked and said every half minute.
+check() {
+  local addr gw dns=no web=no last
+  addr=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4; exit}')
+  gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+  if timeout 5 getent ahosts deb.debian.org >/dev/null 2>&1; then dns=yes; fi
+  if timeout 5 bash -c ': < /dev/tcp/deb.debian.org/80' 2>/dev/null; then web=yes; fi
+  last=$(tail -n 1 /var/log/fog-setup.log 2>/dev/null | cut -c1-160)
+  tell "check: address ${addr:-none}, gateway ${gw:-none}, finds deb.debian.org: $dns, reaches it: $web, last log line: $last"
+}
+(
+  trap - ERR; set +eE
+  while sleep 30; do
+    kill -0 $$ 2>/dev/null && [ "$(cat "$STATE/status")" = running ] || exit 0
+    check
+  done
+) &
+
+# Everything from here is downloaded. apt only warns when it can't reach
+# anything, then fails on a package it "can't locate", so say it plainly.
+step "waiting for the network"
+online() { timeout 5 getent ahosts deb.debian.org >/dev/null 2>&1; }
+for _ in $(seq 1 12); do online && break; sleep 5; done
+if ! online; then
+  ip -br addr; ip route; grep -v '^#' /etc/resolv.conf || true
+  if [ -z "$(ip -4 -o addr show scope global)" ]; then
+    REASON="this VM has no network address: check the bridge, the VLAN, and that DHCP answers there"
+  else
+    REASON="this VM has an address but can't look up deb.debian.org: check its gateway and DNS"
+  fi
+  false
+fi
 
 step "installing the guest agent"
 apt-get update -q
-apt-get install -y -q --no-install-recommends qemu-guest-agent >/dev/null
+apt-get install -y -q --no-install-recommends qemu-guest-agent
 systemctl start qemu-guest-agent
 
 # Names the node resolved and this VM's DNS doesn't know (a .lan name in the
@@ -739,7 +786,7 @@ fi
 step "installing base packages"
 apt-get install -y -q --no-install-recommends \
   ca-certificates curl gnupg jq git sudo openssh-server \
-  avahi-daemon libnss-mdns tzdata nano less ffmpeg >/dev/null
+  avahi-daemon libnss-mdns tzdata nano less ffmpeg
 [ -z "$FOG_TZ" ] || timedatectl set-timezone "$FOG_TZ" || true
 
 # Logs must never be the reason the disk fills — same cap the USB image ships.
@@ -802,8 +849,10 @@ if [ "$FOG_PORT" != "8080" ]; then
   printf '[Socket]\nListenStream=\nListenStream=%s\n' "$FOG_PORT" \
     > /etc/systemd/system/fogd.socket.d/10-listen.conf
   systemctl daemon-reload
-  systemctl stop fogd
-  systemctl restart fogd.socket
+  # Stop the socket too: left listening, a request restarts fogd before
+  # the socket's restart, which then refuses ("service already active").
+  systemctl stop fogd.socket fogd
+  systemctl start fogd.socket
   systemctl start fogd
 fi
 
@@ -950,7 +999,7 @@ ask() {  # <varname> <prompt> [default]
 if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
   choice=$(whiptail --backtitle "fog" --title "Fog on Proxmox" --menu \
     "A new Fog server as a VM on this node." 14 70 3 \
-    "default"  "VM $VMID · fog · 2 cores · 4 GB · 32 GB · DHCP" \
+    "default"  "VM $VMID · $VM_HOSTNAME · $CORES cores · $RAM MB · $DISK GB · $IPV4" \
     "advanced" "Choose every setting" \
     "cancel"   "Change nothing" 3>&1 1>&2 2>&3) || die "cancelled."
   case "$choice" in
@@ -978,7 +1027,7 @@ if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
           "Root password for the VM" 10 70 3>&1 1>&2 2>&3) || die "cancelled."
       fi
       if whiptail --backtitle "fog" --title "Admin account" --yesno \
-        "Create Fog's admin account now instead of in the browser?\n\nAnswering no leaves the first-run wizard waiting at http://<ip>:$FOG_PORT." \
+        "Create Fog's admin account now instead of in the browser?\n\nAnswering no leaves setup waiting at http://<ip>:$FOG_PORT." \
         12 70 --defaultno; then
         ask FOG_ADMIN_USER "Fog admin username" "${FOG_ADMIN_USER:-admin}"
         FOG_ADMIN_PASSWORD=$(whiptail --backtitle "fog" --title "Admin account" --passwordbox \
@@ -1020,7 +1069,7 @@ printf '%s' "$BRIDGE" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "bridge '$BRIDGE' is
 [ -z "$MTU" ] || printf '%s' "$MTU" | grep -Eq '^[0-9]+$' || die "MTU must be a number."
 [ "$DISK" -ge 8 ]   || die "8 GB is the floor for the disk; Docker images alone outgrow less."
 [ "$RAM"  -ge 1024 ] || die "1024 MB is the floor for memory."
-[ "$RAM"  -ge 2048 ] || warn "$RAM MB is tight once apps run; 4096 is comfortable."
+[ "$RAM"  -ge 2048 ] || warn "$RAM MB is tight once apps run; 8192 is comfortable."
 [ "$DISK" -ge 16 ]  || warn "$DISK GB fills quickly once images and backups accumulate."
 
 if qm status "$VMID" >/dev/null 2>&1; then die "VM $VMID already exists on this node."; fi
@@ -1069,9 +1118,57 @@ cleanup() {
     qm set "$VMID" --ide2 none,media=cdrom >/dev/null 2>&1 || true
     rm -f "$SEED_PATH"
   fi
+  [ -z "${CONSOLE_PID:-}" ] || kill "$CONSOLE_PID" 2>/dev/null || true
   rm -rf "$WORK"
 }
-trap cleanup EXIT
+
+# What to look at when a started VM didn't end in a working fog, added to the
+# log: how Proxmox and the node's network see it, and its own logs if its
+# guest agent answers. Nothing here can hang for long, or fail the script.
+STARTED=0
+look() {  # <title> <command…>
+  printf '\n--- %s\n' "$1"; shift
+  timeout 10 "$@" 2>&1 | tail -n 60 || true
+}
+report() {
+  local mac; mac=$(printf '%s' "${MAC:-none}" | tr 'A-Z' 'a-z')
+  printf '\n========== state when the script stopped, %s ==========\n' "$(date)"
+  look "Proxmox" pveversion
+  look "node load and memory" sh -c 'uptime; free -m'
+  look "VM status" qm status "$VMID"
+  look "VM config" qm config "$VMID"
+  look "storage" pvesm status
+  look "its network port on this node" ip -s link show "tap${VMID}i0"
+  look "bridge $BRIDGE: is the VM's MAC ($mac) seen on it?" sh -c "bridge fdb show br '$BRIDGE' | grep -i '$mac' || echo no"
+  look "addresses this node has seen for it" sh -c "ip neigh | grep -i '$mac' || echo none"
+  printf '\n--- guest agent\n'
+  if timeout 10 qm guest cmd "$VMID" ping 2>&1; then
+    echo "answers"
+    local c
+    for c in 'cloud-init status --long' 'ip -4 addr; ip route; cat /etc/resolv.conf' \
+        'systemctl --failed --no-pager; systemctl list-jobs --no-pager' 'df -h /' \
+        'ps -eo etime,args --sort=-etime | grep -E "fog-|apt|dpkg|curl|docker" | grep -v grep' \
+        'tail -n 60 /var/log/fog-setup.log' 'tail -n 30 /var/log/cloud-init-output.log' \
+        'journalctl -u fogd -n 40 --no-pager'; do
+      printf '\n--- in the VM: %s\n' "$c"
+      guest bash -c "$c" 2>&1 || true
+    done
+  fi
+}
+finish() {
+  local rc=$1
+  # A second Ctrl+C mustn't leave the seed behind.
+  trap '' INT TERM; trap - ERR; set +eE
+  if [ "$rc" != 0 ] && [ "$STARTED" = 1 ] && [ -n "$LOG" ]; then
+    printf '\n     %slooking at why, for the log…%s\n' "$DIM" "$RST" >&2
+    report >> "$LOG" 2>&1
+    printf '%s  !%s everything the VM said, and its state now, is in\n       %s\n' "$YLW" "$RST" "$LOG" >&2
+  fi
+  cleanup
+}
+trap 'finish $?' EXIT
+trap 'note "stopped with Ctrl+C"; exit 130' INT
+trap 'note "stopped"; exit 143' TERM
 
 INSTALL_SH="$WORK/install.sh"
 ARCH=amd64
@@ -1210,6 +1307,9 @@ fi
 
 # ------------------------------------------------------------- the VM ---
 
+LOG="/var/log/fog-proxmox-vm-$VMID.log"
+(umask 077; rm -f "$LOG"; : > "$LOG") 2>/dev/null || LOG=""
+note "proxmox-vm.sh: fog from $FOG_SOURCE, $CORES cores, $RAM MB, ${DISK} GB on $STORAGE, $IPV4 on $BRIDGE${VLAN:+ VLAN $VLAN}"
 msg "creating VM $VMID"
 qm create "${create_args[@]}" >/dev/null
 CREATED=1
@@ -1231,8 +1331,73 @@ SEED_PATH=$(pvesm path "$SEED_VOL")
 seed_iso "$SEED_PATH" "$SEED_DIR"
 qm set "$VMID" --ide2 "$SEED_VOL,media=cdrom" >/dev/null
 
+# The VM's serial console, read into a file from the moment it starts: what
+# Debian and cloud-init say as they come up, and each step of the setup
+# script (its tell). It is a socket with room for one listener, so it is let
+# go of as soon as the install is over, for qm terminal.
+CONSOLE="$WORK/console"; CONSOLE_PID=""
+watch_console() {
+  : > "$CONSOLE"
+  command -v socat >/dev/null 2>&1 || { note "no socat on this node, so the VM's console isn't recorded"; return 0; }
+  socat -u "UNIX-CONNECT:/var/run/qemu-server/$VMID.serial0,retry=20,interval=0.5" - 2>/dev/null \
+    > >(trap '' INT; perl -e "$CONSOLE_LOGGER" "$CONSOLE" "${LOG:-/dev/null}") &
+  CONSOLE_PID=$!
+}
+# Copies the console to its first file as it comes, and to the log a line at a
+# time with the time on it. systemd redraws "a start job is running" several
+# times a second: a line that differs only in its numbers is logged again
+# after half a minute, not each time.
+# shellcheck disable=SC2016  # perl's variables
+CONSOLE_LOGGER='
+  use strict; use POSIX "strftime"; use IO::Handle;
+  open(my $raw, ">>", $ARGV[0]) or die; open(my $log, ">>", $ARGV[1]) or die;
+  $_->autoflush(1) for $raw, $log;
+  my ($buf, $last, $at) = ("", "", 0);
+  while (sysread(STDIN, my $in, 8192)) {
+    print $raw $in;
+    $buf .= $in;
+    while ($buf =~ s/^([^\r\n]*)[\r\n]+//) {
+      my $l = $1;
+      $l =~ s/\e\[[0-9;?]*[A-Za-z]//g; $l =~ s/[^\x20-\x7e]//g;
+      next unless $l =~ /\S/;
+      (my $same = $l) =~ s/[\d*\s]+//g;
+      next if $same eq $last && time - $at < 30;
+      ($last, $at) = ($same, time);
+      print $log strftime("%T", localtime), " vm    $l\n";
+    }
+  }
+'
+stop_console() {
+  [ -z "$CONSOLE_PID" ] || { kill "$CONSOLE_PID" 2>/dev/null || true; wait "$CONSOLE_PID" 2>/dev/null || true; }
+  CONSOLE_PID=""
+}
+
+# Its lines as plain text: no colours, nothing that could move this
+# terminal's cursor, no blank ones.
+console_lines() {
+  tail -c 65536 "$CONSOLE" 2>/dev/null | tr '\r' '\n' \
+    | sed -e $'s/\033\\[[0-9;?]*[A-Za-z]//g' | LC_ALL=C tr -cd '\n\40-\176' \
+    | sed -e 's/^ *\[ *[0-9]*\.[0-9]*\] *//' -e 's/^ *//' | grep -v '^$' || true
+}
+console_line() { console_lines | tail -n 1; }
+
+elapsed() { printf '%d:%02d' $((SECONDS / 60)) $((SECONDS % 60)); }
+
+# One dim line that is written over, on a terminal only; a log gets the
+# steps and not the ticking.
+status() {
+  if [ -t 1 ]; then
+    local w; w=$(( $(tput cols 2>/dev/null || echo 80) - 8 ))
+    printf '\r\033[K     %s%s%s' "$DIM" "${1:0:$w}" "$RST"
+  fi
+}
+clear_status() { if [ -t 1 ]; then printf '\r\033[K'; fi; }
+
 msg "starting VM $VMID"
+[ -z "$LOG" ] || printf '     %slog: %s%s\n' "$DIM" "$LOG" "$RST"
 qm start "$VMID" >/dev/null
+STARTED=1
+watch_console
 
 # ------------------------------------------------- watching the install ---
 
@@ -1245,23 +1410,46 @@ guest() {
     my $j = decode_json($_); print $j->{"out-data"} // ""; exit($j->{exitcode} // 1);'
 }
 
-msg "booting — cloud-init sets up the guest agent first (a minute or two)"
-for _ in $(seq 1 120); do
-  qm guest cmd "$VMID" ping >/dev/null 2>&1 && break
-  sleep 5
+msg "booting — Debian first, then cloud-init installs the guest agent"
+UP=0; NEXT_PING=0; SECONDS=0
+while [ "$SECONDS" -lt 900 ]; do
+  LINE=$(console_line)
+  if console_lines | grep -q '^fog-setup: failed at '; then
+    clear_status
+    sleep 2
+    printf '%s  the install inside the VM failed — the end of its log:%s\n' "$RED" "$RST" >&2
+    console_lines | sed -n 's/^fog-setup: | /     /p' >&2
+    die "$(console_lines | sed -n 's/^fog-setup: failed at //p' | tail -n 1)
+     The VM is still running: qm terminal $VMID"
+  fi
+  status "$(elapsed)  ${LINE#fog-setup: }"
+  if [ "$SECONDS" -ge "$NEXT_PING" ]; then
+    if qm guest cmd "$VMID" ping >/dev/null 2>&1; then UP=1; break; fi
+    NEXT_PING=$((SECONDS + 5))
+  fi
+  sleep 1
 done
-qm guest cmd "$VMID" ping >/dev/null 2>&1 || die "VM $VMID's guest agent never answered.
+clear_status
+if [ "$UP" != 1 ]; then
+  if [ -n "$(console_line)" ]; then
+    printf '     the last its console said:\n' >&2
+    console_lines | tail -n 12 | sed 's/^/       /' >&2
+  fi
+  die "VM $VMID's guest agent never answered in 15 minutes.
      Its console shows how far cloud-init got:  qm terminal $VMID"
+fi
 ok "VM is up"
 
-STATUS=""; LAST_STEP=""
-for _ in $(seq 1 360); do
+STATUS=""; LAST_STEP=""; SECONDS=0
+while [ "$SECONDS" -lt 1800 ]; do
   STATUS=$(guest cat /var/lib/fog-setup/status 2>/dev/null | tr -d '[:space:]' || true)
   STEP=$(guest cat /var/lib/fog-setup/step 2>/dev/null || true)
-  if [ -n "$STEP" ] && [ "$STEP" != "$LAST_STEP" ]; then msg "${STEP%$'\n'}"; LAST_STEP="$STEP"; fi
+  if [ -n "$STEP" ] && [ "$STEP" != "$LAST_STEP" ]; then clear_status; msg "${STEP%$'\n'}"; LAST_STEP="$STEP"; fi
   case "$STATUS" in ok|failed) break ;; esac
-  sleep 5
+  for _ in 1 2 3 4 5; do status "$(elapsed)"; sleep 1; done
 done
+clear_status
+stop_console
 case "$STATUS" in
   ok) ;;
   failed)
@@ -1292,6 +1480,5 @@ else
 fi
 printf '     console     qm terminal %s   (from this node; Ctrl+O to leave)\n' "$VMID"
 printf '     VM          %s · %s · %s cores · %s MB · %s GB\n' "$VMID" "$VM_HOSTNAME" "$CORES" "$RAM" "$DISK"
-printf '\n     %sNext: install an app from the catalog, then set a recovery-kit%s\n' "$DIM" "$RST"
-printf '     %spassphrase in Settings › Storage › Recovery kit and a backup hour%s\n' "$DIM" "$RST"
-printf '     %sin Settings › Storage › Backups.%s\n\n' "$DIM" "$RST"
+printf '\n     %sSetup asks what you will use Fog for, installs those apps, and%s\n' "$DIM" "$RST"
+printf '     %ssays what is left for you to do.%s\n\n' "$DIM" "$RST"

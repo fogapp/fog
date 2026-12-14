@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -38,7 +39,21 @@ func CanWriteAs(ctx context.Context, dir string, uid, gid int) (ok bool, detail 
 	// its own: a probe that runs on every sweep must never touch, and never
 	// leave behind, anything the operator put there.
 	const script = `f="$1/.fog-owner-probe.$$"; touch "$f" || exit 1; rm -f "$f"`
-	cmd := execx.Command(ctx, "/bin/sh", "-c", script, "sh", dir)
+	target := dir
+	// The folder is opened as root and handed to the child, which reaches it
+	// through that instead of by its path. An app's container has the folder
+	// mounted and never walks the host's path to it: a parent only root may
+	// enter (fog's data directory, where Drive is until it is moved) is no
+	// obstacle to the app, and must not read as a refusal.
+	held, herr := openFolder(dir)
+	if herr == nil {
+		defer held.Close()
+		target = "/proc/self/fd/3" // the first of ExtraFiles
+	}
+	cmd := execx.Command(ctx, "/bin/sh", "-c", script, "sh", target)
+	if held != nil {
+		cmd.ExtraFiles = []*os.File{held}
+	}
 	cmd.SysProcAttr.Credential = &syscall.Credential{
 		Uid: uint32(uid), Gid: uint32(gid), NoSetGroups: true,
 	}

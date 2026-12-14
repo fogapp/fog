@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 
 	"gitea.lan/matthew/fog/internal/apps"
@@ -31,28 +32,38 @@ const manifestHistory = 200
 
 func (sc *Scanner) checkManifestNews(_ context.Context, sn *snapshot) report {
 	var rep report
-	if sc.RepoFile == nil {
-		return rep
-	}
 	for _, a := range sn.apps {
-		if a.spec == nil || a.spec.Source.Type != "git" || a.deploying {
+		if a.spec == nil || a.deploying {
 			continue
 		}
-		file := apps.ManifestFile(a.app.Name)
-		raw, err := sc.RepoFile(a.app.Name, file)
-		if errors.Is(err, fs.ErrNotExist) {
-			// No manifest, or no checkout yet: nothing to be behind.
-			rep.evaluated = append(rep.evaluated, a.app.ID)
-			continue
+		var m *apps.Manifest
+		file, fromCatalog := apps.ManifestFile(a.app.Name), false
+		raw, err := []byte(nil), error(fs.ErrNotExist)
+		if a.spec.Source.Type == "git" && sc.RepoFile != nil {
+			raw, err = sc.RepoFile(a.app.Name, file)
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// No manifest in a repository, or no checkout yet: the catalog
+			// entry the app was installed from is its manifest, if it has one.
+			if sc.CatalogManifest != nil {
+				if spec, label, ok := sc.CatalogManifest(a.app, a.spec); ok {
+					m, file, fromCatalog = &apps.Manifest{Spec: *spec}, label, true
+				}
+			}
+			if m == nil {
+				// Nothing to be behind.
+				rep.evaluated = append(rep.evaluated, a.app.ID)
+				continue
+			}
+		case err != nil:
 			continue
-		}
-		m, err := apps.ParseManifest(string(raw))
-		if err != nil {
-			// A manifest that doesn't parse says nothing either way; what
-			// was filed from the last one that did stands.
-			continue
+		default:
+			if m, err = apps.ParseManifest(string(raw)); err != nil {
+				// A manifest that doesn't parse says nothing either way;
+				// what was filed from the last one that did stands.
+				continue
+			}
 		}
 		rep.evaluated = append(rep.evaluated, a.app.ID)
 		if m.Name != "" && m.Name != a.app.Name {
@@ -68,10 +79,19 @@ func (sc *Scanner) checkManifestNews(_ context.Context, sn *snapshot) report {
 			rep.evaluated = rep.evaluated[:len(rep.evaluated)-1]
 			continue
 		}
-		if news, _ = apps.ManifestNews(*a.spec, m.Spec, history); len(news) == 0 {
+		news, _ = apps.ManifestNews(*a.spec, m.Spec, history)
+		// What the install asked for is the person's answer, not something
+		// the manifest has changed since: their time zone isn't the default.
+		if sc.Asked != nil {
+			asked := sc.Asked(a.app, a.spec)
+			news = slices.DeleteFunc(news, func(c apps.ManifestChange) bool {
+				return c.Section == "env" && c.What == "changed" && slices.Contains(asked, c.Item)
+			})
+		}
+		if len(news) == 0 {
 			continue
 		}
-		rep.findings = append(rep.findings, manifestFinding(a.app, file, news))
+		rep.findings = append(rep.findings, manifestFinding(a.app, file, fromCatalog, news))
 	}
 	return rep
 }
@@ -92,7 +112,7 @@ func (sc *Scanner) pastSpecs(appID int64) ([]apps.AppSpec, error) {
 	return out, nil
 }
 
-func manifestFinding(app store.App, file string, news []apps.ManifestChange) store.IssueFinding {
+func manifestFinding(app store.App, file string, fromCatalog bool, news []apps.ManifestChange) store.IssueFinding {
 	var lines []string
 	secrets := false
 	for _, c := range news {
@@ -110,7 +130,11 @@ func manifestFinding(app store.App, file string, news []apps.ManifestChange) sto
 	if len(news) > 1 {
 		title = fmt.Sprintf("%s's manifest asks for %d things it doesn't have", app.Name, len(news))
 	}
-	fix := "On Config, under **Manifest**, choose **Read from repository**. It lists what would be added or changed and keeps everything set here — secrets, where volumes live, hostnames — then **Save & deploy**."
+	read, where := "Read from repository", fmt.Sprintf("`%s`, as fog last checked %s's repository out,", file, app.Name)
+	if fromCatalog {
+		read, where = "Read from catalog", fmt.Sprintf("The catalog entry %s was installed from (%s), as the catalog has it now,", app.Name, file)
+	}
+	fix := "On Config, under **Manifest**, choose **" + read + "**. It lists what would be added or changed and keeps everything set here — secrets, where volumes live, hostnames — then **Save & deploy**."
 	if secrets {
 		fix += " A new secret has no value until you set it under Secrets."
 	}
@@ -118,8 +142,8 @@ func manifestFinding(app store.App, file string, news []apps.ManifestChange) sto
 	return store.IssueFinding{
 		Kind: "manifest-additions", AppID: app.ID, AppName: app.Name, Severity: "warning",
 		Title: title,
-		Detail: fmt.Sprintf("`%s`, as fog last checked %s's repository out, asks for what %s has never had:\n\n%s\n\nfog doesn't take a manifest's changes on its own, so %s runs without these until they're brought in.",
-			file, app.Name, app.Name, strings.Join(lines, "\n"), app.Name),
+		Detail: fmt.Sprintf("%s asks for what %s has never had:\n\n%s\n\nfog doesn't take a manifest's changes on its own, so %s runs without these until they're brought in.",
+			where, app.Name, strings.Join(lines, "\n"), app.Name),
 		Fix:    fix,
 		FixURL: "/apps/" + app.Name + "/config",
 	}

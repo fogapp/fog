@@ -2,6 +2,7 @@ package dockerx
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -71,6 +72,29 @@ func TestLogsSinceAsksForStampedLinesAfterTheCursor(t *testing.T) {
 	}
 }
 
+// LogsTailSince asks for the same lines among the newest tail only, which
+// Docker reads from the end of the log instead of from its start.
+func TestLogsTailSinceAsksForTheTailAfterTheCursor(t *testing.T) {
+	var query string
+	c := engineClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.RawQuery
+	}))
+	rc, err := c.LogsTailSince(context.Background(), "abc", "1795842976.000000001", 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	_, _ = io.ReadAll(rc)
+	for _, want := range []string{"since=1795842976.000000001", "tail=2000", "timestamps=1", "stdout=1", "stderr=1"} {
+		if !strings.Contains(query, want) {
+			t.Errorf("query %q lacks %q", query, want)
+		}
+	}
+	if strings.Contains(query, "follow") {
+		t.Errorf("query %q should not follow", query)
+	}
+}
+
 // networkEngine answers the network lookup with lookup, the create with
 // create, and counts the creates.
 type networkEngine struct {
@@ -128,4 +152,60 @@ func TestEnsureNetwork(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lanEngine answers the LAN network's lookup with existing (or 404 when
+// empty), and records what a create was asked for.
+type lanEngine struct {
+	existing string
+	created  map[string]any
+}
+
+func (f *lanEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/"+apiVersion)
+	switch {
+	case r.Method == http.MethodGet && path == "/networks/fog-lan":
+		if f.existing == "" {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"message":"no such network"}`)
+			return
+		}
+		io.WriteString(w, f.existing)
+	case r.Method == http.MethodPost && path == "/networks/create":
+		json.NewDecoder(r.Body).Decode(&f.created)
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"Id":"x"}`)
+	default:
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+
+func TestEnsureLanNetwork(t *testing.T) {
+	lan := LanNetwork{Parent: "ens18", Subnet: "192.168.1.0/24", Gateway: "192.168.1.1"}
+	t.Run("missing is created as a macvlan on the host's interface", func(t *testing.T) {
+		f := &lanEngine{}
+		if err := engineClient(t, f).EnsureLanNetwork(context.Background(), "fog-lan", lan, map[string]string{"fog.net": "lan"}); err != nil {
+			t.Fatal(err)
+		}
+		if f.created["Driver"] != "macvlan" || f.created["Options"].(map[string]any)["parent"] != "ens18" {
+			t.Errorf("created = %v", f.created)
+		}
+		cfg := f.created["IPAM"].(map[string]any)["Config"].([]any)[0].(map[string]any)
+		if cfg["Subnet"] != "192.168.1.0/24" || cfg["Gateway"] != "192.168.1.1" {
+			t.Errorf("ipam = %v", cfg)
+		}
+	})
+	t.Run("the same LAN is kept", func(t *testing.T) {
+		f := &lanEngine{existing: `{"Driver":"macvlan","Options":{"parent":"ens18"},"IPAM":{"Config":[{"Subnet":"192.168.1.0/24"}]}}`}
+		if err := engineClient(t, f).EnsureLanNetwork(context.Background(), "fog-lan", lan, nil); err != nil || f.created != nil {
+			t.Errorf("err = %v, created = %v", err, f.created)
+		}
+	})
+	t.Run("another LAN is refused", func(t *testing.T) {
+		f := &lanEngine{existing: `{"Driver":"macvlan","Options":{"parent":"ens18"},"IPAM":{"Config":[{"Subnet":"10.0.0.0/24"}]}}`}
+		err := engineClient(t, f).EnsureLanNetwork(context.Background(), "fog-lan", lan, nil)
+		if err == nil || !strings.Contains(err.Error(), "another LAN") || f.created != nil {
+			t.Errorf("err = %v, created = %v", err, f.created)
+		}
+	})
 }

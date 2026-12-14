@@ -23,6 +23,8 @@ import { formatBytes } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import type { AppVolume } from "../../lib/useAppData";
 import { useAppDoc, useAppDocs } from "../../lib/useAppData";
+import { LEVEL_LABEL, docsPath, useDocsIndex } from "../../lib/docs";
+import { BookOpen } from "lucide-react";
 import type { FilesStatus } from "../../api";
 import { Dot, Group, whenShort } from "./cockpit";
 
@@ -235,6 +237,8 @@ export function Overview({ name, detail, deployStatus }: {
         </div>
       )}
 
+      <ManualLine name={name} />
+
       {/* No heading: the readme pills are the top of the page. */}
       {(notes || (docs.data?.length ?? 0) > 0) && (
         <div className={deploying ? "mt-9" : ""}>
@@ -242,6 +246,27 @@ export function Overview({ name, detail, deployStatus }: {
         </div>
       )}
     </div>
+  );
+}
+
+// The app's manual (fog-docs/1), when it declares one: where to read it,
+// and whether it falls short of the contract.
+function ManualLine({ name }: { name: string }) {
+  const index = useDocsIndex();
+  const manual = index.data?.find((s) => s.source === name);
+  if (!manual) return null;
+  const problems = manual.problems?.length ?? 0;
+  const grade = manual.grade?.level;
+  return (
+    <p className="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-hint text-ink-muted">
+      <BookOpen className="h-4 w-4" aria-hidden />
+      <Link to={docsPath(name, manual.pages[0]?.path)} className="text-accent hover:text-accent-hover">
+        {manual.authored ? "Read the manual" : "Read fog's reference"}
+      </Link>
+      <span>{manual.pages.length === 1 ? "1 page" : `${manual.pages.length} pages`}</span>
+      {grade && grade !== "none" && <span>{LEVEL_LABEL[grade]}</span>}
+      {problems > 0 && <span className="text-warn">{problems === 1 ? "1 problem" : `${problems} problems`} with it</span>}
+    </p>
   );
 }
 

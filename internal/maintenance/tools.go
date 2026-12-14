@@ -372,6 +372,9 @@ func (m *Mechanic) stackTools(c *store.Case) []tool {
 // error it fixes when it started from one.
 func caseTrailers(st *store.Store, c *store.Case) [][2]string {
 	t := [][2]string{{"Fog-Case", fmt.Sprint(c.ID)}, {"Upstream-Status", "local"}}
+	if id, ok := strings.CutPrefix(c.Source, PatchSourcePrefix); ok {
+		t = append(t, [2]string{downstream.TrailerPatch, id})
+	}
 	if id, ok := strings.CutPrefix(c.Source, "error:"); ok {
 		var gid int64
 		fmt.Sscan(id, &gid)

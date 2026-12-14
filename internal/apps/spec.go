@@ -6,12 +6,14 @@ package apps
 import (
 	"fmt"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"gitea.lan/matthew/fog/internal/build"
@@ -74,6 +76,22 @@ type AppSpec struct {
 	// Installing an app with a uses list is the operator's grant — it sits
 	// in the spec, so the app page shows it and every change is a revision.
 	Uses []string `json:"uses,omitempty"`
+	// Folder is where the app is filed in the sidebar and on Home: a name
+	// such as "Infrastructure", for an app that keeps fog going rather than
+	// one the household opens. An app with none sits in the Apps list. The
+	// app prescribes it (its catalog entry, its manifest) and the operator
+	// may change it at install or on Config. It is where the app starts:
+	// each person may move it, and hide or rename the folder, in their own
+	// sidebar (Settings › Preferences › Sidebar).
+	Folder string `json:"folder,omitempty"`
+	// Dependencies names the apps this one runs on top of and that nobody
+	// opens for their own sake: Hook's downloader, Fit's collector. While
+	// this app is installed, each one named is left out of the sidebar and
+	// Home and listed on this app's page instead, unless a person adds it
+	// to their own sidebar; search still finds it. A
+	// name no installed app has means nothing. It grants nothing — what the
+	// app may read or reach is still uses and reach.
+	Dependencies []string `json:"dependencies,omitempty"`
 	// Reach names the other apps this app may call on the network
 	// (netwire.go): the operator's approval, one provider at a time.
 	// Connecting an integration adds its provider; an app in uses is
@@ -119,6 +137,39 @@ type AppSpec struct {
 	// speaking as it to fog's proxy). Ping needs none — ICMP datagram
 	// sockets don't. A DHCP server or a network scanner does.
 	AcknowledgeRawSockets bool `json:"acknowledgeRawSockets,omitempty"`
+	// AcknowledgeLanAccess names, one by one, the household-LAN addresses
+	// this app's processes and sidecars take (lanaccess.go). A service on
+	// the LAN sees and can talk to every device on the network, so each
+	// address is asked for here and approved by an operator; one no service
+	// takes is refused.
+	AcknowledgeLanAccess []string `json:"acknowledgeLanAccess,omitempty"`
+	// AcknowledgeDevices names, one by one, the host devices this app's
+	// processes and sidecars are handed, each spelled as the service spells
+	// it. Only serial adapters and GPU render nodes are ever handed out.
+	AcknowledgeDevices []string `json:"acknowledgeDevices,omitempty"`
+}
+
+// maxFolderLen keeps a folder's name to what a sidebar row can show.
+const maxFolderLen = 32
+
+// ValidateFolder holds a folder's name to one short line, spelled as it
+// will be shown: no padding, nothing a row can't print.
+func ValidateFolder(f string) error {
+	if f == "" {
+		return nil
+	}
+	if f != strings.TrimSpace(f) {
+		return fmt.Errorf("folder %q has spaces around it", f)
+	}
+	if utf8.RuneCountInString(f) > maxFolderLen {
+		return fmt.Errorf("folder name is longer than %d characters", maxFolderLen)
+	}
+	for _, r := range f {
+		if !unicode.IsPrint(r) || r == '/' {
+			return fmt.Errorf("folder %q may hold only letters, digits, spaces and punctuation other than /", f)
+		}
+	}
+	return nil
 }
 
 // NetworkSealed is the Network value that seals an app.
@@ -202,12 +253,60 @@ type Offer struct {
 // folders) this app is handed, which connecting grants through Uses.
 // As renames a variable the offer sets to the one this app reads, and
 // Capabilities, when set, say what connecting gives this app in place of
-// the offer's own.
+// the offer's own. Signals, on an offer want, are what this app will send
+// the provider; fog hands the provider the list.
 type Want struct {
 	Offer        string            `json:"offer,omitempty"`
 	App          string            `json:"app,omitempty"`
 	As           map[string]string `json:"as,omitempty"`
 	Capabilities []string          `json:"capabilities,omitempty"`
+	Signals      []Signal          `json:"signals,omitempty"`
+}
+
+// Signal is one named thing a consumer will send a provider: a kind of
+// notification a home hub sends a router of them, say. Fog hands the provider the list when
+// the consumer is connected and at each of its deploys
+// (docs/integrations-contract.md), so a person there chooses what happens
+// for each. Urgency is a word in the provider's own vocabulary, which fog
+// does not interpret.
+type Signal struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Blurb   string `json:"blurb,omitempty"`
+	Urgency string `json:"urgency,omitempty"`
+}
+
+// maxSignals is the most signals one want declares.
+const maxSignals = 100
+
+var (
+	signalIDRe      = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*$`)
+	signalUrgencyRe = regexp.MustCompile(`^[a-z][a-z-]{0,31}$`)
+)
+
+func validateSignals(want string, signals []Signal) error {
+	if len(signals) > maxSignals {
+		return fmt.Errorf("wants %s: %d signals, and a want declares at most %d", want, len(signals), maxSignals)
+	}
+	seen := map[string]bool{}
+	for _, sig := range signals {
+		switch {
+		case len(sig.ID) > 64 || !signalIDRe.MatchString(sig.ID):
+			return fmt.Errorf("wants %s: invalid signal id %q (lowercase letters and digits joined by . _ or -, like laundry.done, at most 64 characters)", want, sig.ID)
+		case seen[sig.ID]:
+			return fmt.Errorf("wants %s: signal %s twice", want, sig.ID)
+		case strings.TrimSpace(sig.Title) == "":
+			return fmt.Errorf("wants %s: signal %s needs a title", want, sig.ID)
+		case utf8.RuneCountInString(sig.Title) > 80:
+			return fmt.Errorf("wants %s: signal %s: its title is longer than 80 characters", want, sig.ID)
+		case utf8.RuneCountInString(sig.Blurb) > 200:
+			return fmt.Errorf("wants %s: signal %s: its blurb is longer than 200 characters", want, sig.ID)
+		case sig.Urgency != "" && !signalUrgencyRe.MatchString(sig.Urgency):
+			return fmt.Errorf("wants %s: signal %s: invalid urgency %q (one lowercase word, like active)", want, sig.ID, sig.Urgency)
+		}
+		seen[sig.ID] = true
+	}
+	return nil
 }
 
 // Provider is the app the want names.
@@ -347,6 +446,11 @@ func (s Source) BranchOrDefault() string {
 type Process struct {
 	Name    string   `json:"name"`
 	Command []string `json:"command"`
+	// Lan puts this process on the household LAN too, at an address of its
+	// own (lanaccess.go); Devices are host devices handed to it. Each needs
+	// its acknowledgement, and an operator's approval.
+	Lan     *LanAccess `json:"lan,omitempty"`
+	Devices []Device   `json:"devices,omitempty"`
 }
 
 // AuxService is a sidecar container. Env values are rendered inline in the
@@ -361,6 +465,38 @@ type AuxService struct {
 	Volumes []Volume          `json:"volumes,omitempty"`
 	Command []string          `json:"command,omitempty"`
 	ShmSize string            `json:"shmSize,omitempty"` // e.g. "128mb" (Immich's postgres)
+	// Mounts are volumes declared elsewhere in this spec — the app's own or
+	// another sidecar's — that this sidecar also mounts, at a path of its
+	// own: an API and its background worker that read the same uploads.
+	// The volume is still one volume, declared once, so its backups,
+	// placement and host-access checks are the declaration's.
+	Mounts []AuxMount `json:"mounts,omitempty"`
+	// Lan and Devices are a worker process's (Process), for a sidecar.
+	Lan     *LanAccess `json:"lan,omitempty"`
+	Devices []Device   `json:"devices,omitempty"`
+}
+
+// AuxMount is a sidecar's mount of a volume the spec declares elsewhere.
+// It can only narrow what the declaration grants: a volume declared
+// read-only stays read-only wherever it is mounted.
+type AuxMount struct {
+	Volume   string `json:"volume"` // the declared volume's name
+	Mount    string `json:"mount"`  // container path
+	ReadOnly bool   `json:"readOnly,omitempty"`
+}
+
+// MountedVolume is the volume m names as a sidecar mounts it: the
+// declaration with m's path, read-only if either says so. ok is false when
+// the spec declares no such volume.
+func (s *AppSpec) MountedVolume(m AuxMount) (Volume, bool) {
+	v := s.volume(m.Volume)
+	if v == nil {
+		return Volume{}, false
+	}
+	out := *v
+	out.Mount = m.Mount
+	out.ReadOnly = v.ReadOnly || m.ReadOnly
+	return out, true
 }
 
 type Needs struct {
@@ -804,6 +940,19 @@ func (s *AppSpec) Validate() error {
 	default:
 		return fmt.Errorf("network must be sealed, or left out for the shared fog network")
 	}
+	if err := ValidateFolder(s.Folder); err != nil {
+		return err
+	}
+	seenDep := map[string]bool{}
+	for _, d := range s.Dependencies {
+		if !nameRe.MatchString(d) {
+			return fmt.Errorf("dependency %q is not an app's name", d)
+		}
+		if seenDep[d] {
+			return fmt.Errorf("dependency %q is listed twice", d)
+		}
+		seenDep[d] = true
+	}
 	switch s.UpdatePolicy {
 	case "", "manual", "notify", "auto":
 	default:
@@ -838,6 +987,33 @@ func (s *AppSpec) Validate() error {
 			}
 			if err := checkToolName(k); err != nil {
 				return fmt.Errorf("aux service %q: %w", a.Name, err)
+			}
+		}
+		targets := map[string]bool{}
+		for _, v := range a.Volumes {
+			targets[path.Clean(v.Mount)] = true
+		}
+		for _, m := range a.Mounts {
+			if !s.hasVolume(m.Volume) {
+				return fmt.Errorf("aux service %q mounts volume %q, which this app doesn't declare", a.Name, m.Volume)
+			}
+			for _, own := range a.Volumes {
+				if own.Name == m.Volume {
+					return fmt.Errorf("aux service %q mounts its own volume %q twice — give it one mount path", a.Name, m.Volume)
+				}
+			}
+			if !strings.HasPrefix(m.Mount, "/") {
+				return fmt.Errorf("aux service %q: mount of volume %q must be an absolute path", a.Name, m.Volume)
+			}
+			// Written into the compose file as the target: no string
+			// compose or a shell could read as anything but a path.
+			if strings.ContainsAny(m.Mount, "$:\x00\n") {
+				return fmt.Errorf("aux service %q: mount path %q may not contain $, : or control characters", a.Name, m.Mount)
+			}
+			if t := path.Clean(m.Mount); targets[t] {
+				return fmt.Errorf("aux service %q mounts two volumes at %s", a.Name, t)
+			} else {
+				targets[t] = true
 			}
 		}
 	}
@@ -967,6 +1143,9 @@ func (s *AppSpec) Validate() error {
 		}
 	}
 	if err := s.ValidateHostAccess(); err != nil {
+		return err
+	}
+	if err := s.validateLanAndDevices(); err != nil {
 		return err
 	}
 	for _, f := range s.Files {
@@ -1160,6 +1339,9 @@ func validateWants(wants []Want) error {
 			if len(w.As) > 0 {
 				return fmt.Errorf("wants app %s: as renames an offer's variables, and an app want has none", w.App)
 			}
+			if len(w.Signals) > 0 {
+				return fmt.Errorf("wants app %s: signals are sent to an offer, and an app want names none", w.App)
+			}
 		default:
 			provider, offer, ok := strings.Cut(w.Offer, "/")
 			if !ok || !nameRe.MatchString(provider) || !nameRe.MatchString(offer) {
@@ -1183,6 +1365,9 @@ func validateWants(wants []Want) error {
 			if strings.TrimSpace(c) == "" {
 				return fmt.Errorf("wants %s: an empty capability", w.Offer+w.App)
 			}
+		}
+		if err := validateSignals(w.Offer, w.Signals); err != nil {
+			return err
 		}
 	}
 	return nil

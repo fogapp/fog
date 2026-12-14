@@ -49,8 +49,11 @@ func TestWireInstallsTheServerHooks(t *testing.T) {
 		"feedback.Fed":         d.feedbackFwd.Fed == d.fedSvc,
 		"filesfed.AppNotify":   d.ffed.AppNotify != nil,
 		"engine.OnSpecChanged": d.engine.OnSpecChanged != nil,
+		"engine.SyncSignals":   d.engine.SyncSignals != nil,
 		"materializer.Policy":  d.engine.Mat.MountPolicy != nil,
 		"push.Ntfy":            d.push != nil && d.push.Ntfy != nil,
+		"pg.Expect":            d.engine.PG.Expect != nil,
+		"flare.Outages":        d.api.FlareOutagesWired(),
 	} {
 		if !set {
 			t.Errorf("%s is not wired", name)

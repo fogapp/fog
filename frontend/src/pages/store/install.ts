@@ -49,11 +49,15 @@ export async function fingerprintOf(value: string): Promise<string> {
 // subdomain, when given, overrides the <app name> half of every route's
 // hostname; left empty the routes stay hostless and keep tracking the app
 // name and base domain, exactly as they did before this input existed.
+// folder, when given, is where the app is filed in place of the entry's own.
 export function buildInstallPayload(
   entry: CatalogEntry, values: Record<string, string>, placements: Record<string, string>,
-  appName: string, subdomain = "",
+  appName: string, subdomain = "", folder?: string,
 ) {
   const spec: AppSpec = JSON.parse(JSON.stringify(entry.spec));
+  // The folder the pane showed, which the operator may have changed or
+  // cleared. A caller that never asked (a companion) keeps the entry's.
+  if (folder !== undefined) spec.folder = folder.trim() || undefined;
   const secrets: Record<string, string> = {};
   const label = subdomain.trim().toLowerCase();
   if (label) {

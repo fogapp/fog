@@ -120,16 +120,18 @@ var strangerBudgets = map[string]struct {
 	max    int
 	window time.Duration
 }{
-	"setup-restore": {10, 15 * time.Minute},
-	"setup-claim":   {10, 15 * time.Minute},
-	"fed-pair":      {10, 15 * time.Minute},
-	"oidc-client":   {120, time.Minute},
-	"userinfo":      {120, time.Minute},
-	"authorize":     {120, time.Minute},
-	"visit":         {120, time.Minute},
-	"mcp":           {120, time.Minute},
-	"share":         {120, time.Minute},
-	"dav":           {600, time.Minute},
+	"setup-restore":  {10, 15 * time.Minute},
+	"setup-claim":    {10, 15 * time.Minute},
+	"setup-continue": {10, 15 * time.Minute},
+	"fed-pair":       {10, 15 * time.Minute},
+	"oidc-client":    {120, time.Minute},
+	"userinfo":       {120, time.Minute},
+	"authorize":      {120, time.Minute},
+	"visit":          {120, time.Minute},
+	"mcp":            {120, time.Minute},
+	"admin":          {30, time.Minute}, // charged only to requests whose token is refused
+	"share":          {120, time.Minute},
+	"dav":            {600, time.Minute},
 }
 
 // stranger is the limiter for purpose.

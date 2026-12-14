@@ -16,6 +16,7 @@ var (
 func TestDecideExamples(t *testing.T) {
 	op := Person{ID: 1, Role: RoleOperator, Status: StatusActive}
 	kim := Person{ID: 2, Role: RoleMember, Status: StatusActive}
+	noKey := Person{ID: 2, Role: RoleMember, Status: StatusActive, NoPasskey: true}
 	manor := Policy{Audience: AudienceHousehold, RoleMap: map[string]string{RoleOperator: "admin", RoleMember: "member"},
 		Roles: []string{"admin", "member"}, ACR: ACRPhishingResistant}
 	five := 5 * time.Minute
@@ -38,6 +39,9 @@ func TestDecideExamples(t *testing.T) {
 		{"override beats the map", kim, Policy{Audience: AudienceHousehold, RoleMap: map[string]string{RoleMember: "viewer"}, People: map[int64]string{2: "admin"}}, password, Request{}, Decision{Outcome: Allow, Role: "admin", ACR: ACRAny}},
 		{"a role outside the vocabulary is refused", kim, Policy{Audience: AudienceHousehold, Roles: []string{"admin"}}, password, Request{}, Decision{Outcome: Deny, Reason: ReasonNoRole}},
 		{"phr app steps a password up", kim, manor, password, Request{}, Decision{Outcome: StepUp, Role: "member", ACR: ACRPhishingResistant}},
+		{"phr app takes a password from someone without a passkey", noKey, manor, password, Request{}, Decision{Outcome: Allow, Role: "member", ACR: ACRAny}},
+		{"so does a request for one", noKey, Policy{Audience: AudienceHousehold}, password, Request{ACR: ACRPhishingResistant}, Decision{Outcome: Allow, Role: RoleMember, ACR: ACRAny}},
+		{"having no passkey admits nobody", noKey, Policy{}, password, Request{}, Decision{Outcome: Deny, Reason: ReasonNotInAudience}},
 		{"phr app admits a passkey", kim, manor, passkey, Request{}, Decision{Outcome: Allow, Role: "member", ACR: ACRPhishingResistant}},
 		{"a request can raise the bar", kim, Policy{Audience: AudienceHousehold}, password, Request{ACR: ACRPhishingResistant}, Decision{Outcome: StepUp, Role: RoleMember, ACR: ACRPhishingResistant}},
 		{"max_age steps a stale proof up", kim, Policy{Audience: AudienceHousehold}, passkey, Request{MaxAge: &five}, Decision{Outcome: StepUp, Role: RoleMember, ACR: ACRAny}},
@@ -68,8 +72,11 @@ func TestDecideInvariants(t *testing.T) {
 
 	n := 0
 	for _, role := range roles {
-		for _, status := range statuses {
+		for _, status := range append(statuses, "no passkey") {
 			p := Person{ID: 7, Role: role, Status: status}
+			if status == "no passkey" {
+				p.Status, p.NoPasskey = StatusActive, true
+			}
 			for _, aud := range audiences {
 				for _, ov := range overrides {
 					for _, rm := range maps {
@@ -123,7 +130,7 @@ func check(t *testing.T, p Person, pol Policy, a Assurance, req Request, d Decis
 			fail("a role outside the app's vocabulary")
 		}
 	}
-	if d.Outcome == Allow && (pol.ACR == ACRPhishingResistant || req.ACR == ACRPhishingResistant) && Level(a.AMR) != ACRPhishingResistant {
+	if d.Outcome == Allow && !p.NoPasskey && (pol.ACR == ACRPhishingResistant || req.ACR == ACRPhishingResistant) && Level(a.AMR) != ACRPhishingResistant {
 		fail("a passkey requirement was met by something else")
 	}
 	if d.Outcome == Allow && req.MaxAge != nil && (a.AuthTime.IsZero() || now.Sub(a.AuthTime) > *req.MaxAge) {

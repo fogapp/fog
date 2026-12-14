@@ -115,6 +115,11 @@ type Manager struct {
 	SealedNetwork string
 	// Docker is the shared Engine API client. Nil makes one on first use.
 	Docker *dockerx.Client
+	// Expect, when set, is told before fog does something that may take
+	// the cluster down, and the func it returns when that is over
+	// (pgwatch.Watcher.Expect): an outage of fog's own making is recorded
+	// as planned, and nobody is told about it.
+	Expect func(reason string) (done func())
 
 	// mu guards the shared cluster. Provision and the major upgrade hold it
 	// exclusively: two apps deploying at once would otherwise race to write
@@ -139,6 +144,14 @@ type Manager struct {
 	// container, when set, is the container the database commands run in
 	// instead of the cluster's own: the upgrade's trial-restore cluster.
 	container string
+}
+
+// expect is Expect, or nothing when it isn't set.
+func (m *Manager) expect(reason string) (done func()) {
+	if m.Expect == nil {
+		return func() {}
+	}
+	return m.Expect(reason)
 }
 
 // ctr is the container database commands run in.
@@ -428,6 +441,9 @@ func (m *Manager) ensureLocked(ctx context.Context) error {
 	if err := m.ensureNetworks(ctx); err != nil {
 		return err
 	}
+	// Usually a no-op; a changed compose file (a new setting, a new image)
+	// recreates the container, and every app loses its connections.
+	defer m.expect("bringing the cluster up to its compose file")()
 	up := execx.Command(ctx, "docker", "compose", "up", "-d", "--wait")
 	up.Dir = dir
 	if _, err := execx.Run(up); err != nil {

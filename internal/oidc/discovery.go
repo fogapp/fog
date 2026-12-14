@@ -24,7 +24,7 @@ func Discovery(issuer string) map[string]any {
 		"token_endpoint_auth_methods_supported":          []string{"client_secret_basic", "client_secret_post"},
 		"revocation_endpoint_auth_methods_supported":     []string{"client_secret_basic", "client_secret_post"},
 		"code_challenge_methods_supported":               []string{"S256"},
-		"prompt_values_supported":                        []string{"none", "login"},
+		"prompt_values_supported":                        []string{"none", "login", "select_account"},
 		"acr_values_supported":                           []string{ACRAny, ACRPhishingResistant},
 		"claims_supported":                               ClaimsSupported,
 		"authorization_response_iss_parameter_supported": true,
@@ -41,6 +41,6 @@ func Discovery(issuer string) map[string]any {
 // answer — and nothing it never sends.
 var ClaimsSupported = []string{
 	"iss", "sub", "aud", "azp", "exp", "iat", "auth_time", "nonce", "acr", "amr", "sid", "at_hash",
-	"preferred_username", "name", "email", "email_verified", "roles", "fog_home", "fog_visitor", ClaimSessionExpires,
+	"preferred_username", "name", "picture", "email", "email_verified", "roles", "fog_home", "fog_visitor", ClaimSessionExpires,
 	ClaimPreviousSubjects,
 }

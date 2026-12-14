@@ -29,7 +29,8 @@ as **Read the home view** under the app's Config, App access.
     "url": "https://immich.home.example",
     "state": "running", "desiredState": "running", "healthy": true,
     "deploying": false, "updateAvailable": false, "openErrors": 0,
-    "contracts": ["fog-files/1"]
+    "contracts": ["fog-files/1"],
+    "folder": "Media", "dependencyOf": ["hook"]
   }],
   "inbox": {
     "errors": 0, "issues": { "critical": 0, "warning": 1, "info": 0 },
@@ -50,6 +51,13 @@ as **Read the home view** under the app's Config, App access.
 - `state` is the main container's (`running`, `exited`, …), `new` for an
   app never deployed and `missing` when it has no container. `healthy` and
   `openErrors` are absent when unknown, never a guessed value.
+- `folder` is the folder the app prescribes, absent for one with none.
+  `dependencyOf` names the installed apps that depend on this one, absent
+  when none does. In fog's own sidebar and on Home an app starts in its
+  folder, and a dependency starts out of the list; each person then
+  arranges their own, and that arrangement is theirs and is not in the
+  view. A start page decides for itself what to do with either. Since fog
+  v0.15.23.
 - `metrics` is `null` until the host sampler has a reading.
 
 The view changes as often as the vitals do (every ten seconds), so a page

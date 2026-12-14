@@ -20,27 +20,32 @@ import (
 
 // checkBackupUnscheduled: backups enabled but no hour resolves — no
 // snapshots run, and (worse) the staleness dead-man's switch returns early
-// for exactly this case, so nothing ever alarms about it.
+// for exactly this case, so nothing ever alarms about it. One setting is
+// missing, so one issue is filed, for the server, however many apps it
+// leaves without. A server set up before fog chose an hour itself is here
+// after it updates.
 func checkBackupUnscheduled(_ context.Context, sn *snapshot) report {
 	globalOK := false
 	if h, err := strconv.Atoi(sn.backupHourGlobal); err == nil && h >= 0 && h <= 23 {
 		globalOK = true
 	}
-	var rep report
+	rep := report{evaluated: []int64{0}}
+	unscheduled := false
 	for _, a := range sn.apps {
 		if a.spec == nil {
 			continue
 		}
+		// Each app had an issue of its own once; evaluating it resolves that.
 		rep.evaluated = append(rep.evaluated, a.app.ID)
 		b := a.spec.Backup
-		if b == nil || !b.Enabled || b.HourUTC != nil || globalOK {
-			continue
-		}
+		unscheduled = unscheduled || (b != nil && b.Enabled && b.HourUTC == nil && !globalOK)
+	}
+	if unscheduled {
 		rep.findings = append(rep.findings, store.IssueFinding{
-			Kind: "backup-unscheduled", AppID: a.app.ID, AppName: a.app.Name, Severity: "warning",
-			Title:  a.app.Name + " has backups enabled but unscheduled",
-			Detail: "Backups are enabled for this app, but neither the app nor the global settings define a backup hour — no scheduled snapshots run, and the staleness alarm never engages.",
-			Fix:    "Set an hour on the app's Backups → Schedule tab, or a default backup hour in Settings → Storage → Backups.",
+			Kind: "backup-unscheduled", Subject: "hour", Severity: "warning",
+			Title:  "Nothing is backed up on a schedule",
+			Detail: "No nightly backup hour is set, so Drive, the recovery kit and every app without an hour of its own are never backed up on their own, though backups are switched on. Nothing is late either, so no other alarm says so.",
+			Fix:    "Choose the nightly hour in Settings → Storage → Backups.",
 			FixURL: "/settings/storage/backups#policy",
 		})
 	}

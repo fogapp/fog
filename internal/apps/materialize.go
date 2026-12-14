@@ -57,6 +57,11 @@ type Materializer struct {
 	// SharesFor answers the Drive folders the apps an app uses share with
 	// it (Engine.SharesFor), which it binds like its own. Nil: none.
 	SharesFor func(app string, spec *AppSpec) func(rel string) bool
+	// CheckDevice resolves a device a service is handed on this machine
+	// (CheckHostDevice): plugged in, and a serial or render node whatever
+	// its name links to. Nil (tests, macOS development) hands the path to
+	// Docker as it is spelled.
+	CheckDevice func(path string) (HostDevice, error)
 }
 
 // PinWarning is a pin that took, with something lesser that didn't (the
@@ -64,6 +69,33 @@ type Materializer struct {
 type PinWarning struct{ Msg string }
 
 func (w *PinWarning) Error() string { return w.Msg }
+
+// binding is where one volume binds from on the host, as Render resolved
+// it: a pin fogd holds, or a plain host path.
+type binding struct {
+	source   string
+	readOnly bool
+	pinned   bool
+}
+
+// entry is the compose volume entry that binds b at target, read-only if
+// b is or readOnly asks — a second mount never loosens the first.
+func (b binding) entry(target string, readOnly bool) any {
+	ro := b.readOnly || readOnly
+	if b.pinned {
+		return map[string]any{
+			"type": "bind", "source": b.source, "target": target, "read_only": ro,
+			// The pin exists only while fogd keeps it: Docker must
+			// refuse to start rather than make an empty folder.
+			"bind": map[string]any{"create_host_path": false},
+		}
+	}
+	mount := b.source + ":" + target
+	if ro {
+		mount += ":ro"
+	}
+	return mount
+}
 
 // resolveFiles turns a Files volume into the host path to bind, creating
 // the folder on the way. The error names the volume and the reason: a
@@ -127,6 +159,9 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 	pinCtx, cancelPins := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelPins()
 	pinned := []string{}
+	// bound is how each declared volume was bound, by name, so a sidecar
+	// that mounts it too (AuxMount) gets the very same source.
+	bound := map[string]binding{}
 
 	// Volumes: create data dirs and enforce ownership.
 	buildMounts := func(vols []Volume) ([]any, error) {
@@ -193,12 +228,9 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 					fmt.Fprintf(warn, "warning: volume %s: %v\n", v.Name, w)
 				}
 				pinned = append(pinned, v.Name)
-				out = append(out, map[string]any{
-					"type": "bind", "source": target, "target": v.Mount, "read_only": ro,
-					// The pin exists only while fogd keeps it: Docker must
-					// refuse to start rather than make an empty folder.
-					"bind": map[string]any{"create_host_path": false},
-				})
+				b := binding{source: target, readOnly: ro, pinned: true}
+				bound[v.Name] = b
+				out = append(out, b.entry(v.Mount, false))
 				continue
 			}
 			// Non-fatal by design, in both branches: chown fails on dev
@@ -239,11 +271,9 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 				}
 				ro = ro || forced
 			}
-			mount := hostPath + ":" + v.Mount
-			if ro {
-				mount += ":ro"
-			}
-			out = append(out, mount)
+			b := binding{source: hostPath, readOnly: ro}
+			bound[v.Name] = b
+			out = append(out, b.entry(v.Mount, false))
 		}
 		return out, nil
 	}
@@ -260,6 +290,17 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 			return err
 		}
 		auxMountsOf[a.Name] = am
+	}
+	// A sidecar's mounts of volumes declared elsewhere, now that every
+	// declared volume is bound.
+	for _, a := range spec.Aux {
+		for _, mt := range a.Mounts {
+			b, ok := bound[mt.Volume]
+			if !ok {
+				return rulesError{fmt.Errorf("sidecar %s mounts volume %s, which this app doesn't declare", a.Name, mt.Volume)}
+			}
+			auxMountsOf[a.Name] = append(auxMountsOf[a.Name], b.entry(mt.Mount, mt.ReadOnly))
+		}
 	}
 	if m.Unpin != nil {
 		if err := m.Unpin(pinCtx, filepath.Join(m.BindsDir(), name), pinned...); err != nil {
@@ -365,7 +406,7 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 	base := func(labels map[string]string) map[string]any {
 		s := map[string]any{
 			"image":    image,
-			"restart":  "unless-stopped",
+			"restart":  RestartPolicy,
 			"networks": attach([]string{name}),
 			"labels":   labels,
 			// App → fogd reachability for error reporting (FLARE_DSN):
@@ -385,6 +426,69 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 			s["mem_limit"] = spec.MemoryLimit
 		}
 		return s
+	}
+	// A service on the household LAN (lanaccess.go) joins it at its own
+	// address, and leaves by it: discovery libraries send a multicast
+	// query or a broadcast out of whichever interface holds the default
+	// route, and it has to be the LAN's.
+	lanAttach := func(networks map[string]any, lan *LanAccess) {
+		if lan != nil {
+			networks["lan"] = map[string]any{"ipv4_address": lan.Address, "gw_priority": 1}
+		}
+	}
+	// With its default route on the LAN, such a service no longer reaches
+	// the host by Docker's bridge gateway, and a macvlan never reaches its
+	// own host by the host's LAN address: fog is the app network's gateway
+	// instead, as it is for a sealed app.
+	lanHosts := func() []string {
+		if nets.gatewayIP == "" {
+			return extraHosts
+		}
+		out := make([]string, 0, len(extraHosts))
+		for _, h := range extraHosts {
+			if host, ok := strings.CutSuffix(h, "host-gateway"); ok {
+				h = host + nets.gatewayIP
+			}
+			out = append(out, h)
+		}
+		return out
+	}
+	// devicesOf renders the devices a service is handed, and the groups
+	// that own their nodes: a container's user (fog's own apps run as
+	// 1000) opens a serial port only as a member of the group that does.
+	devicesOf := func(service string, devs []Device) (entries []string, groups []string, err error) {
+		for _, d := range devs {
+			if m.CheckDevice != nil {
+				hd, err := m.CheckDevice(d.Path)
+				if err != nil {
+					var nr notReadyError
+					if errors.As(err, &nr) {
+						return nil, nil, notReadyError{fmt.Errorf("%s: %w", service, err)}
+					}
+					return nil, nil, rulesError{fmt.Errorf("%s: %w", service, err)}
+				}
+				if g := strconv.Itoa(hd.GID); hd.GID > 0 && !slices.Contains(groups, g) {
+					groups = append(groups, g)
+				}
+			} else if err := ValidateDevicePath(d.Path); err != nil {
+				return nil, nil, rulesError{fmt.Errorf("%s: %w", service, err)}
+			}
+			entries = append(entries, d.Path+":"+d.Target()+":rw")
+		}
+		return entries, groups, nil
+	}
+	addDevices := func(svc map[string]any, service string, devs []Device) error {
+		entries, groups, err := devicesOf(service, devs)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			svc["devices"] = entries
+		}
+		if len(groups) > 0 {
+			svc["group_add"] = groups
+		}
+		return nil
 	}
 	services := map[string]any{}
 	main := base(fogLabels(name, "", ""))
@@ -418,7 +522,15 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		w := base(fogLabels(name, p.Name, ""))
 		w["command"] = p.Command
 		// Workers don't serve routes; drop the DNS alias to keep it unambiguous.
-		w["networks"] = attach(nil)
+		pn := attach(nil)
+		lanAttach(pn, p.Lan)
+		w["networks"] = pn
+		if p.Lan != nil {
+			w["extra_hosts"] = lanHosts()
+		}
+		if err := addDevices(w, p.Name, p.Devices); err != nil {
+			return err
+		}
 		services[name+"-"+p.Name] = w
 	}
 	for _, a := range spec.Aux {
@@ -428,7 +540,7 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		auxMounts := auxMountsOf[a.Name]
 		s := map[string]any{
 			"image":    a.Image,
-			"restart":  "unless-stopped",
+			"restart":  RestartPolicy,
 			"networks": map[string]any{"private": map[string]any{}},
 			"labels":   fogLabels(name, "", a.Name),
 			"cap_drop": dropCaps(spec),
@@ -462,6 +574,10 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		if a.ShmSize != "" {
 			s["shm_size"] = a.ShmSize
 		}
+		lanAttach(s["networks"].(map[string]any), a.Lan)
+		if err := addDevices(s, a.Name, a.Devices); err != nil {
+			return err
+		}
 		services[a.Name] = s
 	}
 	networks := map[string]any{nets.Own: map[string]any{"external": true}}
@@ -473,6 +589,14 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		// route here would be its way out — which fog fixes at creation and
 		// the deploy's breach check verifies.
 		networks["private"] = map[string]any{"external": true, "name": nets.aux()}
+	}
+	if len(spec.LanUses()) > 0 {
+		if nets.lanName == "" {
+			return rulesError{fmt.Errorf("%s asks for the household LAN, which this deploy didn't prepare", name)}
+		}
+		// The household LAN, made by fog (prepareLan) on the host's own
+		// interface; never compose's to create or remove.
+		networks["lan"] = map[string]any{"external": true, "name": nets.lanName}
 	}
 	doc := map[string]any{
 		"name":     name,
@@ -514,6 +638,17 @@ func fogLabels(app, process, aux string) map[string]string {
 		RulesLabel: RulesVersion,
 	}
 }
+
+// RestartPolicy is every app container's, sidecars' included: none. Any
+// policy that restarts a crash also has Docker start the container when the
+// daemon starts — on-failure too, after a power cut or a stop that had to
+// kill — and at boot that is before fogd has mounted the NAS shares the
+// app binds, so it runs on the bare folders underneath. fogd starts apps at
+// boot (ReapplyRules), each once its storage is up, and starts again one
+// that exits while running (superviseExits). fog's own containers
+// (Postgres, Caddy) keep unless-stopped: they live on the local disk and
+// everything else waits on them.
+const RestartPolicy = "no"
 
 // RulesLabel says which rules a container was rendered under, for anyone
 // reading `docker inspect`. fog never trusts it — an image can set any

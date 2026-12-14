@@ -67,6 +67,10 @@ func ParseKit(sealed []byte, passphrase string) (*KitPayload, error) {
 			kit.MasterKey, err = readKitFile(tr, hdr.Name)
 		case "fog.db":
 			kit.DB, err = readKitFile(tr, hdr.Name)
+		case "kit-meta.json":
+			// Every current kit carries its sealed stamp (backup.KitMeta);
+			// it says when and by whom the kit was written, and is nothing
+			// the restored server needs. Skipped, never written anywhere.
 		default:
 			return nil, fmt.Errorf("kit contains unexpected file %q", hdr.Name)
 		}

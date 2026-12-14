@@ -54,6 +54,8 @@ func makeKit(t *testing.T, passphrase string) []byte {
 	}{
 		{"master.key", []byte("thirty-two-byte-master-key......")},
 		{"fog.db", db},
+		// As every current kit carries (backup.KitMeta).
+		{"kit-meta.json", []byte(`{"format":"fog-recovery-kit/1","stamp":"20261206-010000","fog":"attic","created_at":"2026-12-06T01:00:00Z"}`)},
 	} {
 		tw.WriteHeader(&tar.Header{Name: f.name, Mode: 0o600, Size: int64(len(f.body))})
 		tw.Write(f.body)

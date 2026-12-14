@@ -57,8 +57,17 @@ func TestBackupUnscheduled(t *testing.T) {
 		sn.apps = append(sn.apps, appWith(int64(i+1), string(rune('a'+i)), s))
 	}
 	rep := checkBackupUnscheduled(context.Background(), sn)
-	if len(rep.findings) != 1 || rep.findings[0].AppID != 1 {
-		t.Fatalf("want one unscheduled finding for app 1, got %+v", rep.findings)
+	if len(rep.findings) != 1 || rep.findings[0].AppID != 0 || len(rep.evaluated) != 4 {
+		t.Fatalf("want one unscheduled finding for the server, and every app looked at, got %+v", rep)
+	}
+	// However many apps it leaves without.
+	more := &snapshot{apps: append([]appInfo{appWith(9, "z", specs[0])}, sn.apps...)}
+	if rep := checkBackupUnscheduled(context.Background(), more); len(rep.findings) != 1 {
+		t.Fatalf("two apps, one missing hour: %+v", rep.findings)
+	}
+	// Apps that each have an hour, or no backups, are missing nothing.
+	if rep := checkBackupUnscheduled(context.Background(), &snapshot{apps: sn.apps[1:]}); len(rep.findings) != 0 {
+		t.Fatalf("nothing unscheduled: %+v", rep.findings)
 	}
 	// A valid global hour clears it.
 	sn.backupHourGlobal = "3"

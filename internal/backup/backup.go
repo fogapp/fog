@@ -338,7 +338,14 @@ func (m *Manager) BackupApp(ctx context.Context, appName, kind string) (_ int64,
 	ctx, txn := glass.Start(ctx, "job", "backup")
 	txn.Attr("app", appName)
 	txn.Attr("kind", kind)
-	defer func() { txn.End(err) }()
+	defer func() {
+		txn.End(err)
+		if err == nil {
+			// However it was taken: a backup made by hand answers the night's
+			// failure too.
+			m.Store.DismissNoticeByKind(NoticeBackupFailed, appName)
+		}
+	}()
 	release, err := m.HoldDir()
 	if err != nil {
 		return 0, err
@@ -644,6 +651,9 @@ func (m *Manager) restoreApp(ctx context.Context, b *store.Backup, appRow *store
 	if err != nil {
 		return fmt.Errorf("stop before restore: %w", err)
 	}
+	// Down on purpose until the restore starts it: a restore that fails
+	// part way leaves it down, not run on half-restored data.
+	m.Engine.NoteStopped(appRow.Name)
 
 	// Where each volume lives is read from the spec as it stands now, not
 	// from where it lived when the snapshot was taken: a volume moved to
@@ -913,6 +923,12 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 		if covered(latest[a.ID].CreatedAt, due) {
 			continue // already covered since the last scheduled point
 		}
+		// An app's first backup is the first night after it is installed, as
+		// isStale counts it: one just installed isn't behind, and may not
+		// have run yet.
+		if latest[a.ID].CreatedAt == "" && now.Before(firstDueAt(installedAt(a), hour)) {
+			continue
+		}
 		// Earlier apps' backups may have taken minutes, long enough for a
 		// manual backup of this one to land since the batch read; ask again
 		// before taking another.
@@ -953,7 +969,6 @@ func (m *Manager) runDue(ctx context.Context, now time.Time) {
 				"Fog will try again within the hour. The error was: "+err.Error())
 		} else {
 			ran = append(ran, a.Name)
-			m.Store.DismissNoticeByKind(NoticeBackupFailed, a.Name)
 		}
 	}
 	if len(failed) > 0 {
@@ -999,6 +1014,10 @@ func (m *Manager) guardBeforeRun(ctx context.Context) {
 // key are half a disaster recovery.
 func (m *Manager) maybeWriteKit(ctx context.Context) {
 	if global, _ := m.Store.GetSetting(SettingBackupHourUTC); global == "" || m.Moving() {
+		return
+	}
+	// Setup is still to ask for the passphrase: no reminder to set one yet.
+	if guide, _ := m.Store.GetSetting(store.SettingSetupGuide); guide != "" && m.kitPassphrase() == "" {
 		return
 	}
 	dir := filepath.Join(m.baseDir(), KitsDirName)

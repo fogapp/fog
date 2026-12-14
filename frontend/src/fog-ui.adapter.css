@@ -73,19 +73,12 @@
 
 /* fog-ui's tables light the row under the pointer, group headers and an
    open row's detail with fog's own hover surface (fog's `accent` is its
-   brand colour). A column header is fog's caps label, and rows part with
-   fog's dividers. */
+   brand colour), and rows part with fog's dividers. Their headers are
+   fog-ui's, the same in every app. */
 [data-slot="table"],
 [data-slot="data-table"] {
   --fog-table-hover: var(--color-hover);
   --fog-table-band: var(--color-hover);
-}
-[data-slot="table-head"]:not([scope="rowgroup"]) {
-  font-size: var(--text-label);
-  line-height: var(--text-label--line-height);
-  letter-spacing: var(--text-label--letter-spacing);
-  font-weight: 500;
-  text-transform: uppercase;
 }
 [data-slot="table-row"] {
   border-color: var(--color-divider);

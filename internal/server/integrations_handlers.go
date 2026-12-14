@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/identity"
 	"gitea.lan/matthew/fog/internal/integrations"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -31,6 +32,22 @@ func (s *Server) integrations() *integrations.Service {
 		svc.Specs = s.engine
 	}
 	return svc
+}
+
+// WantedApps names the installed apps that app can be connected to, or is,
+// from its Integrations tab.
+func (s *Server) WantedApps(app *store.App) ([]string, error) {
+	near, err := s.integrations().Neighbours(app)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range near {
+		if n.Role == integrations.RoleProvider && n.Installed {
+			out = append(out, n.App)
+		}
+	}
+	return out, nil
 }
 
 // writeIntegrationError answers a service refusal with its own words and
@@ -194,4 +211,87 @@ func (s *Server) handleIntegrationReturn(w http.ResponseWriter, r *http.Request)
 		next += "&deploying=1"
 	}
 	http.Redirect(w, r, next, http.StatusSeeOther)
+}
+
+// handleAppIntegrations tells an app about the apps on the other end of a
+// want with it — those it wants, and those that want it — so its own pages
+// can offer to connect them (docs/integrations-contract.md, "From an app's
+// own pages"). Connecting stays fog's: an entry an operator could connect
+// now carries the page in fog where they do. With ?person=<address> that
+// link is left out unless the person is an operator here, so the app shows
+// nobody a button they can't use.
+func (s *Server) handleAppIntegrations(w http.ResponseWriter, r *http.Request) {
+	app, ok := s.appAuthed(w, r)
+	if !ok {
+		return
+	}
+	list, err := s.integrations().Neighbours(app)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	// Without a domain fog has no one address every browser reaches it at.
+	base := s.fogURL()
+	may := base != "" && (!q.Has("person") || s.operatorAddress(q.Get("person")))
+	titles := map[string]string{}
+	for _, e := range s.catalogEntries() {
+		titles[e.ID] = e.Title
+	}
+	for i, n := range list {
+		list[i].Title = titles[n.App]
+		if !may || !n.Connectable() {
+			continue
+		}
+		provider := n.App
+		if n.Role == integrations.RoleConsumer {
+			provider = app.Name
+		}
+		list[i].ConnectURL = base + "/apps/" + url.PathEscape(n.Consumer) + "/integrations?" +
+			url.Values{"connect": {provider}}.Encode()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"integrations": list})
+}
+
+// operatorAddress is whether address (person:<instance>/<id>) names an
+// operator of this household.
+func (s *Server) operatorAddress(address string) bool {
+	inst, err := s.fed.Identity()
+	if err != nil {
+		return false
+	}
+	uid, ok := strings.CutPrefix(address, identity.Address(inst.InstanceID, ""))
+	if !ok || uid == "" {
+		return false
+	}
+	p, err := s.store.PersonByUID(uid)
+	return err == nil && p.Role == store.PersonRoleOperator
+}
+
+// handleIntegrationReturnAddress checks where an app asked the operator to
+// be sent back to after connecting ({name} to {provider}, ?to=): an https
+// page on a host of one of the two apps, and nowhere else, so a link into
+// fog can never be made to end at a stranger's address. It answers the
+// address and the app it belongs to.
+func (s *Server) handleIntegrationReturnAddress(w http.ResponseWriter, r *http.Request) {
+	consumer, ok := s.appFromPath(w, r)
+	if !ok {
+		return
+	}
+	u, err := url.Parse(r.URL.Query().Get("to"))
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		badRequest(w, "the way back must be an https address")
+		return
+	}
+	pair := []*store.App{consumer}
+	if prov, err := s.store.AppByName(r.PathValue("provider")); err == nil {
+		pair = append(pair, prov)
+	}
+	for _, a := range pair {
+		if s.appServesHost(a, u.Host) {
+			writeJSON(w, http.StatusOK, map[string]any{"url": u.String(), "app": a.Name})
+			return
+		}
+	}
+	badRequest(w, "the way back must be a page of one of the two apps")
 }

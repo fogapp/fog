@@ -7,8 +7,9 @@ import { useQuery } from "@tanstack/react-query";
 import { get, type Capacity, type CatalogEntry, type Fit, type FitTone } from "../api";
 import { formatBytes } from "./format";
 
-export function useCapacity() {
+export function useCapacity(opts?: { enabled?: boolean }) {
   return useQuery({
+    enabled: opts?.enabled,
     queryKey: ["capacity"],
     queryFn: () => get<Capacity>("/api/capacity"),
     refetchInterval: 15000,

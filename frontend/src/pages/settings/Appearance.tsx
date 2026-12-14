@@ -1,8 +1,9 @@
 // Settings › Preferences › Appearance: how fog looks to the person at this
-// keyboard — a mode (follow the OS, or pin light or dark) and a palette for
-// each mode, so the bright-desk fog and the bedroom fog can each be their
-// own colour; those are browser preferences and touch nothing on the
-// server. Then the one server-wide choice about looks: how much of fog the
+// keyboard — a mode (follow the OS, or pin light, dark or contrast) and a
+// palette for each mode, so the bright-desk fog and the bedroom fog can
+// each be their own colour; those are browser preferences and touch
+// nothing on the server. Contrast is the mixed one: a light page beside a
+// dark sidebar, both from the same palette. Then the one server-wide choice about looks: how much of fog the
 // household sees at all.
 
 import type { ReactNode } from "react";
@@ -10,17 +11,18 @@ import { Spinner } from "../../components/Async";
 import { Section } from "../../components/Section";
 import Segmented from "../../components/Segmented";
 import { useSettingToggle } from "../../lib/useSettingToggle";
-import { useTheme, type Theme, type ThemePref } from "../../theme";
+import { useTheme, type Look, type ThemePref } from "../../theme";
 import { THEMES, type ThemeId } from "../../themes.generated";
 import { SettingsPage } from "./Frame";
 
 export default function Appearance() {
-  const { pref, theme, palettes, setTheme, setPalette } = useTheme();
+  const { pref, look, palettes, setTheme, setPalette } = useTheme();
   return (
     <SettingsPage>
-      <ModeSection pref={pref} theme={theme} setTheme={setTheme} />
-      <PaletteSection mode="light" showing={theme === "light"} selected={palettes.light} onPick={(id) => setPalette("light", id)} />
-      <PaletteSection mode="dark" showing={theme === "dark"} selected={palettes.dark} onPick={(id) => setPalette("dark", id)} />
+      <ModeSection pref={pref} look={look} setTheme={setTheme} />
+      {LOOKS.map((mode) => (
+        <PaletteSection key={mode} mode={mode} showing={look === mode} selected={palettes[mode]} onPick={(id) => setPalette(mode, id)} />
+      ))}
       <InterfaceSection />
     </SettingsPage>
   );
@@ -30,9 +32,14 @@ const MODES: { id: ThemePref; label: string; hint: string }[] = [
   { id: "system", label: "System", hint: "Follows the operating system, and changes with it." },
   { id: "light", label: "Light", hint: "Always the light theme." },
   { id: "dark", label: "Dark", hint: "Always the dark theme." },
+  { id: "contrast", label: "Contrast", hint: "Always a dark sidebar beside a light page." },
 ];
 
-function ModeSection({ pref, theme, setTheme }: { pref: ThemePref; theme: Theme; setTheme: (p: ThemePref) => void }) {
+// The palette sections, in page order, and what each is called.
+const LOOKS: Look[] = ["light", "dark", "contrast"];
+const LOOK_TITLE: Record<Look, string> = { light: "Light theme", dark: "Dark theme", contrast: "Contrast theme" };
+
+function ModeSection({ pref, look, setTheme }: { pref: ThemePref; look: Look; setTheme: (p: ThemePref) => void }) {
   return (
     <Section
       id="mode"
@@ -42,7 +49,7 @@ function ModeSection({ pref, theme, setTheme }: { pref: ThemePref; theme: Theme;
       <div className="flex flex-wrap items-center gap-3">
         <Segmented label="Mode" options={MODES} value={pref} onChange={setTheme} />
         <span className="text-sm text-ink-muted">
-          {pref === "system" ? `The system is ${theme} right now.` : MODES.find((m) => m.id === pref)!.hint}
+          {pref === "system" ? `The system is ${look} right now.` : MODES.find((m) => m.id === pref)!.hint}
         </span>
       </div>
     </Section>
@@ -52,13 +59,15 @@ function ModeSection({ pref, theme, setTheme }: { pref: ThemePref; theme: Theme;
 // One mode's palettes. The section that is on screen right now says
 // so, because picking a palette for the other mode changes nothing visible
 // until that mode comes round — a silent click would read as broken.
+// Contrast's swatches are the same palettes, each drawn the way the mode
+// wears it: its dark variant on the sidebar, its light one on the page.
 function PaletteSection({
   mode,
   showing,
   selected,
   onPick,
 }: {
-  mode: Theme;
+  mode: Look;
   showing: boolean;
   selected: ThemeId;
   onPick: (id: ThemeId) => void;
@@ -67,10 +76,12 @@ function PaletteSection({
   return (
     <Section
       id={mode}
-      title={`${mode === "light" ? "Light" : "Dark"} theme`}
+      title={LOOK_TITLE[mode]}
       description={
         showing ? (
           <>Showing now. <span className="text-ink">{current.name}</span> — {current.blurb}</>
+        ) : mode === "contrast" ? (
+          <>A dark sidebar beside a light page. Applies whenever fog is in contrast mode. Currently <span className="text-ink">{current.name}</span>.</>
         ) : (
           <>Applies whenever fog is in {mode} mode. Currently <span className="text-ink">{current.name}</span>.</>
         )
@@ -91,7 +102,7 @@ function PaletteSection({
 // resolves to that palette rather than the page's. What it shows is a
 // screen — sidebar with its active row, a section title over a panel of two
 // rows, a primary and a quiet button, an amber dot — not a strip of colours.
-function Swatch({ mode, id, name, selected, onPick }: { mode: Theme; id: ThemeId; name: string; selected: boolean; onPick: () => void }) {
+function Swatch({ mode, id, name, selected, onPick }: { mode: Look; id: ThemeId; name: string; selected: boolean; onPick: () => void }) {
   return (
     // The swatch is the control — a picture of the palette, not a labelled
     // button — so it is the one hand-drawn button on a Settings page.
@@ -108,10 +119,10 @@ function Swatch({ mode, id, name, selected, onPick }: { mode: Theme; id: ThemeId
   );
 }
 
-function Preview({ mode, id, selected }: { mode: Theme; id: ThemeId; selected: boolean }) {
+function Preview({ mode, id, selected }: { mode: Look; id: ThemeId; selected: boolean }) {
   return (
     <span
-      data-theme={mode}
+      data-theme={mode === "dark" ? "dark" : "light"}
       data-palette={id}
       aria-hidden
       className={`block overflow-hidden rounded-md border ${
@@ -119,8 +130,12 @@ function Preview({ mode, id, selected }: { mode: Theme; id: ThemeId; selected: b
       }`}
     >
       <span className="flex h-[4.5rem] w-full bg-fog-950 font-sans text-ink">
-        {/* Sidebar: the wordmark's beacon, three items, one of them active. */}
-        <span className="flex w-9 shrink-0 flex-col gap-1.5 border-r border-hair px-1.5 pt-2">
+        {/* Sidebar: the wordmark's beacon, three items, one of them active.
+            In contrast it is the palette's dark variant, on its own ground. */}
+        <span
+          {...(mode === "contrast" ? { "data-theme": "dark", "data-palette": id } : {})}
+          className="flex w-9 shrink-0 flex-col gap-1.5 border-r border-hair bg-fog-950 px-1.5 pt-2"
+        >
           <span className="mb-0.5 h-1.5 w-1.5 rounded-full bg-accent" />
           <Bar w="w-4" tone="bg-fog-500" />
           <span className="-mx-0.5 flex h-2.5 items-center rounded-[2px] bg-accent/15 px-0.5">

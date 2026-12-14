@@ -53,17 +53,22 @@ type SCIMUser struct {
 	DisplayName string         `json:"displayName"`
 	Active      bool           `json:"active"`
 	Emails      []SCIMValue    `json:"emails,omitempty"`
+	Photos      []SCIMValue    `json:"photos,omitempty"`
 	Roles       []SCIMValue    `json:"roles,omitempty"`
 	Meta        map[string]any `json:"meta,omitempty"`
 }
 
 type SCIMValue struct {
 	Value   string `json:"value"`
+	Type    string `json:"type,omitempty"`
 	Primary bool   `json:"primary,omitempty"`
 }
 
 // Desired is who should exist in an app, and how, by person id.
-func Desired(people []store.Person, pol store.SigninPolicy, c *store.OIDCClient, instance string) map[int64]SCIMUser {
+//
+// base is fog's own origin (https://fog.<domain>), which a person's picture
+// is served under; "" sends no photos.
+func Desired(people []store.Person, pol store.SigninPolicy, c *store.OIDCClient, instance, base string) map[int64]SCIMUser {
 	out := map[int64]SCIMUser{}
 	for _, p := range people {
 		// Provisioning is about who, not how well they proved it: a passkey
@@ -79,6 +84,9 @@ func Desired(people []store.Person, pol store.SigninPolicy, c *store.OIDCClient,
 		}
 		if p.Email != "" && slices.Contains(c.Scopes, "email") {
 			u.Emails = []SCIMValue{{Value: p.Email, Primary: true}}
+		}
+		if p.Avatar != "" && base != "" {
+			u.Photos = []SCIMValue{{Value: base + p.Avatar, Type: "photo", Primary: true}}
 		}
 		out[p.ID] = u
 	}
@@ -101,6 +109,9 @@ type Provisioner struct {
 	HTTP     *http.Client
 	Log      *slog.Logger
 	Instance func() (string, error)
+	// Base is fog's own origin, for the photos people's pictures are
+	// served at; nil or "" sends none.
+	Base func() string
 	// Now is the clock (tests move it); StuckAfter is how long a client may
 	// keep failing before the Inbox says so (default scimStuckAfter).
 	Now        func() time.Time
@@ -219,7 +230,11 @@ func (p *Provisioner) reconcile(ctx context.Context, c *store.OIDCClient, instan
 	if err != nil {
 		return err
 	}
-	want := Desired(people, *pol, c, instance)
+	base := ""
+	if p.Base != nil {
+		base = p.Base()
+	}
+	want := Desired(people, *pol, c, instance, base)
 	have, err := p.Store.SCIMStates(c.ClientID)
 	if err != nil {
 		return err

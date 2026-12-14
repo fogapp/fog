@@ -62,11 +62,11 @@ func TestMCPTokenCanReadAllFilesRoundTrips(t *testing.T) {
 	t.Parallel()
 
 	s := testStore(t)
-	narrow, err := s.CreateMCPToken("narrow", "digest-n", false)
+	narrow, err := s.CreateMCPToken("narrow", "digest-n", MCPRights{})
 	if err != nil || narrow.CanReadAllFiles {
 		t.Fatalf("narrow: %v %+v", err, narrow)
 	}
-	tok, err := s.CreateMCPToken("broad", "digest-b", true)
+	tok, err := s.CreateMCPToken("broad", "digest-b", MCPRights{ReadAllFiles: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,19 +83,41 @@ func TestMCPTokenCanReadAllFilesRoundTrips(t *testing.T) {
 	}
 }
 
+// The Maintenance right is its own: off unless asked for, independent of the
+// Drive scope, and read back on every lookup path.
+func TestMCPTokenCanMaintainRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	s := testStore(t)
+	plain, err := s.CreateMCPToken("plain", "digest-p", MCPRights{ReadAllFiles: true})
+	if err != nil || plain.CanMaintain {
+		t.Fatalf("plain: %v %+v", err, plain)
+	}
+	tok, err := s.CreateMCPToken("mechanic", "digest-m", MCPRights{Maintain: true})
+	if err != nil || !tok.CanMaintain || tok.CanReadAllFiles {
+		t.Fatalf("maintain: %v %+v", err, tok)
+	}
+	if got, err := s.MCPTokenByDigest("digest-m"); err != nil || !got.CanMaintain || got.CanReadAllFiles {
+		t.Fatalf("by digest: %v %+v", err, got)
+	}
+	if got, err := s.MCPTokenByID(plain.ID); err != nil || got.CanMaintain {
+		t.Fatalf("plain by id: %v %+v", err, got)
+	}
+}
+
 func TestMCPTokenLifecycle(t *testing.T) {
 	t.Parallel()
 
 	s := testStore(t)
 
-	a, err := s.CreateMCPToken("claude-code", "digest-a", false)
+	a, err := s.CreateMCPToken("claude-code", "digest-a", MCPRights{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateMCPToken("openclaw", "digest-b", false); err != nil {
+	if _, err := s.CreateMCPToken("openclaw", "digest-b", MCPRights{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateMCPToken("claude-code", "digest-c", false); err != ErrNameTaken {
+	if _, err := s.CreateMCPToken("claude-code", "digest-c", MCPRights{}); err != ErrNameTaken {
 		t.Fatalf("duplicate name: got %v, want ErrNameTaken", err)
 	}
 
@@ -137,7 +159,7 @@ func TestMCPTokenLifecycle(t *testing.T) {
 		t.Fatalf("delete twice: got %v, want ErrNotFound", err)
 	}
 	// The name is free again once its token is gone.
-	if _, err := s.CreateMCPToken("claude-code", "digest-d", false); err != nil {
+	if _, err := s.CreateMCPToken("claude-code", "digest-d", MCPRights{}); err != nil {
 		t.Fatalf("reusing a revoked name: %v", err)
 	}
 }

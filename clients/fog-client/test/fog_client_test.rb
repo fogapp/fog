@@ -383,6 +383,40 @@ class FogClientTest < Minitest::Test
     server&.close
   end
 
+  def test_integrations_parse_and_ask_for_the_person
+    link = "https://fog.home.test/apps/hook/integrations?connect=stream"
+    server, port, captured, thread = serve_once({
+      "integrations" => [
+        { "app" => "hook", "title" => "Hook", "role" => "consumer", "installed" => true, "state" => "available",
+          "restarts" => true, "connectUrl" => link },
+        { "app" => "glass", "role" => "provider", "installed" => false, "state" => "available",
+          "problem" => "Install glass, then connect it" },
+      ],
+    })
+    with_env("http://127.0.0.1:#{port}", "tok123") do
+      hook, glass = FogClient.integrations(person: "person:01J/01K")
+      assert thread.join(5), "server thread did not finish"
+      assert hook.connectable?
+      assert_equal "Hook", hook.title
+      assert_nil glass.title
+      assert hook.restarts?
+      assert_equal "#{link}&return_to=https%3A%2F%2Fstream.home.test%2Fsettings",
+                   hook.connect_url_returning_to("https://stream.home.test/settings")
+      assert_equal link, hook.connect_url_returning_to(nil)
+      refute glass.installed?
+      refute glass.connectable?
+      assert_nil glass.connect_url_returning_to("https://stream.home.test/")
+      assert_includes captured, "GET /app/v1/integrations?person=person%3A01J%2F01K"
+      assert_includes captured, "Authorization: Bearer tok123"
+    end
+  ensure
+    server&.close
+  end
+
+  def test_integrations_nil_without_fog
+    with_env(nil, nil) { assert_nil FogClient.integrations }
+  end
+
   def test_connections_nil_without_fog
     with_env(nil, nil) { assert_nil FogClient.connections }
   end

@@ -22,11 +22,14 @@
 #                    the credential may be sent to (repo-local; refused otherwise)
 #   FOG_ARTIFACT_BASE  release download URL written into latest.json —
 #                    set it to serve binaries from a mirror or CDN
-#   FOG_RELEASE_IMAGE=0  skip the installer image (built, gated in QEMU and
-#                    published by default: README's recommended install is
-#                    the USB image, and flash.sh fetches it from the release)
+#   FOG_RELEASE_IMAGE=1  build the USB installer image into this release too
+#                    (gated in QEMU; ~30 more minutes and Docker). Off by
+#                    default: only the public GitHub release carries the
+#                    image, and scripts/publish-public.sh --push adds it
+#                    then (scripts/release-image)
 #
-# Everything a release is lands in bin/release/ first — the binaries, the
+# Everything a release is lands in bin/release/ first — the binaries (fogd,
+# and the fog command line for Linux and macOS), the
 # unit, the rollback guard, install.sh, flash.sh, the signed manifest,
 # SHA256SUMS, and the installer image when built. That directory is self-contained: serve it
 # from any static host and FOG_SOURCE=<its URL> installs and updates from it.
@@ -47,7 +50,7 @@ GIT_USER="${FOG_GIT_USER:-$OWNER}"
 BASE_DL="${FOG_ARTIFACT_BASE:-$GITEA/$OWNER/$REPO/releases/download/$VERSION}"
 SIGNING_KEY="${FOG_SIGNING_KEY:-$HOME/.config/fog/release-signing-key.pem}"
 REL=bin/release
-IMAGE="${FOG_RELEASE_IMAGE:-1}"
+IMAGE="${FOG_RELEASE_IMAGE:-0}"
 
 cd "$(dirname "$0")/.."
 
@@ -117,9 +120,9 @@ bin/signtool version "$VERSION" || { echo "version '$VERSION' isn't one fog's up
 if [ "$IMAGE" = 1 ]; then
   echo "==> installer image tools"
   docker info >/dev/null 2>&1 \
-    || { echo "the installer image is built in Docker, and Docker isn't running (FOG_RELEASE_IMAGE=0 skips the image)" >&2; exit 1; }
+    || { echo "the installer image is built in Docker, and Docker isn't running (leave FOG_RELEASE_IMAGE unset to skip the image)" >&2; exit 1; }
   command -v qemu-system-x86_64 >/dev/null \
-    || { echo "the installer image's gate needs qemu-system-x86_64 (brew install qemu; FOG_RELEASE_IMAGE=0 skips the image)" >&2; exit 1; }
+    || { echo "the installer image's gate needs qemu-system-x86_64 (brew install qemu; leave FOG_RELEASE_IMAGE unset to skip the image)" >&2; exit 1; }
 fi
 printf 'release key check %s\n' "$VERSION" > bin/.keycheck
 bin/signtool sign "$SIGNING_KEY" bin/.keycheck
@@ -136,7 +139,7 @@ rm -f bin/.keycheck bin/.keycheck.sig
 # One pass per tree: `make check` records what it passed on
 # (bin/.check-passed, scripts/check-id), and the tree is clean here, so a
 # matching id means these exact bytes, on these toolchains, already passed —
-# typically the run /ship makes just before committing. FOG_RECHECK=1 runs
+# typically the run /deploy makes just before committing. FOG_RECHECK=1 runs
 # the checks regardless.
 echo "==> checks"
 CHECK_ID=$(scripts/check-id)
@@ -182,6 +185,14 @@ for arch in amd64 arm64; do
     -o "bin/fogd-linux-$arch" ./cmd/fogd
   cp "bin/fogd-linux-$arch" "$REL/"
 done
+# The command line (cmd/fog) drives a server over /admin/v1 from another
+# machine, so it ships for the machines people sit at too.
+FOG_CLI="fog-linux-amd64 fog-linux-arm64 fog-darwin-arm64 fog-darwin-amd64"
+for f in $FOG_CLI; do
+  os_arch=${f#fog-}
+  CGO_ENABLED=0 GOOS=${os_arch%-*} GOARCH=${os_arch#*-} go build -trimpath -buildvcs=false -ldflags "-s -w -X gitea.lan/matthew/fog/internal/config.Version=fogd-version=$VERSION" -o "bin/$f" ./cmd/fog
+  cp "bin/$f" "$REL/"
+done
 cp packaging/fogd.service packaging/fogd.socket packaging/fogd-rollback install.sh imaging/flash.sh "$REL/"
 
 # Whichever tool exists; the pipeline masks a missing one (awk always exits
@@ -209,8 +220,9 @@ for f in fogd-linux-amd64 fogd-linux-arm64; do
   bin/signtool zstd "$REL/$f"
 done
 
-# The bootable installer rides along with every release (it adds ~2GB and a
-# Docker-driven build; FOG_RELEASE_IMAGE=0 leaves it out): the image is
+# The bootable installer, when asked for with FOG_RELEASE_IMAGE=1 (it adds
+# ~2GB and a Docker-driven build; scripts/release-image adds it later, for
+# the GitHub release, otherwise): the image is
 # built, the QEMU end-to-end gate run, and image + checksum + the download
 # page put in the release directory.
 IMG=fog-installer-x86_64.img
@@ -238,12 +250,15 @@ fi
 # manifest <prefix> <image url>: latest.json for files named <prefix><file>.
 # The keys are what fogd (linux-*, and their *.zst twins),
 # install.sh (linux-*, fogd.service, fogd.socket, fogd-rollback) and
-# flash.sh (installer-x86_64) look up.
+# flash.sh (installer-x86_64) look up. The command line's binaries
+# (fog-<os>-<arch>) are named so that their sha256 is signed for, and
+# because publish-github-release uploads only what the manifest names.
 manifest() {
   printf '{\n  "version": "%s",\n  "issued_at": %s,\n  "artifacts": {' "$VERSION" "$ISSUED_AT"
   sep=""
   for key_file in linux-amd64:fogd-linux-amd64 linux-arm64:fogd-linux-arm64 \
-      fogd.service:fogd.service fogd.socket:fogd.socket fogd-rollback:fogd-rollback install.sh:install.sh flash.sh:flash.sh; do
+      fogd.service:fogd.service fogd.socket:fogd.socket fogd-rollback:fogd-rollback install.sh:install.sh flash.sh:flash.sh \
+      $(for f in $FOG_CLI; do printf '%s:%s ' "$f" "$f"; done); do
     key=${key_file%%:*}; file=${key_file#*:}
     printf '%s\n    "%s": { "url": "%s%s", "sha256": "%s" }' "$sep" "$key" "$1" "$file" "$(sha "$REL/$file")"
     sep=","

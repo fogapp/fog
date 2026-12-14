@@ -141,6 +141,22 @@ function initials(name: string): string {
   return (first + last).toUpperCase()
 }
 
+type DockUser = { name: string; detail?: string; image?: string; avatar?: ReactNode; link?: Slot }
+
+/** The member's face: the app's own avatar, or their picture, or their initials. */
+function UserFace({ user }: { user: DockUser }) {
+  return (
+    user.avatar ?? (
+      <Avatar className="size-7">
+        {user.image ? <AvatarImage src={user.image} alt="" /> : null}
+        <AvatarFallback className="bg-sidebar-accent text-xs font-medium text-sidebar-accent-foreground">
+          {initials(user.name)}
+        </AvatarFallback>
+      </Avatar>
+    )
+  )
+}
+
 function DockButton({
   label,
   slot,
@@ -214,7 +230,9 @@ function SettingsCog({
         </TooltipTrigger>
         <TooltipContent side={side}>{label}</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent side={side} align="end" className="min-w-56">
+      {/* Above the cog the menu grows rightward from it, toward the page;
+          beside it (folded to icons) it grows upward from the cog's foot. */}
+      <DropdownMenuContent side={side} align={side === "top" ? "start" : "end"} className="min-w-56">
         <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Settings</DropdownMenuLabel>
         {menu}
         <DropdownMenuSeparator />
@@ -249,9 +267,11 @@ export function SidebarDock({
 }: {
   /**
    * Whose dock it is. `avatar` replaces the picture-or-initials circle with
-   * the app's own (a profile's face, say), drawn at size-7.
+   * the app's own (a profile's face, say), drawn at size-7. With `link`
+   * (the app's router link to the member's profile) the head of the menu
+   * is that link: their face, name and detail, one item to click.
    */
-  user: { name: string; detail?: string; image?: string; avatar?: ReactNode }
+  user: DockUser
   /** The app's own account-menu items (DropdownMenuItem), above Sign out. */
   menu?: ReactNode
   onSignOut?: () => void
@@ -276,21 +296,34 @@ export function SidebarDock({
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button type="button" aria-label={`Account: ${user.name}`} className={ICON_BUTTON}>
-              {user.avatar ?? (
-                <Avatar className="size-7">
-                  {user.image ? <AvatarImage src={user.image} alt="" /> : null}
-                  <AvatarFallback className="bg-sidebar-accent text-xs font-medium text-sidebar-accent-foreground">
-                    {initials(user.name)}
-                  </AvatarFallback>
-                </Avatar>
-              )}
+              <UserFace user={user} />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent side={collapsed ? "right" : "top"} align="start" className="min-w-56">
-            <DropdownMenuLabel className="font-normal">
-              <p className="truncate text-sm font-medium">{user.name}</p>
-              {user.detail ? <p className="truncate text-xs text-muted-foreground">{user.detail}</p> : null}
-            </DropdownMenuLabel>
+            {user.link ? (
+              <DropdownMenuItem asChild>
+                {cloneElement(user.link, {
+                  children: (
+                    <>
+                      <span className="shrink-0">
+                        <UserFace user={user} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">{user.name}</span>
+                        {user.detail ? (
+                          <span className="block truncate text-xs text-muted-foreground">{user.detail}</span>
+                        ) : null}
+                      </span>
+                    </>
+                  ),
+                } as Partial<Slot["props"]>)}
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuLabel className="font-normal">
+                <p className="truncate text-sm font-medium">{user.name}</p>
+                {user.detail ? <p className="truncate text-xs text-muted-foreground">{user.detail}</p> : null}
+              </DropdownMenuLabel>
+            )}
             {menu ? (
               <>
                 <DropdownMenuSeparator />

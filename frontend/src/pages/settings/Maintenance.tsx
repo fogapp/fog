@@ -11,6 +11,7 @@ import Toggle from "../../components/Toggle";
 import { maintenanceProviderQuery, maintenanceSettingsQuery } from "../../queries";
 import { SettingsPage } from "./Frame";
 import MechanicSection from "./MechanicSection";
+import PatchSection from "./PatchSection";
 
 export default function Maintenance() {
   const qc = useQueryClient();
@@ -51,6 +52,7 @@ export default function Maintenance() {
       </Section>
 
       {on && <MechanicSection />}
+      {on && <PatchSection />}
     </SettingsPage>
   );
 }

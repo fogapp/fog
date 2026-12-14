@@ -17,10 +17,14 @@ const (
 
 // Subject is everything the claims say about the person.
 type Subject struct {
-	Address     string // sub: person:<instance>/<uid>
-	Home        string // fog_home: the instance ULID
-	Handle      string
-	Name        string
+	Address string // sub: person:<instance>/<uid>
+	Home    string // fog_home: the instance ULID
+	Handle  string
+	Name    string
+	// Picture is the person's avatar, an absolute URL on fog's own origin
+	// (docs/signin-contract.md "Profile"); "" when they have none. Never a
+	// visitor's: a peer learns no more than it did before pictures.
+	Picture     string
 	Email       string
 	EmailVerify bool
 	// Visitor: a paired household's person, signed in by their own fog
@@ -107,6 +111,9 @@ func UserInfo(s Subject, g Grant) map[string]any {
 	if slices.Contains(g.Request.Scope, ScopeProfile) {
 		c["preferred_username"] = s.Handle
 		c["name"] = s.Name
+		if s.Picture != "" && !s.Visitor {
+			c["picture"] = s.Picture
+		}
 	}
 	if slices.Contains(g.Request.Scope, ScopeEmail) && s.Email != "" {
 		c["email"] = s.Email

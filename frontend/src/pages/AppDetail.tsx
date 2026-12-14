@@ -57,6 +57,10 @@ export default function AppDetail() {
   const tab: Tab = SECTIONS.includes(section ?? "") ? (section as Tab) : "overview";
   const qc = useQueryClient();
   const [modal, setModal] = useState<AppModal>(null);
+  // Shift-clicking Update opens the dialog with "Skip the snapshot this
+  // time" already ticked — still a dialog, still one more click to confirm.
+  const [updateSkips, setUpdateSkips] = useState(false);
+  const openUpdate = (skipSnapshot = false) => { setUpdateSkips(skipSnapshot); setModal("update"); };
   const [sharePath, setSharePath] = useState<string | undefined>(undefined);
   // The version the rollback dialog is about. It lives here, with the other
   // dialogs, so the page's keys stand down while it's open — "r" typed at a
@@ -77,15 +81,15 @@ export default function AppDetail() {
 
   const go = (s: AppSection, params?: Record<string, string>) => navigate(paths.app(name, s, params));
 
-  // R restart, U update, L logs, D drive, F federation; none while a
+  // R restart, U update (Shift+U with the snapshot left out), L logs, D drive, F federation; none while a
   // dialog is open.
   useHotkeys(
     {
       r: () => {
         if (actions.ready) actions.act(actions.running ? "restart" : "start");
       },
-      u: () => {
-        if (status?.updateAvailable && actions.ready) setModal("update");
+      u: (e) => {
+        if (status?.updateAvailable && actions.ready) openUpdate(e.shiftKey);
       },
       l: () => go("logs"),
       d: () => go("drive"),
@@ -163,7 +167,8 @@ export default function AppDetail() {
       {neverDeployed ? (
         <div className={`${GUTTER} flex-1 py-6`}>
           {detail.data.reviewPending ? (
-            <ImportReview name={name} isGit={isGit} onConfirmed={refresh} onRemove={() => setModal("uninstall")} />
+            <ImportReview key={name} name={name} isGit={isGit} detail={detail.data} onSaved={refresh}
+              onConfirmed={refresh} onRemove={() => setModal("uninstall")} />
           ) : isGit ? (
             <SetupPanel key={name} name={name} detail={detail.data} deployStatus={deployStatus.data} onDeployStarted={refresh}
               onRemove={() => setModal("uninstall")} />
@@ -193,7 +198,7 @@ export default function AppDetail() {
                     onShare={(p) => { setSharePath(p); setModal("share"); }} />
                 )}
                 {tab === "signin" && <SignInTab key={name} name={name} />}
-                {tab === "integrations" && <IntegrationsTab key={name} name={name} onSaved={refresh} />}
+                {tab === "integrations" && <IntegrationsTab key={name} name={name} onSaved={refresh} awaitDeploy={awaitDeploy} />}
                 {tab === "connect" && (
                   <FederationTab name={name} detail={detail.data} status={status} volumes={volumes}
                     openURL={openURL} onShare={(p) => { setSharePath(p); setModal("share"); }} />
@@ -201,20 +206,20 @@ export default function AppDetail() {
                 {tab === "updates" && (
                   <Updates key={name} name={name} detail={detail.data} status={status} actions={actions}
                     deployStatus={deployStatus.data}
-                    onUpdate={() => setModal("update")}
+                    onUpdate={openUpdate}
                     onRollback={(v) => { setRollbackTo(v); setModal("rollback"); }} />
                 )}
                 {tab === "config" && <Config key={name} name={name} detail={detail.data} onSaved={refresh} />}
                 {tab === "errors" && <Errors key={name} name={name} />}
                 {tab === "history" && <History key={name} name={name} detail={detail.data} onAction={refresh} />}
-                {tab === "terminal" && <Terminal key={name} appName={name} />}
+                {tab === "terminal" && <Terminal key={name} appName={name} postgres={detail.data.spec.needs?.postgres} />}
               </Suspense>
             </div>
             {tab === "overview" && (
               <StandingColumn
                 name={name} detail={detail.data} status={status} statusKnown={!!statuses.data} container={container.data}
                 containerError={container.isError} deployStatus={deployStatus.data} volumes={volumes} filesStatus={filesStatus.data}
-                actions={actions} onOpen={setModal} onGoDrive={() => go("drive")} onGoFed={() => go("connect")}
+                actions={actions} onUpdate={openUpdate} onGoDrive={() => go("drive")} onGoFed={() => go("connect")}
                 onGoLogs={() => go("logs")} onCancelRestore={cancelRestore} onSaved={refresh}
               />
             )}
@@ -226,7 +231,7 @@ export default function AppDetail() {
         <MoreMenu name={name} actions={actions} onClose={() => setModal(null)} onUninstall={() => setModal("uninstall")} />
       )}
       {modal === "update" && (
-        <UpdateModal name={name} detail={detail.data} status={status} onClose={() => setModal(null)} onUpdate={actions.update} />
+        <UpdateModal name={name} detail={detail.data} status={status} initialSkip={updateSkips} onClose={() => setModal(null)} onUpdate={actions.update} />
       )}
       {modal === "uninstall" && (
         <UninstallModal name={name} driveFolders={driveFolders} snapshots={backups.data?.length} actions={actions}

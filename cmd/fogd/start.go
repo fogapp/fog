@@ -34,6 +34,11 @@ func (d *daemon) startRuntime() {
 	// Apps left stopped to be tried again — waiting for storage, or a
 	// start that kept failing — on a loop of their own (rerender.go).
 	d.spawn("app retries", d.engine.RetryLoop)
+	// App containers have no restart policy, so Docker never starts one at
+	// boot ahead of its storage; fogd starts again one that exits.
+	d.spawn("app exits", d.engine.SuperviseLoop)
+	// The shared Postgres, looked at every few seconds for outages.
+	d.spawn("postgres watch", d.pgw.Loop)
 	// Health monitoring for apps with health specs.
 	d.spawn("app health", func(ctx context.Context) { d.engine.MonitorLoop(ctx, apps.HealthInterval) })
 	// Per-app networks: each app on its own, wired apps sharing one between
@@ -55,11 +60,14 @@ func (d *daemon) startRuntime() {
 	// The app store's catalogs: fetched now and every few hours, so the
 	// store is the catalogs' latest without a fog release.
 	d.spawn("catalog sync", d.api.CatalogLoop)
+	// What first-run setup set off: deploys, then connecting the apps.
+	d.spawn("setup", d.api.SetupLoop)
 	// Maintenance: fixes deployed from a plan, watched until they hold or
 	// rolled back when their error comes back.
 	d.spawn("maintenance watch", d.api.MaintenanceLoop)
 	// What fog handed to Devop: read back, and withdrawn once its error is gone.
 	d.spawn("devop handoffs", d.api.HandoffLoop)
+	d.spawn("patch revocations", d.api.PatchLoop)
 	// Fog's own release polling — feeds the header update notification.
 	d.spawn("fog release checks", func(ctx context.Context) { d.updater.Loop(ctx, 30*time.Minute, d.notifier.Send) })
 	// A fog update queued behind busy apps installs itself once they're done.

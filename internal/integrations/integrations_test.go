@@ -127,11 +127,12 @@ func (f *fixture) wants(t *testing.T, w ...apps.Want) {
 func (f *fixture) provider(ctx context.Context, method, path string, body any) ([]byte, error) {
 	switch {
 	case method == "POST" && path == Path:
-		ask := body.(map[string]string)
+		ask := body.(map[string]any)
+		consumer := ask["consumer"].(string)
 		if ask["offer"] == "read" {
-			return json.Marshal(map[string]any{"id": "read_" + ask["consumer"], "consent": "/connect/tkt"})
+			return json.Marshal(map[string]any{"id": "read_" + consumer, "consent": "/connect/tkt"})
 		}
-		return json.Marshal(map[string]any{"id": "telemetry_" + ask["consumer"], "secrets": map[string]string{"GLASS_API_KEY": "key"}})
+		return json.Marshal(map[string]any{"id": "telemetry_" + consumer, "secrets": map[string]string{"GLASS_API_KEY": "key"}})
 	case method == "GET":
 		return []byte(`{"active":true,"last_activity_at":"2026-10-13T09:00:00Z"}`), nil
 	case method == "DELETE":
@@ -426,7 +427,7 @@ func TestServiceConsentReturn(t *testing.T) {
 	var state string
 	f.caller.fn = func(ctx context.Context, method, path string, body any) ([]byte, error) {
 		if method == "POST" && path == Path {
-			u, _ := url.Parse(body.(map[string]string)["return_to"])
+			u, _ := url.Parse(body.(map[string]any)["return_to"].(string))
 			state = u.Query().Get("state")
 		}
 		if strings.HasSuffix(path, "/claim") {
@@ -510,6 +511,15 @@ func TestRefusal(t *testing.T) {
 	if err := Refusal(resp("POST", 404), nil); errors.Is(err, errGone) || err.Error() != "answered 404 Not Found" {
 		t.Fatalf("post 404: %v", err)
 	}
+	if err := Refusal(resp("PUT", 404), nil); !errors.Is(err, errGone) {
+		t.Fatalf("put 404: %v", err)
+	}
+	if err := Refusal(resp("PUT", 405), nil); !errors.Is(err, errNoSignals) {
+		t.Fatalf("put 405: %v", err)
+	}
+	if err := Refusal(resp("DELETE", 405), nil); errors.Is(err, errNoSignals) {
+		t.Fatalf("delete 405: %v", err)
+	}
 	if err := Refusal(resp("POST", 422), []byte(`{"errors":["a","b"]}`)); err.Error() != "a; b" {
 		t.Fatalf("words: %v", err)
 	}
@@ -570,5 +580,173 @@ func TestMintForAConsumerThatIsNotAnApp(t *testing.T) {
 	}
 	if last := f.caller.calls[len(f.caller.calls)-1]; last != "DELETE glass/fog/integrations/telemetry_fog" {
 		t.Fatalf("revoked with %q", last)
+	}
+}
+
+var laundrySignals = []apps.Signal{
+	{ID: "laundry.done", Title: "Laundry finished", Blurb: "The washer finished its cycle.", Urgency: "active"},
+	{ID: "door.open", Title: "Door left open"},
+}
+
+// bodies records what each call to the provider carried, as the JSON fog
+// sends, under "METHOD path".
+func (f *fixture) bodies(t *testing.T) map[string]string {
+	t.Helper()
+	sent := map[string]string{}
+	var mu sync.Mutex
+	answer := f.caller.fn
+	f.caller.fn = func(ctx context.Context, method, path string, body any) ([]byte, error) {
+		if body != nil {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			sent[method+" "+path] = string(raw)
+			mu.Unlock()
+		}
+		return answer(ctx, method, path, body)
+	}
+	return sent
+}
+
+// A want's signals go to the provider with the mint, a consent offer's
+// too; a want that declares none sends no such key.
+func TestMintCarriesTheWantsSignals(t *testing.T) {
+	f := newFixture(t)
+	sent := f.bodies(t)
+	if _, err := f.connect(t, "glass"); err != nil {
+		t.Fatal(err)
+	}
+	if got := sent["POST "+Path]; got != `{"consumer":"newtab","offer":"telemetry"}` {
+		t.Fatalf("no signals declared: %s", got)
+	}
+
+	f = newFixture(t)
+	f.wants(t, apps.Want{Offer: "glass/telemetry", Signals: laundrySignals})
+	sent = f.bodies(t)
+	if _, err := f.connect(t, "glass"); err != nil {
+		t.Fatal(err)
+	}
+	if got := sent["POST "+Path]; got != `{"consumer":"newtab","offer":"telemetry","signals":[`+
+		`{"id":"laundry.done","title":"Laundry finished","blurb":"The washer finished its cycle.","urgency":"active"},`+
+		`{"id":"door.open","title":"Door left open"}]}` {
+		t.Fatalf("signals declared: %s", got)
+	}
+
+	f = newFixture(t)
+	f.wants(t, apps.Want{Offer: "glass/read", Signals: laundrySignals[1:]})
+	sent = f.bodies(t)
+	if _, err := f.connect(t, "glass"); err != nil {
+		t.Fatal(err)
+	}
+	var ask struct {
+		ReturnTo string        `json:"return_to"`
+		Signals  []apps.Signal `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(sent["POST "+Path]), &ask); err != nil || ask.ReturnTo == "" || !slices.Equal(ask.Signals, laundrySignals[1:]) {
+		t.Fatalf("a consent offer: %s", sent["POST "+Path])
+	}
+}
+
+// At each deploy of the consumer, a provider it is connected to hears the
+// signals its want declares now; one whose want stopped declaring any
+// hears an empty list; one whose want never did hears nothing.
+func TestSyncSignalsTellsConnectedProviders(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.connect(t, "glass"); err != nil {
+		t.Fatal(err)
+	}
+	sent := f.bodies(t)
+	put := "PUT " + Path + "/telemetry_newtab"
+	sync := func(was, now *apps.Declared) []string {
+		t.Helper()
+		spec, err := apps.LatestSpec(f.st, f.consumer.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f.svc.SyncSignals(context.Background(), f.consumer, spec, was, now)
+	}
+	if warnings := sync(nil, nil); len(warnings) != 0 || sent[put] != "" {
+		t.Fatalf("no signals, before or now: %v %q", warnings, sent[put])
+	}
+
+	// The repo declares them; the spec's want of the same offer wins, so
+	// while the spec names the offer the signals have to be the spec's.
+	declares := &apps.Declared{Wants: []apps.Want{{Offer: "glass/telemetry", Signals: laundrySignals}}}
+	if warnings := sync(nil, declares); len(warnings) != 0 || sent[put] != "" {
+		t.Fatalf("the spec's want wins, and declares none: %v %q", warnings, sent[put])
+	}
+	f.wants(t)
+	// The fixture's provider knows no PUT and answers it 404: ignored.
+	if warnings := sync(nil, declares); len(warnings) != 0 {
+		t.Fatalf("a 404 is a provider that takes no signals: %v", warnings)
+	}
+	if got := sent[put]; got != `{"signals":[`+
+		`{"id":"laundry.done","title":"Laundry finished","blurb":"The washer finished its cycle.","urgency":"active"},`+
+		`{"id":"door.open","title":"Door left open"}]}` {
+		t.Fatalf("signals declared: %s", got)
+	}
+
+	// Declared before, and no longer: an empty list, so the provider
+	// forgets them. Once forgotten, nothing more is sent.
+	delete(sent, put)
+	none := &apps.Declared{Wants: []apps.Want{{Offer: "glass/telemetry"}}}
+	if warnings := sync(declares, none); len(warnings) != 0 || sent[put] != `{"signals":[]}` {
+		t.Fatalf("signals removed: %v %q", warnings, sent[put])
+	}
+	delete(sent, put)
+	if warnings := sync(declares, nil); len(warnings) != 0 || sent[put] != `{"signals":[]}` {
+		t.Fatalf("the whole block removed: %v %q", warnings, sent[put])
+	}
+	delete(sent, put)
+	if warnings := sync(none, none); len(warnings) != 0 || sent[put] != "" {
+		t.Fatalf("already forgotten: %v %q", warnings, sent[put])
+	}
+}
+
+// Telling a provider is best-effort: one that takes no signals (404, 405)
+// is passed over in silence, and any other failure is one line for the
+// deploy's log, never an error.
+func TestSyncSignalsFailuresAreWarnings(t *testing.T) {
+	f := newFixture(t)
+	f.wants(t, apps.Want{Offer: "glass/telemetry", Signals: laundrySignals}, apps.Want{Offer: "glass/read"})
+	if _, err := f.connect(t, "glass"); err != nil { // telemetry connected, read pending
+		t.Fatal(err)
+	}
+	spec, _ := apps.LatestSpec(f.st, f.consumer.ID)
+	answer := func(err error) []string {
+		t.Helper()
+		f.caller.calls = nil
+		f.caller.fn = func(ctx context.Context, method, path string, body any) ([]byte, error) {
+			if method != "PUT" {
+				t.Errorf("unexpected %s %s", method, path)
+			}
+			return nil, err
+		}
+		return f.svc.SyncSignals(context.Background(), f.consumer, spec, nil, nil)
+	}
+	for name, err := range map[string]error{"200": nil, "404": errGone, "405": errNoSignals} {
+		if warnings := answer(err); len(warnings) != 0 {
+			t.Errorf("%s: %v", name, warnings)
+		}
+		// Only the connected credential: the pending one is nobody's yet.
+		if !slices.Equal(f.caller.calls, []string{"PUT glass" + Path + "/telemetry_newtab"}) {
+			t.Errorf("%s: calls %v", name, f.caller.calls)
+		}
+	}
+	if warnings := answer(errors.New("signals is not a list")); !slices.Equal(warnings,
+		[]string{"glass wasn't told which signals newtab sends: signals is not a list"}) {
+		t.Errorf("refused: %v", warnings)
+	}
+	if warnings := answer(fmt.Errorf("dial: %w", appcall.ErrUnreachable)); !slices.Equal(warnings,
+		[]string{"glass wasn't told which signals newtab sends: it couldn't be reached"}) {
+		t.Errorf("unreachable: %v", warnings)
+	}
+
+	f.st.SetAppDesiredState(f.glassID, "stopped")
+	if warnings := answer(nil); !slices.Equal(warnings,
+		[]string{"glass wasn't told which signals newtab sends: it is not running"}) || len(f.caller.calls) != 0 {
+		t.Errorf("stopped: %v, calls %v", warnings, f.caller.calls)
 	}
 }

@@ -363,6 +363,21 @@ class SigninHardeningTest < Minitest::Test
     { "iss" => ISS, "aud" => "stream", "sub" => "person:I/U", "iat" => @now.to_i, "exp" => @now.to_i + 300, "nonce" => "n" }.merge(extra)
   end
 
+  # The picture claim lands on the identity when it is an https URL an
+  # <img> may take; anything else, and any visitor's, is dropped.
+  def test_picture_is_an_https_url_or_nothing
+    pic = "https://fog.home.test/avatar/k3y?v=1"
+    id = @flow.verify_id_token(sign(@key, "k1", claims("picture" => pic)), nonce: "n")
+    assert_equal pic, id.picture
+    assert_nil @flow.verify_id_token(sign(@key, "k1", claims), nonce: "n").picture
+    ["javascript:alert(1)", "data:image/png;base64,AAAA", "/avatar/k", "http://fog.home.test/a", "https://u:p@fog.home.test/a",
+     "https://fog.home.test/a b", 7].each do |bad|
+      assert_nil @flow.verify_id_token(sign(@key, "k1", claims("picture" => bad)), nonce: "n").picture, bad.inspect
+    end
+    visitor = claims("picture" => pic, "fog_visitor" => true, "fog_home" => "H")
+    assert_nil @flow.verify_id_token(sign(@key, "k1", visitor), nonce: "n").picture
+  end
+
   # Ruby 3.4 dropped base64 from the default gems: the client must load and
   # verify without it.
   def test_loads_without_the_base64_gem

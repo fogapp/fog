@@ -76,7 +76,7 @@ git fetch -q origin
   || die "main and origin/main differ — sync them first"
 VERSION=$(git describe --tags --abbrev=0)
 UNRELEASED=$(git log --format=%s "$VERSION..HEAD" | grep -vx "Release $VERSION manifest" || true)
-[ -z "$UNRELEASED" ] || die "commits since $VERSION are not released — run /ship first:
+[ -z "$UNRELEASED" ] || die "commits since $VERSION are not released — run /deploy first:
 $UNRELEASED"
 
 [ -f "$PUBLIC_KEY" ] || die "no key at $PUBLIC_KEY"
@@ -98,6 +98,16 @@ fi
 OUTSIDE=$(git log --format=%s public/main | grep -Ev '^(Initial public release|Sync to v.*)$' || true)
 [ -z "$OUTSIDE" ] || die "public/main has commits this script didn't make — bring them into main first:
 $OUTSIDE"
+
+# Only the GitHub release carries the USB installer image (release.sh
+# leaves it out): --push builds it, gates it in QEMU and adds it to the
+# signed release directory first. It takes ~30 minutes and needs Docker, so
+# a dry run only says it will. A re-run finds it there and goes on.
+if [ "$PUSH" = 1 ]; then
+  ./scripts/release-image "$VERSION"
+elif ! grep -q '"installer-x86_64"' bin/release/latest.json 2>/dev/null; then
+  echo "==> --push will first build and add the installer image (scripts/release-image $VERSION; Docker, ~30 min)"
+fi
 
 # The GitHub release is checked before anything is pushed: the release
 # directory must be this version's, signed, and gh logged in as the public

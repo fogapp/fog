@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -193,6 +194,11 @@ type ContainerDetail struct {
 		ExitCode   int    `json:"ExitCode"`
 		OOMKilled  bool   `json:"OOMKilled"`
 		Restarting bool   `json:"Restarting"`
+		// Health is the image's health check, when it has one: "starting",
+		// "healthy" or "unhealthy".
+		Health *struct {
+			Status string `json:"Status"`
+		} `json:"Health,omitempty"`
 	} `json:"State"`
 	Config struct {
 		Image string `json:"Image"`
@@ -256,11 +262,27 @@ func (c *Client) Logs(ctx context.Context, id string, follow bool, tail string, 
 // prefixed by its RFC3339Nano stamp so a reader can carry on from the last
 // one. Docker's since is inclusive; a reader drops the line it already had.
 func (c *Client) LogsSince(ctx context.Context, id, since string) (io.ReadCloser, error) {
+	return c.logsSince(ctx, id, since, 0)
+}
+
+// LogsTailSince is LogsSince among the container's newest tail lines only.
+// Docker finds a tail by reading back from the end of the log, where since
+// alone it finds by decoding the log from its first line, rotated files and
+// all: seconds for a chatty container, however little is new.
+func (c *Client) LogsTailSince(ctx context.Context, id, since string, tail int) (io.ReadCloser, error) {
+	return c.logsSince(ctx, id, since, tail)
+}
+
+// logsSince is LogsSince, limited to the newest tail lines when tail > 0.
+func (c *Client) logsSince(ctx context.Context, id, since string, tail int) (io.ReadCloser, error) {
 	q := url.Values{}
 	q.Set("stdout", "1")
 	q.Set("stderr", "1")
 	q.Set("timestamps", "1")
 	q.Set("since", since)
+	if tail > 0 {
+		q.Set("tail", strconv.Itoa(tail))
+	}
 	resp, err := c.send(ctx, c.stream, http.MethodGet, "/containers/"+id+"/logs?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err

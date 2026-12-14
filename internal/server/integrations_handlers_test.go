@@ -3,14 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/identity"
 	"gitea.lan/matthew/fog/internal/integrations"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -26,6 +29,8 @@ type fakeProvider struct {
 	omit     bool   // POST answers without the secret
 	returnTo string // where a consent offer sends the person back
 	claimed  int
+	signals  map[string]string // id → the body of the last PUT it took
+	noPut    int               // PUT answers this status instead
 }
 
 func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +71,15 @@ func (p *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"secrets": map[string]string{"GLASS_READ_TOKEN": "glass_read"}})
 	case r.Method == "GET" && p.minted[id] || r.Method == "GET" && slices.Contains(p.revoked, id):
 		json.NewEncoder(w).Encode(map[string]any{"id": id, "active": p.minted[id], "last_activity_at": "2026-10-13T09:00:00Z"})
+	case r.Method == "PUT" && p.noPut != 0:
+		w.WriteHeader(p.noPut)
+	case r.Method == "PUT" && p.minted[id]:
+		raw, _ := io.ReadAll(r.Body)
+		if p.signals == nil {
+			p.signals = map[string]string{}
+		}
+		p.signals[id] = string(raw)
+		w.WriteHeader(http.StatusNoContent)
 	case r.Method == "DELETE" && p.minted[id]:
 		p.minted[id] = false
 		p.revoked = append(p.revoked, id)
@@ -206,6 +220,52 @@ func TestIntegrationConnectAndDisconnect(t *testing.T) {
 	}
 	if w := f.disconnect(t, ""); w.Code != http.StatusNotFound {
 		t.Fatalf("disconnect again: %d %s", w.Code, w.Body)
+	}
+}
+
+// The engine's SyncSignals hook, as main installs it: at a deploy of
+// newtab, Glass is told the signals newtab's want declares with a PUT
+// under its own FOG_API_TOKEN, and an empty list once the repo stops
+// declaring them. A provider that takes no signals answers 404 or 405 and
+// is passed over; any other failure is a line for the deploy's log.
+func TestIntegrationSignalsAtDeploy(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	if w := f.connect(t); w.Code != http.StatusCreated {
+		t.Fatalf("connect: %d %s", w.Code, w.Body)
+	}
+	newtab, _ := f.s.store.AppByName("newtab")
+	// The repo declares the signals, and the spec no longer names the offer.
+	spec := latestSpec(t, f.s, f.newtabID)
+	spec.Wants = nil
+	declared := &apps.Declared{Wants: []apps.Want{{Offer: "glass/telemetry", Signals: []apps.Signal{
+		{ID: "tab.opened", Title: "A tab was opened", Urgency: "passive"}}}}}
+	sync := f.s.Hooks().SyncSignals
+
+	f.provider.auth = ""
+	if warnings := sync(context.Background(), newtab, spec, nil, declared); len(warnings) != 0 {
+		t.Fatalf("warnings: %v", warnings)
+	}
+	if got := f.provider.signals["telemetry_newtab"]; f.provider.auth != "Bearer fog-token-glass" ||
+		got != `{"signals":[{"id":"tab.opened","title":"A tab was opened","urgency":"passive"}]}` {
+		t.Fatalf("put: auth %q body %s", f.provider.auth, got)
+	}
+	if warnings := sync(context.Background(), newtab, spec, declared, nil); len(warnings) != 0 ||
+		f.provider.signals["telemetry_newtab"] != `{"signals":[]}` {
+		t.Fatalf("signals removed: %v %s", warnings, f.provider.signals["telemetry_newtab"])
+	}
+
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		f.provider.noPut = status
+		if warnings := sync(context.Background(), newtab, spec, nil, declared); len(warnings) != 0 {
+			t.Fatalf("%d is a provider that takes no signals: %v", status, warnings)
+		}
+	}
+	f.provider.noPut = http.StatusInternalServerError
+	if warnings := sync(context.Background(), newtab, spec, nil, declared); len(warnings) != 1 ||
+		!strings.HasPrefix(warnings[0], "glass wasn't told which signals newtab sends: ") {
+		t.Fatalf("a failure is one line: %v", warnings)
 	}
 }
 
@@ -612,5 +672,178 @@ func TestIntegrationConnectMany(t *testing.T) {
 	}
 	if f.provider.returnTo != "" {
 		t.Fatalf("consent was asked: %q", f.provider.returnTo)
+	}
+}
+
+// neighbours is GET /app/v1/integrations as the app named asks it.
+func (f *integrationFixture) neighbours(t *testing.T, app, query string) []integrations.Neighbour {
+	t.Helper()
+	w := do(t, f.h, "GET", "/app/v1/integrations"+query, "", withBearer("apptoken-"+app))
+	if w.Code != http.StatusOK {
+		t.Fatalf("neighbours: %d %s", w.Code, w.Body)
+	}
+	var out struct {
+		Integrations []integrations.Neighbour `json:"integrations"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Integrations
+}
+
+// An app is told of the apps on the other end of a want with it, from
+// either end, and of no others; and where an operator connects them.
+func TestAppIntegrationsListsBothEndsOfAWant(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	appWithToken(t, f.s, "bystander")
+	f.s.store.SetSetting(store.SettingBaseDomain, "home.test")
+	const link = "https://fog.home.test/apps/newtab/integrations?connect=glass"
+
+	// The consumer's end: the app it wants.
+	got := f.neighbours(t, "newtab", "")
+	if len(got) != 1 || got[0].App != "glass" || got[0].Role != integrations.RoleProvider ||
+		!got[0].Installed || got[0].State != integrations.StateAvailable || got[0].ConnectURL != link {
+		t.Fatalf("consumer's end: %+v", got)
+	}
+	// The provider's end: the app that wants it, with the same link.
+	got = f.neighbours(t, "glass", "")
+	if len(got) != 1 || got[0].App != "newtab" || got[0].Role != integrations.RoleConsumer ||
+		got[0].State != integrations.StateAvailable || got[0].ConnectURL != link {
+		t.Fatalf("provider's end: %+v", got)
+	}
+	// An app neither wants nor is wanted by hears of nobody.
+	if got := f.neighbours(t, "bystander", ""); len(got) != 0 {
+		t.Fatalf("bystander: %+v", got)
+	}
+
+	// The link is for operators: named a person who isn't one, fog leaves
+	// it out.
+	people, _ := f.s.store.ListPeople()
+	inst, _ := f.s.fed.Identity()
+	memberID, err := f.s.store.CreatePerson("kid", "Kid", store.PersonRoleMember)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, _ := f.s.store.PersonByID(memberID)
+	person := func(uid string) string {
+		return "?" + url.Values{"person": {identity.Address(inst.InstanceID, uid)}}.Encode()
+	}
+	if got := f.neighbours(t, "glass", person(people[0].UID)); got[0].ConnectURL != link {
+		t.Fatalf("operator: %+v", got)
+	}
+	for _, q := range []string{person(member.UID), person("nobody"), "?person="} {
+		if got := f.neighbours(t, "glass", q); got[0].ConnectURL != "" || got[0].State != integrations.StateAvailable {
+			t.Fatalf("%s: %+v", q, got)
+		}
+	}
+
+	// Connected, there is nothing left to offer.
+	if w := f.connect(t); w.Code != http.StatusCreated {
+		t.Fatalf("connect: %d %s", w.Code, w.Body)
+	}
+	if got := f.neighbours(t, "glass", ""); got[0].State != integrations.StateConnected || got[0].ConnectURL != "" {
+		t.Fatalf("connected: %+v", got)
+	}
+
+	// A wanted app that isn't installed is listed, with what stands in the way.
+	withSpec(t, f.s, f.newtabID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "newtab"},
+		Wants:  []apps.Want{{Offer: "stream/library"}},
+	})
+	got = f.neighbours(t, "newtab", "")
+	if got[0].App != "stream" || got[0].Installed || got[0].ConnectURL != "" || !strings.Contains(got[0].Problem, "Install stream") {
+		t.Fatalf("not installed: %+v", got)
+	}
+
+	if w := do(t, f.h, "GET", "/app/v1/integrations", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d", w.Code)
+	}
+}
+
+// Without a domain fog has no address to send a browser to, so no link.
+func TestAppIntegrationsNeedsADomainForTheLink(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	if got := f.neighbours(t, "newtab", ""); len(got) != 1 || got[0].ConnectURL != "" {
+		t.Fatalf("no domain: %+v", got)
+	}
+}
+
+// An app that can't swap replicas says connecting will stop it.
+func TestAppIntegrationsSaysWhenConnectingRestarts(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	f.s.store.SetAppCurrentRev(f.newtabID, 1)
+	f.s.store.SetAppDesiredState(f.newtabID, "running")
+	if got := f.neighbours(t, "glass", ""); !got[0].Restarts {
+		t.Fatalf("no health check: %+v", got)
+	}
+	if !f.list(t).Restarts {
+		t.Fatal("the tab doesn't say it restarts")
+	}
+	withSpec(t, f.s, f.newtabID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "newtab"},
+		Health: &apps.Health{Path: "/up"},
+		Wants:  []apps.Want{{Offer: "glass/telemetry"}},
+	})
+	if got := f.neighbours(t, "glass", ""); got[0].Restarts {
+		t.Fatalf("swaps: %+v", got)
+	}
+}
+
+// The way back after connecting is a page of one of the two apps, and
+// nothing else.
+func TestIntegrationReturnAddress(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	f.s.store.SetSetting(store.SettingBaseDomain, "home.test")
+	withSpec(t, f.s, f.newtabID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "newtab"},
+		Routes: []apps.Route{{Port: 80}},
+		Wants:  []apps.Want{{Offer: "glass/telemetry"}},
+	})
+	ask := func(to string) *httptest.ResponseRecorder {
+		return do(t, f.h, "GET", "/api/apps/newtab/integrations/glass/return?"+url.Values{"to": {to}}.Encode(), "", withCookie(f.cookie))
+	}
+	for to, app := range map[string]string{
+		"https://glass.home.test/settings?tab=apps": "glass",
+		"https://newtab.home.test/":                 "newtab",
+	} {
+		w := ask(to)
+		var out struct{ URL, App string }
+		json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code != http.StatusOK || out.URL != to || out.App != app {
+			t.Fatalf("%s: %d %s", to, w.Code, w.Body)
+		}
+	}
+	for _, to := range []string{
+		"", "/apps", "https://evil.test/", "http://glass.home.test/", "https://glass.home.test.evil.test/",
+		"https://user@glass.home.test/", "//glass.home.test/", "javascript:alert(1)", "https://fog.home.test/apps",
+	} {
+		if w := ask(to); w.Code != http.StatusBadRequest {
+			t.Fatalf("%q: %d %s", to, w.Code, w.Body)
+		}
+	}
+}
+
+// An app the catalog lists is named as people know it; one it doesn't
+// list has no title.
+func TestAppIntegrationsTitlesFromTheCatalog(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	immichID, _ := appWithToken(t, f.s, "immich")
+	withSpec(t, f.s, immichID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "immich"},
+		Wants:  []apps.Want{{Offer: "glass/telemetry"}},
+	})
+	got := f.neighbours(t, "glass", "")
+	if len(got) != 2 || got[0].App != "immich" || got[0].Title != "Immich" || got[1].App != "newtab" || got[1].Title != "" {
+		t.Fatalf("titles: %+v", got)
 	}
 }

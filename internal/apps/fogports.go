@@ -58,6 +58,11 @@ func (e *Engine) ReclaimFogPorts(ctx context.Context) bool {
 	}
 	stopped := false
 	for app, ports := range holders {
+		// Stopped in its desired state first, so nothing that starts an
+		// app's containers again (superviseExits) sees one it stops here.
+		if a, err := e.Store.AppByName(app); err == nil {
+			e.Store.SetAppDesiredState(a.ID, "stopped")
+		}
 		for _, c := range cs {
 			if c.Labels["fog.app"] != app || c.State != "running" || dockerx.FogSystem(c) != "" {
 				continue
@@ -71,14 +76,11 @@ func (e *Engine) ReclaimFogPorts(ctx context.Context) bool {
 			}
 			stopped = true
 		}
-		if a, err := e.Store.AppByName(app); err == nil {
-			e.Store.SetAppDesiredState(a.ID, "stopped")
-		}
 		e.Store.Audit("fog", "app.stop", app, fmt.Sprintf(`{"reason":"held fog's port %s"}`, strings.Join(ports, ", ")))
 		e.Store.CreateNotice("fog-port-taken", app,
 			"fog stopped "+app+": it held "+plural(len(ports), "a port", "ports")+" of fog's own",
 			fmt.Sprintf("%s was published on host %s %s, which fog's own services listen on. "+
-				"Docker starts apps before fog at boot, so it could take the port first and answer in fog's place. "+
+				"It could take the port before fog's own service and answer in its place. "+
 				"fog stopped it. Change its published ports, then start it again.",
 				app, plural(len(ports), "port", "ports"), strings.Join(ports, ", ")))
 		e.Log.Warn("stopped an app holding fog's port", "app", app, "ports", ports)

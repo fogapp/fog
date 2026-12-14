@@ -57,6 +57,31 @@ func TestJSONLinesWithNothingNewLeavesTheCursorAlone(t *testing.T) {
 	}
 }
 
+// A tail read is the answer only when it is known to reach back to the
+// cursor; a full tail that starts after it may have missed lines between.
+func TestReachesBackOnlyWhenTheTailCoversTheCursor(t *testing.T) {
+	since := time.Date(2026, 11, 28, 3, 0, 1, 0, time.UTC)
+	three := "2026-11-28T03:00:01.000000000Z {\"n\":1}\n2026-11-28T03:00:02.000000000Z {\"n\":2}\n2026-11-28T03:00:03.000000000Z {\"n\":3}\n"
+	later := "2026-11-28T03:00:02.000000000Z {\"n\":2}\n2026-11-28T03:00:03.000000000Z {\"n\":3}\n2026-11-28T03:00:04.000000000Z {\"n\":4}\n"
+	cases := []struct {
+		name string
+		text string
+		tail int
+		want bool
+	}{
+		{"fewer lines than the tail", later, 4, true},
+		{"nothing new", "", 4, true},
+		{"a full tail starting at the cursor's own line", three, 3, true},
+		{"a full tail starting after the cursor", later, 3, false},
+		{"a full tail with no stamp to go by", "garbage\nmore\nstill\n", 3, false},
+	}
+	for _, c := range cases {
+		if got := reachesBack([]byte(c.text), since, c.tail); got != c.want {
+			t.Errorf("%s: reachesBack = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestDockerSinceKeepsNanoseconds(t *testing.T) {
 	at := time.Date(2026, 11, 28, 3, 36, 16, 5, time.UTC)
 	if got := dockerSince(at); got != "1795836976.000000005" {

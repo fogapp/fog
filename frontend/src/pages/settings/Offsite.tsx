@@ -17,6 +17,7 @@ import Field, { Select } from "../../components/Field";
 import Toggle from "../../components/Toggle";
 import { ErrorLine, LoadError, Loading, errorText, phaseOf } from "../../components/Async";
 import { formatBytes, timeAgo } from "../../lib/format";
+import { suggestBucket } from "../../lib/offsite";
 import { useJob } from "../../lib/useJob";
 import { Link } from "react-router-dom";
 import { paths } from "../../lib/paths";
@@ -31,10 +32,6 @@ const EMPTY = {
   pathStyle: true, pricePerTb: "6.95", keyId: "", secret: "", lockerId: "", maxMbps: "", window: "",
 };
 type Form = typeof EMPTY;
-
-// A bucket name nobody else has: Backblaze's names are global.
-const suggestBucket = () =>
-  "fog-" + Array.from(crypto.getRandomValues(new Uint8Array(5)), (b) => b.toString(16).padStart(2, "0")).join("");
 
 function toSpec(f: Form) {
   return {

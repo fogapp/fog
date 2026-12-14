@@ -139,6 +139,10 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("docker API %s: HTTP %d: %s", e.Op, e.Status, e.Message)
 }
 
+// IsNotFound reports whether err is the daemon saying the thing asked
+// about does not exist — an answer, unlike the daemon being unreachable.
+func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
+
 // hasStatus reports whether err is the daemon answering with one of codes.
 func hasStatus(err error, codes ...int) bool {
 	var ae *APIError

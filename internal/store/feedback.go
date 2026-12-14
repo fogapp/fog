@@ -230,7 +230,6 @@ func (s *Store) ApplyPeerFeedbackStatus(peerID int64, n FeedbackStatus) (f *Feed
 		changed = received
 	}
 	n.ChangedAt = changed.UTC().Truncate(time.Millisecond).Format(statusStampLayout)
-	var id int64 // 0: nothing applied
 	err = s.withTx(func(tx *sql.Tx) error {
 		var rowID int64
 		var seen sql.NullString
@@ -262,14 +261,16 @@ func (s *Store) ApplyPeerFeedbackStatus(peerID int64, n FeedbackStatus) (f *Feed
 		peer_status_at = ? WHERE id = ?`, n.Status, closedAt, n.ChangedAt, peerID, n.ChangedAt, rowID); err != nil {
 			return err
 		}
-		id = rowID
-		return nil
+		// Read back in the same transaction: once it commits, another
+		// heartbeat's notice can land before a later read, and the report
+		// would come back with that one's status against this one's prev.
+		f, err = ptr(queryOne(tx, scanFeedback, `SELECT `+feedbackFullCols+` FROM feedback WHERE id = ?`, rowID))
+		return err
 	})
-	if err != nil || id == 0 {
+	if err != nil || f == nil {
 		return nil, "", err
 	}
-	f, err = s.FeedbackByID(id)
-	return f, prev, err
+	return f, prev, nil
 }
 
 // DeleteFeedback removes a report and anything still queued to send it.

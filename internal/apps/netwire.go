@@ -373,6 +373,7 @@ type AppNetworks struct {
 	Sealed    bool
 	gatewayIP string
 	auxName   string // the sidecar network, when known
+	lanName   string // the household LAN network, when a service is on it
 }
 
 // aux is the sidecar network's name.
@@ -381,7 +382,11 @@ func (a *AppNetworks) aux() string { return a.auxName }
 // defaultNetworks is an app's networks — what Render gives a caller that
 // didn't prepare them.
 func defaultNetworks(name string, spec *AppSpec) *AppNetworks {
-	return &AppNetworks{Own: OwnNetwork(name, spec), Sealed: spec.Sealed(), auxName: AuxNetwork(name, spec)}
+	nets := &AppNetworks{Own: OwnNetwork(name, spec), Sealed: spec.Sealed(), auxName: AuxNetwork(name, spec)}
+	if len(spec.LanUses()) > 0 {
+		nets.lanName = LanNetworkName
+	}
+	return nets
 }
 
 // deployedSpecs answers every app's deployed spec, with override standing in
@@ -562,7 +567,23 @@ func (e *Engine) prepareNetworks(ctx context.Context, name string, spec *AppSpec
 			return nil, err
 		}
 	}
+	if err := e.prepareLan(ctx, name, spec, specs); err != nil {
+		return nil, err
+	}
 	return nets, nil
+}
+
+// joinHubs puts those of fog's containers that have started since
+// prepareNetworks on the app's own network.
+func (e *Engine) joinHubs(ctx context.Context, name string, spec *AppSpec) error {
+	if e.Docker == nil {
+		return nil
+	}
+	specs, widgets, err := e.deployedSpecs(map[string]*AppSpec{name: spec})
+	if err != nil {
+		return err
+	}
+	return e.attachHubs(ctx, planNetworks(specs, widgets), name, defaultNetworks(name, spec).Own)
 }
 
 // prepareAuxNetwork makes the app's sidecar network and puts the sidecars

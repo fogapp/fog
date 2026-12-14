@@ -182,7 +182,7 @@ func TestDiscoveryClaimsAreWhatIsIssued(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	issued := map[string]bool{}
 	for _, visitor := range []bool{false, true} {
-		s := Subject{Address: "person:I/U", Home: "I", Handle: "kim", Name: "Kim", Email: "kim@example.com", Visitor: visitor,
+		s := Subject{Address: "person:I/U", Home: "I", Handle: "kim", Name: "Kim", Picture: "https://fog.home.test/avatar/k?v=1", Email: "kim@example.com", Visitor: visitor,
 			PreviousAddresses: []string{"person:OLD/U"}}
 		g := Grant{Request: AuthorizeRequest{ClientID: "stream", Scope: []string{"openid", "profile", "email", "roles"}, Nonce: "n"},
 			Role: "member", SID: "sid", AMR: []string{"pwd"}, ACR: ACRAny, AuthTime: now}

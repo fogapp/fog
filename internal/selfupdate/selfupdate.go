@@ -89,6 +89,11 @@ type Updater struct {
 	// (connectivity.Monitor.Unreachable): the loop then skips its check
 	// instead of failing it.
 	Unreachable func(target string) bool
+	// WaitDNS, when set, waits for the house's DNS server (fogd's own,
+	// internal/homedns) to be answering, and says whether it now is. A
+	// check whose source name could not be looked up asks it, then tries
+	// once more.
+	WaitDNS func(ctx context.Context) bool
 
 	mu          sync.Mutex
 	cached      CheckResult
@@ -329,6 +334,13 @@ func (u *Updater) Check(ctx context.Context) CheckResult {
 func (u *Updater) check(ctx context.Context) (CheckResult, error) {
 	res := CheckResult{CurrentVersion: u.current(), CheckedAt: time.Now().UTC().Format(time.RFC3339)}
 	m, err := u.fetchManifest(ctx)
+	// fogd may be the house's DNS, and this machine may ask it: in the
+	// seconds after a restart the source's name can't be looked up yet,
+	// though nothing is wrong. Wait for the server and ask once more.
+	var lf lookupFailed
+	if err != nil && u.WaitDNS != nil && errors.As(err, &lf) && u.WaitDNS(ctx) {
+		m, err = u.fetchManifest(ctx)
+	}
 	if err != nil {
 		res.Error = err.Error()
 	} else {

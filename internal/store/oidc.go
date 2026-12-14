@@ -178,6 +178,22 @@ func (s *Store) PeekOIDCRequest(digest, kind string) (*OIDCRequest, error) {
 		WHERE digest = ? AND kind = ? AND used_at IS NULL AND expires_at > ?`, digest, kind, now()))
 }
 
+// ChooseOIDCRequest records, on a live pushed request, the fog session
+// whose person chose to continue with it on fog's "Continue as" page.
+// Authorize issues a code for that session alone; ErrNotFound when the
+// request is gone, spent, or another client's.
+func (s *Store) ChooseOIDCRequest(digest, clientID string, sessionID int64) error {
+	res, err := s.db.Exec(`UPDATE oidc_requests SET session_id = ? WHERE digest = ? AND kind = ? AND client_id = ? AND used_at IS NULL AND expires_at > ?`,
+		sessionID, digest, OIDCRequestPAR, clientID, now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ErrReplayed is a code presented a second time.
 var ErrReplayed = errorString("authorization code replayed")
 
@@ -342,6 +358,13 @@ func (s *Store) PruneOIDC() (int64, error) {
 // the sid apps already hold stays good.
 func (s *Store) UpdateSessionAssurance(sessionID int64, amr []string) error {
 	_, err := s.db.Exec(`UPDATE people_sessions SET amr = ?, auth_time = ? WHERE id = ?`, mustJSON(nonNil(amr)), time.Now().UTC().Format(time.RFC3339Nano), sessionID)
+	return err
+}
+
+// SetSessionProof puts an earlier proof on a session, for one that carries on
+// from another: it is as old as the session it came from.
+func (s *Store) SetSessionProof(sessionID int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE people_sessions SET auth_time = ? WHERE id = ?`, at.UTC().Format(time.RFC3339Nano), sessionID)
 	return err
 }
 

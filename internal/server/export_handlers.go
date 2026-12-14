@@ -11,6 +11,7 @@ import (
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/build"
+	"gitea.lan/matthew/fog/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
@@ -154,10 +155,15 @@ func (s *Server) handleImportManifest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	actor := s.actor(r)
+	// As imported, before wiring adds to it: what the app started from.
+	imported, _ := yamlManifest(req.Yaml)
 	s.wireSpec(m.Name, &m.Spec)
 	if err := s.engine.CreateForReview(r.Context(), m.Name, &m.Spec, nil, actor); err != nil {
 		badRequest(w, err.Error())
 		return
+	}
+	if imported != nil {
+		s.recordOrigin(m.Name, store.AppOrigin{Kind: "manifest"}, imported.Spec)
 	}
 	if artifact != "" {
 		if err := s.backup.StageArtifact(m.Name, &m.Spec, artifact, req.RestoreFrom.ConfirmIdentity, false, "fog-import"); err != nil {
@@ -262,8 +268,10 @@ func (s *Server) handleConfirmReview(w http.ResponseWriter, r *http.Request) {
 type manifestMerge struct {
 	Spec    apps.AppSpec          `json:"spec"`
 	Changes []apps.ManifestChange `json:"changes"`
-	// From: "repository" (<name>.fog.yaml in the last checkout) or "pasted".
-	From string `json:"from" ts:"\"repository\" | \"pasted\""`
+	// From: "repository" (<name>.fog.yaml in the last checkout), "catalog"
+	// (the entry the app was installed from, as the catalog has it now; File
+	// is then the catalog and entry) or "pasted".
+	From string `json:"from" ts:"\"repository\" | \"catalog\" | \"pasted\""`
 	File string `json:"file,omitempty"`
 	// Problem is what a save of this spec would be refused for, if anything
 	// (Engine.CheckSpec) — shown beside the changes, so the operator fixes it
@@ -296,9 +304,23 @@ func (s *Server) handleManifestMerge(w http.ResponseWriter, r *http.Request) {
 	}
 	res := manifestMerge{From: "pasted"}
 	text := req.Yaml
+	var m *apps.Manifest
 	if text == "" {
+		// Its source as it stands now: the repository's manifest, or the
+		// catalog entry it was installed from.
+		origin, err := s.store.AppOrigin(app.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeError(w, err)
+			return
+		}
+		if up, ok := s.upstreamOf(app, current, origin); ok && up.from == "catalog" {
+			m = &apps.Manifest{Name: name, Spec: up.spec}
+			res.From, res.File = "catalog", up.label
+		}
+	}
+	if text == "" && m == nil {
 		if current.Source.Type != "git" || s.engine == nil || s.engine.Builder == nil {
-			badRequest(w, "this app isn't built from a repository: paste its manifest instead")
+			badRequest(w, "this app isn't built from a repository and no catalog lists it: paste its manifest instead")
 			return
 		}
 		raw, err := build.ReadCheckoutFile(s.engine.Builder.CheckoutDir(name), manifestFile(name))
@@ -308,10 +330,11 @@ func (s *Server) handleManifestMerge(w http.ResponseWriter, r *http.Request) {
 		}
 		text, res.From, res.File = string(raw), "repository", manifestFile(name)
 	}
-	m, err := yamlManifest(text)
-	if err != nil {
-		badRequest(w, "not a valid manifest: "+err.Error())
-		return
+	if m == nil {
+		if m, err = yamlManifest(text); err != nil {
+			badRequest(w, "not a valid manifest: "+err.Error())
+			return
+		}
 	}
 	if m.Name != "" && m.Name != name {
 		badRequest(w, fmt.Sprintf("this manifest is for %q, not %q", m.Name, name))

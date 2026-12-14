@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"gitea.lan/matthew/fog/internal/pg"
+	"gitea.lan/matthew/fog/internal/store"
 )
 
 // postgresStatus is GET /api/system/postgres: the cluster as its data
@@ -18,16 +19,34 @@ import (
 type postgresStatus struct {
 	Cluster pg.ClusterStatus `json:"cluster"`
 	Upgrade pg.UpgradeStatus `json:"upgrade"`
+	// Outages are the latest stretches the cluster could not be reached,
+	// newest first (internal/pgwatch).
+	Outages []store.PGOutage `json:"outages"`
 }
+
+// postgresOutagesShown is how many outages the Database page lists.
+const postgresOutagesShown = 10
+
+// FlareOutagesWired reports whether flare files lost-connection errors
+// under the Postgres outage record (the wiring test asks).
+func (s *Server) FlareOutagesWired() bool { return s.flareProc.Outages != nil }
 
 func (s *Server) handlePostgresStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pgUpgrader == nil {
 		writeErr(w, http.StatusServiceUnavailable, "the managed Postgres is not wired")
 		return
 	}
+	outages, err := s.store.RecentPGOutages(postgresOutagesShown)
+	if err != nil {
+		s.log.Warn("reading postgres outages", "err", err)
+	}
+	if outages == nil {
+		outages = []store.PGOutage{}
+	}
 	writeJSON(w, http.StatusOK, postgresStatus{
 		Cluster: s.pgUpgrader.PG.ClusterStatus(),
 		Upgrade: s.pgUpgrader.Status(),
+		Outages: outages,
 	})
 }
 

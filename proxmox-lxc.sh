@@ -5,7 +5,7 @@
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-lxc.sh)"
 #
 # It creates an unprivileged Debian 13 container with nesting+keyctl, installs
-# Docker and fogd inside it, and leaves the first-run wizard listening on
+# Docker and fogd inside it, and leaves Fog's setup waiting on
 # :8080. With a terminal it asks (default settings / advanced); without one it
 # takes every value from the FOG_* environment variables below. Run it again
 # with a different --ctid to build a second server.
@@ -66,9 +66,9 @@ trap 'on_err $LINENO' ERR
 CTID="${FOG_CTID:-}"                        # default: cluster's next free id
 CT_HOSTNAME="${FOG_HOSTNAME:-fog}"          # also the .local name
 CT_PASSWORD="${FOG_ROOT_PASSWORD:-}"        # empty: no root password, use `pct enter`
-DISK="${FOG_DISK:-32}"                      # GB — apps, images, backups live here
-CORES="${FOG_CORES:-2}"
-RAM="${FOG_RAM:-4096}"                      # MB
+DISK="${FOG_DISK:-64}"                      # GB — apps, images, backups live here
+CORES="${FOG_CORES:-4}"
+RAM="${FOG_RAM:-8192}"                      # MB
 SWAP="${FOG_SWAP:-512}"                     # MB
 STORAGE="${FOG_STORAGE:-}"                  # rootfs storage; asked/auto-picked
 TEMPLATE_STORAGE="${FOG_TEMPLATE_STORAGE:-}"
@@ -100,7 +100,7 @@ FOG_BRANCH="${FOG_BRANCH:-main}"
 FOG_MANIFEST_URL="${FOG_MANIFEST_URL:-}"
 FOG_RAW_BASE="${FOG_RAW_BASE:-}"
 FOG_TZ="${FOG_TZ:-}"                        # default: this node's timezone
-FOG_ADMIN_USER="${FOG_ADMIN_USER:-}"        # set both to skip the web wizard
+FOG_ADMIN_USER="${FOG_ADMIN_USER:-}"        # set both to create the account here
 FOG_ADMIN_PASSWORD="${FOG_ADMIN_PASSWORD:-}"
 FOG_SERVER_NAME="${FOG_SERVER_NAME:-}"      # display name; defaults to hostname
 FOG_BASE_DOMAIN="${FOG_BASE_DOMAIN:-}"      # e.g. home.example.com
@@ -121,9 +121,9 @@ asked for (with a terminal) or defaulted (without one).
   --ctid N                  FOG_CTID               next free id
   --hostname NAME           FOG_HOSTNAME           fog
   --root-password PW        FOG_ROOT_PASSWORD      (none — use 'pct enter')
-  --disk GB                 FOG_DISK               32
-  --cores N                 FOG_CORES              2
-  --ram MB                  FOG_RAM                4096
+  --disk GB                 FOG_DISK               64
+  --cores N                 FOG_CORES              4
+  --ram MB                  FOG_RAM                8192
   --swap MB                 FOG_SWAP               512
   --storage NAME            FOG_STORAGE            asked / only rootdir storage
   --template-storage NAME   FOG_TEMPLATE_STORAGE   first vztmpl storage
@@ -146,18 +146,18 @@ asked for (with a terminal) or defaulted (without one).
   --manifest-url URL        FOG_MANIFEST_URL       resolved from --source
   --raw-base URL            FOG_RAW_BASE           resolved from --source
   --timezone TZ             FOG_TZ                 this node's timezone
-  --admin-user NAME         FOG_ADMIN_USER         (web wizard creates it)
-  --admin-password PW       FOG_ADMIN_PASSWORD     (web wizard creates it)
+  --admin-user NAME         FOG_ADMIN_USER         (created in the browser)
+  --admin-password PW       FOG_ADMIN_PASSWORD     (created in the browser)
   --server-name NAME        FOG_SERVER_NAME        hostname
   --base-domain DOMAIN      FOG_BASE_DOMAIN        none
   --yes                     FOG_YES=1              confirm the summary
   --dry-run                                        print pct create and stop
   --help
 
-Passing --admin-user and --admin-password completes Fog's first-run wizard
-unattended; the dashboard is then ready to sign in to. Passwords given on the
-command line are visible in this node's process list — prefer the env var, or
-leave them out and use the wizard.
+Passing --admin-user and --admin-password creates Fog's admin account
+unattended; the rest of setup is waiting when you first sign in. Passwords
+given on the command line are visible in this node's process list — prefer the
+env var, or leave them out and create the account in the browser.
 EOF
 }
 
@@ -656,7 +656,7 @@ ask() {  # <varname> <prompt> [default]
 if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
   choice=$(whiptail --backtitle "fog" --title "Fog on Proxmox" --menu \
     "A new Fog server as an LXC container on this node." 14 70 3 \
-    "default"  "CT $CTID · fog · 2 cores · 4 GB · 32 GB · DHCP" \
+    "default"  "CT $CTID · $CT_HOSTNAME · $CORES cores · $RAM MB · $DISK GB · $IPV4" \
     "advanced" "Choose every setting" \
     "cancel"   "Change nothing" 3>&1 1>&2 2>&3) || die "cancelled."
   case "$choice" in
@@ -684,7 +684,7 @@ if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
           "Root password for the container" 10 70 3>&1 1>&2 2>&3) || die "cancelled."
       fi
       if whiptail --backtitle "fog" --title "Admin account" --yesno \
-        "Create Fog's admin account now instead of in the browser?\n\nAnswering no leaves the first-run wizard waiting at http://<ip>:$FOG_PORT." \
+        "Create Fog's admin account now instead of in the browser?\n\nAnswering no leaves setup waiting at http://<ip>:$FOG_PORT." \
         12 70 --defaultno; then
         ask FOG_ADMIN_USER "Fog admin username" "${FOG_ADMIN_USER:-admin}"
         FOG_ADMIN_PASSWORD=$(whiptail --backtitle "fog" --title "Admin account" --passwordbox \
@@ -726,7 +726,7 @@ printf '%s' "$BRIDGE" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "bridge '$BRIDGE' is
   || die "timezone '$FOG_TZ' isn't a zone name like Europe/London."
 [ "$DISK" -ge 8 ]   || die "8 GB is the floor for the root disk; Docker images alone outgrow less."
 [ "$RAM"  -ge 1024 ] || die "1024 MB is the floor for memory."
-[ "$RAM"  -ge 2048 ] || warn "$RAM MB is tight once apps run; 4096 is comfortable."
+[ "$RAM"  -ge 2048 ] || warn "$RAM MB is tight once apps run; 8192 is comfortable."
 [ "$DISK" -ge 16 ]  || warn "$DISK GB fills quickly once images and backups accumulate."
 
 if pct status "$CTID" >/dev/null 2>&1; then die "container $CTID already exists on this node."; fi
@@ -1111,8 +1111,10 @@ if [ "$FOG_PORT" != "8080" ]; then
   printf '[Socket]\nListenStream=\nListenStream=%s\n' "$FOG_PORT" \
     > /etc/systemd/system/fogd.socket.d/10-listen.conf
   systemctl daemon-reload
-  systemctl stop fogd
-  systemctl restart fogd.socket
+  # Stop the socket too: left listening, a request restarts fogd before
+  # the socket's restart, which then refuses ("service already active").
+  systemctl stop fogd.socket fogd
+  systemctl start fogd.socket
   systemctl start fogd
 fi
 
@@ -1169,6 +1171,5 @@ fi
 printf '     shell       pct enter %s      (from this node)\n' "$CTID"
 printf '     container   CT %s · %s · %s\n' "$CTID" "$CT_HOSTNAME" \
   "$([ "$UNPRIVILEGED" = 1 ] && echo "unprivileged, nesting+keyctl" || echo "privileged, nesting")"
-printf '\n     %sNext: install an app from the catalog, then set a recovery-kit%s\n' "$DIM" "$RST"
-printf '     %spassphrase in Settings › Storage › Recovery kit and a backup hour%s\n' "$DIM" "$RST"
-printf '     %sin Settings › Storage › Backups.%s\n\n' "$DIM" "$RST"
+printf '\n     %sSetup asks what you will use Fog for, installs those apps, and%s\n' "$DIM" "$RST"
+printf '     %ssays what is left for you to do.%s\n\n' "$DIM" "$RST"

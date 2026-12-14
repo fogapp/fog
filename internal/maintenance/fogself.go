@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/bootmark"
 	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/downstream"
 	"gitea.lan/matthew/fog/internal/execx"
@@ -57,7 +58,8 @@ type Self struct {
 	DataDir string
 	// build turns a checkout into a fogd binary at out; docker by default.
 	build func(ctx context.Context, checkout, out, version string, log io.Writer) error
-	// exit is how an install hands over to systemd.
+	// Exit is how an install hands over to systemd; nil exits the process
+	// after marking the stop clean (bootmark).
 	Exit func(int)
 
 	mu    sync.Mutex
@@ -271,7 +273,12 @@ func (s *Self) buildAndInstall(ctx context.Context, latest bool, actor string, l
 	s.Store.Audit(actor, "maintenance.fog.install", version, store.AuditDetail(map[string]any{"stack": stack}))
 	exit := s.Exit
 	if exit == nil {
-		exit = os.Exit
+		// A deliberate hand-over to systemd: mark the stop clean first, or
+		// the new fogd files "Recovered from an unexpected shutdown".
+		exit = func(code int) {
+			bootmark.EndClean(s.DataDir)
+			os.Exit(code)
+		}
 	}
 	// The swap copied the binary into place and is about to hand over: the
 	// build's own copy, a whole fogd, is no use to anyone after. (Should the

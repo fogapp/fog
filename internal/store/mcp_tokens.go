@@ -21,23 +21,30 @@ type MCPToken struct {
 	// own data, credential stores among it) and dotfiles. Without it those
 	// are out of reach. Off unless the operator checked it at creation.
 	CanReadAllFiles bool `json:"canReadAllFiles"`
+	// CanMaintain lets the token's Maintenance tools change what an app
+	// runs: approve a case's plan, edit a patch stack, restack, detach,
+	// send a patch upstream or to Patch. Reading Maintenance and talking to
+	// a case need no right. Off unless the operator checked it at creation.
+	CanMaintain bool `json:"canMaintain"`
 	// RFC3339. LastUsedAt is empty until the token authenticates a request,
 	// and lags by up to lastSeenThrottle after that.
 	CreatedAt  string `json:"createdAt"`
 	LastUsedAt string `json:"lastUsedAt,omitempty"`
 }
 
-// CreateMCPToken records a new named token, and whether its Drive tools
-// reach app data and dotfiles.
+// MCPRights are the rights a token is minted with, beyond the default
+// reach every token has.
+type MCPRights struct {
+	ReadAllFiles bool
+	Maintain     bool
+}
+
+// CreateMCPToken records a new named token with its rights.
 // The name check and the insert share a transaction so a duplicate is a
 // clean ErrNameTaken rather than a constraint error from the index backing
 // it up.
-func (s *Store) CreateMCPToken(name, digest string, canReadAllFiles bool) (*MCPToken, error) {
+func (s *Store) CreateMCPToken(name, digest string, rights MCPRights) (*MCPToken, error) {
 	createdAt := now()
-	allFiles := 0
-	if canReadAllFiles {
-		allFiles = 1
-	}
 	var id int64
 	err := s.withTx(func(tx *sql.Tx) error {
 		var n int
@@ -47,8 +54,8 @@ func (s *Store) CreateMCPToken(name, digest string, canReadAllFiles bool) (*MCPT
 		if n > 0 {
 			return ErrNameTaken
 		}
-		res, err := tx.Exec(`INSERT INTO mcp_tokens (name, digest, created_at, can_read_all_files) VALUES (?, ?, ?, ?)`,
-			name, digest, createdAt, allFiles)
+		res, err := tx.Exec(`INSERT INTO mcp_tokens (name, digest, created_at, can_read_all_files, can_maintain) VALUES (?, ?, ?, ?, ?)`,
+			name, digest, createdAt, boolToInt(rights.ReadAllFiles), boolToInt(rights.Maintain))
 		if err != nil {
 			return err
 		}
@@ -58,20 +65,21 @@ func (s *Store) CreateMCPToken(name, digest string, canReadAllFiles bool) (*MCPT
 	if err != nil {
 		return nil, err
 	}
-	return &MCPToken{ID: id, Name: name, CreatedAt: createdAt, CanReadAllFiles: canReadAllFiles}, nil
+	return &MCPToken{ID: id, Name: name, CreatedAt: createdAt, CanReadAllFiles: rights.ReadAllFiles, CanMaintain: rights.Maintain}, nil
 }
 
 func (s *Store) ListMCPTokens() ([]MCPToken, error) {
 	return orEmpty(queryAll(s.db, scanMCPToken, `SELECT `+mcpTokenCols+` FROM mcp_tokens ORDER BY created_at, id`))
 }
 
-const mcpTokenCols = `id, name, created_at, COALESCE(last_used_at, ''), can_read_all_files`
+const mcpTokenCols = `id, name, created_at, COALESCE(last_used_at, ''), can_read_all_files, can_maintain`
 
 func scanMCPToken(sc scanner) (MCPToken, error) {
 	var t MCPToken
-	var allFiles int
-	err := sc.Scan(&t.ID, &t.Name, &t.CreatedAt, &t.LastUsedAt, &allFiles)
+	var allFiles, maintain int
+	err := sc.Scan(&t.ID, &t.Name, &t.CreatedAt, &t.LastUsedAt, &allFiles, &maintain)
 	t.CanReadAllFiles = allFiles == 1
+	t.CanMaintain = maintain == 1
 	return t, err
 }
 

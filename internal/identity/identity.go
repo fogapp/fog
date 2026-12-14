@@ -41,6 +41,11 @@ type Person struct {
 	ID     int64
 	Role   string
 	Status string
+	// NoPasskey: they have never made one, so an app that asks for a passkey
+	// takes their password. It costs nothing: whoever has that password could
+	// sign in with it and make a passkey. Once there is one, the password
+	// alone is no longer enough.
+	NoPasskey bool
 }
 
 // Policy is one app's rule.
@@ -161,6 +166,9 @@ func Decide(p Person, pol Policy, a Assurance, req Request, now time.Time) Decis
 	}
 
 	want := strongest(pol.ACR, req.ACR)
+	if want == ACRPhishingResistant && p.NoPasskey {
+		want = ACRAny
+	}
 	have := Level(a.AMR)
 	if want == ACRPhishingResistant && have != ACRPhishingResistant {
 		return Decision{Outcome: StepUp, Role: role, ACR: want}

@@ -241,6 +241,29 @@ which is why events need a real `release`. Flare sends `GIT_SHA`, else
 `GIT_REV`, else the `REVISION` file in the app root; an event with no release
 always regresses.
 
+## Postgres outages
+
+When fog's shared Postgres goes away, every database-backed app reports the
+lost connection at once. Fog watches the cluster (`internal/pgwatch`) and
+keeps a record of each outage, so those errors are counted against the outage
+(Settings › Storage › Database) instead of each opening or reopening a group.
+That covers an error that loses the connection (`PG::ConnectionBad`,
+`ActiveRecord::ConnectionNotEstablished`, `ConnectionFailed`,
+`DatabaseConnectionError`, including when wrapped in another class's message)
+and arrives from 30 seconds before an outage until 2 minutes after it ends.
+An error where the server answered and refused, such as running out of
+connection slots or a bad password, is filed as usual, outage or not.
+
+An outage fog caused itself, such as recreating the container for a new
+setting or a major upgrade, is recorded and nobody is told. Any other outage
+raises one Inbox notice and one push: while it is still going after a minute,
+and again with a summary once it's over.
+
+A lost-connection error that no outage covers yet is held for 45 seconds and
+checked again before it is filed, because the apps notice the cluster going a
+few seconds before fog does. Outside an outage, then, such an error shows up
+about 45 seconds late.
+
 ## Forwarding
 
 Fog-to-fog forwarding is covered by

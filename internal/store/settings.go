@@ -1,6 +1,9 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"time"
+)
 
 // Setting keys used across fogd. Settings are operator-facing knobs edited
 // through the UI; process-level knobs (paths, ports) stay in package config.
@@ -8,6 +11,13 @@ const (
 	SettingBaseDomain = "base_domain" // e.g. home.mjw.io
 	SettingServerName = "server_name" // display name for the dashboard
 	SettingSetupDone  = "setup_done"  // "1" once the first-run wizard completes
+
+	// SettingSetupGuide is the rest of first-run setup, after the account:
+	// the screen it has reached and what was chosen, as JSON. Absent on a
+	// fog that finished it, or was set up before there was one.
+	SettingSetupGuide = "setup_guide"
+	// GuideOpen is the guide as it starts: nothing chosen yet.
+	GuideOpen = "{}"
 
 	// SettingIgnoredUpdateVersion is the fogd release the operator
 	// dismissed; the inbox stays quiet about it until a newer one ships.
@@ -28,6 +38,16 @@ func (s *Store) GetSetting(key string) (string, error) {
 		return "", nil
 	}
 	return v, err
+}
+
+// SettingChangedAt is when a setting was last written, zero when it isn't set.
+func (s *Store) SettingChangedAt(key string) (time.Time, error) {
+	var at string
+	err := s.rdb.QueryRow(`SELECT updated_at FROM settings WHERE key = ?`, key).Scan(&at)
+	if err == sql.ErrNoRows {
+		return time.Time{}, nil
+	}
+	return parseTime(at), err
 }
 
 func (s *Store) SetSetting(key, value string) error {

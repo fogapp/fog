@@ -50,7 +50,8 @@ export function Updates({ name, detail, status, actions, deployStatus, onUpdate,
   // Both verbs confirm first, in a dialog that says what fog is about to do
   // — the same one the standing column opens, so "Update" means the same
   // thing wherever it is pressed.
-  onUpdate: () => void;
+  // true when Shift was held: the dialog opens with the snapshot left out.
+  onUpdate: (skipSnapshot: boolean) => void;
   onRollback: (v: AppVersion) => void;
 }) {
   const qc = useQueryClient();
@@ -390,7 +391,7 @@ function DeployLog({ name, id }: { name: string; id: number }) {
 // verdict from last week can't pass for one from this morning.
 function Available({ name, v, isGit, status, actions, busy, onUpdate }: {
   name: string; v: AppVersionsResponse; isGit: boolean; status?: AppStatus; actions: AppActions;
-  busy: boolean; onUpdate: () => void;
+  busy: boolean; onUpdate: (skipSnapshot: boolean) => void;
 }) {
   const available = v.updateAvailable;
   const checked = v.checkedAt ? `Checked ${timeAgo(v.checkedAt)}` : "Not checked yet";
@@ -421,7 +422,7 @@ function Available({ name, v, isGit, status, actions, busy, onUpdate }: {
       )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {available && (
-          <Button size="sm" variant="primary" disabled={busy} onClick={onUpdate}>
+          <Button size="sm" variant="primary" disabled={busy} onClick={(e) => onUpdate(e.shiftKey)}>
             {actions.updating ? "Updating…" : "Update now"}
           </Button>
         )}

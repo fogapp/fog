@@ -10,6 +10,7 @@ import Field from "../components/Field";
 import Logo from "../components/Logo";
 import { useAction } from "../lib/useAction";
 import { followNext } from "../lib/next";
+import { markConfirmed } from "../lib/reauth";
 import { confirmWithPasskey, passkeysSupported } from "../lib/webauthn";
 
 export default function Confirm() {
@@ -24,6 +25,7 @@ export default function Confirm() {
   function passkey() {
     run(async () => {
       await confirmWithPasskey();
+      markConfirmed();
       followNext();
     }, "The passkey wasn't accepted", { holdOnSuccess: true });
   }
@@ -32,6 +34,7 @@ export default function Confirm() {
     e.preventDefault();
     run(async () => {
       await post("/api/people/reauth/password", { password });
+      markConfirmed();
       followNext();
     }, "That isn't your password", { holdOnSuccess: true });
   }

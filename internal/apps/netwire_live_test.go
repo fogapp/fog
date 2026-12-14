@@ -327,3 +327,62 @@ func TestLiveImageLabelsCannotMakeAFogContainer(t *testing.T) {
 		t.Fatalf("the app joined another app's network as fog's own: %s", nets)
 	}
 }
+
+// On a new server the first app to need a database is what starts fog's
+// Postgres, after that app's network was prepared. It must be there before
+// the release command, which migrates; every first install failed on it.
+func TestLivePostgresStartedMidDeployJoinsTheApp(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live docker test")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed")
+	}
+	livetest.Lock(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	docker := func(args ...string) (string, error) {
+		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	if !dockerx.New().Available(ctx) {
+		t.Skip("docker socket not reachable by fog's client; set DOCKER_SOCK")
+	}
+	if out, _ := docker("ps", "-aq", "--filter", "label=fog.managed=true"); out != "" {
+		t.Skip("this docker host runs fog containers; not moving them")
+	}
+	if _, err := docker("image", "inspect", liveNetImage); err != nil {
+		if out, err := docker("pull", liveNetImage); err != nil {
+			t.Skipf("cannot pull %s: %s", liveNetImage, out)
+		}
+	}
+	name := "first" + strings.ToLower(randx.Hex(3))
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateApp(name); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st, Docker: dockerx.New(), Log: slog.New(slog.DiscardHandler)}
+	t.Cleanup(func() { e.RemoveAppNetworks(context.Background(), name) })
+	spec := &AppSpec{Source: Source{Type: "image", Image: "x"}, Needs: &Needs{Postgres: &PostgresNeed{Databases: []string{"db"}}}}
+	nets, err := e.prepareNetworks(ctx, name, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := docker("run", "-d", "--name", "fog-postgres", "--label", "fog.managed=true", "--label", "fog.system=postgres", liveNetImage, "sleep", "60")
+	if err != nil {
+		t.Fatalf("docker run: %s", id)
+	}
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", id).Run() })
+	for range 2 { // and again, with nothing left to do
+		if err := e.joinHubs(ctx, name, spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := docker("run", "--rm", "--network", nets.Own, liveNetImage, "getent", "hosts", "fog-postgres"); err != nil {
+		t.Errorf("the app can't find fog-postgres on its own network: %s", out)
+	}
+}

@@ -68,6 +68,7 @@ export const FED_TAB_LABELS: Record<FedTab, string> = {
 export const paths = {
   home: "/",
   login: "/login",
+  profile: "/profile",
   // A join link from Settings › People. Public: the person has no account yet.
   join: (secret: string) => `/join/${encodeURIComponent(secret)}`,
   // Member sign-in: people who are not the operator land here.
@@ -97,6 +98,8 @@ export const paths = {
     withSearch("/inbox", { ...(tab && tab !== INBOX_TABS[0] ? { tab } : {}), ...params }),
 
   maintenance: "/maintenance",
+
+  docs: "/docs",
 
   app: (name: string, section?: AppSection, params?: Record<string, string | undefined>) =>
     withSearch(`/apps/${encodeURIComponent(name)}${section ? `/${section}` : ""}`, params),

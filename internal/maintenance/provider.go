@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -108,6 +109,8 @@ type Config struct {
 	Vault vault.Cipher
 	// Think is nil where fog can't reach its apps (tests, no engine).
 	Think ThinkLink
+	// PatchHTTP stands in for the client fog reaches Patch with, in tests.
+	PatchHTTP *http.Client
 }
 
 func (c Config) secrets() vault.Secrets { return vault.Secrets{Store: c.Store, Vault: c.Vault} }

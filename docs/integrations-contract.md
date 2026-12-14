@@ -126,6 +126,41 @@ to, the entry offers to update the connection, which sets up only what
 is missing. A want is only a suggestion: the operator still connects
 each one.
 
+#### Signals
+
+An `offer` want can list the named things this app will send the
+provider. A home hub tells Herald, the household's notification router, which
+kinds of notification it sends, and a person in Herald then picks what
+happens for each:
+
+```yaml
+# homehub's fog.yaml
+integrations:
+  wants:
+    - offer: herald/notify
+      signals:
+        - id: laundry.done
+          title: Laundry finished
+          blurb: The washer finished its cycle.
+          urgency: active
+```
+
+- `id` is what the app sends by: lowercase letters and digits, in
+  segments joined by `.`, `_` or `-`, at most 64 characters. An id is
+  listed once in a want.
+- `title` is what a person sees, at most 80 characters.
+- `blurb` is optional, one sentence about it, at most 200 characters.
+- `urgency` is optional: one lowercase word (hyphens allowed, at most 32
+  characters) in the provider's own vocabulary. Fog passes it on without
+  reading it.
+
+A want lists at most 100 signals, and an `app` want lists none. Fog hands
+the list to the provider when the app is connected, in the
+[mint](#post-fogintegrations), and again at each of the app's deploys
+([`PUT`](#put-fogintegrationsid)), so a signal added in a push reaches
+the provider with it. When a want in the spec and one in the repo name
+the same offer, the spec's wins whole, signals included.
+
 ## The provider's surface
 
 Fog calls the provider at its container's address with the provider's own
@@ -139,7 +174,19 @@ written, so make it a sentence they can act on.
 { "consumer": "newtab", "offer": "monitoring" }
 ```
 
-Mint a credential for the consumer, which is a fog app name. Answer `201`:
+Mint a credential for the consumer, which is a fog app name. When the
+consumer's want lists [signals](#signals), the body carries them, as
+declared; otherwise it has no `signals` key:
+
+```json
+{ "consumer": "homehub", "offer": "notify",
+  "signals": [
+    { "id": "laundry.done", "title": "Laundry finished",
+      "blurb": "The washer finished its cycle.", "urgency": "active" },
+    { "id": "door.open", "title": "Door left open" } ] }
+```
+
+A provider with no use for them ignores the key. Answer `201`:
 
 ```json
 { "id": "8c1e…", "secrets": { "GLASS_API_KEY": "glass_ing_…", "GLASS_READ_TOKEN": "glass_…" } }
@@ -162,6 +209,30 @@ The tab shows the status. `last_activity_at` is when the consumer last
 used the credential, or null. `active: false` (revoked in the provider's
 own UI) and `404` both show as revoked, with a prompt to reconnect.
 
+### `PUT /fog/integrations/{id}`
+
+```json
+{ "signals": [
+    { "id": "laundry.done", "title": "Laundry finished",
+      "blurb": "The washer finished its cycle.", "urgency": "active" } ] }
+```
+
+The [signals](#signals) the consumer sends under this credential, as its
+want lists them now. The list is the whole set, and replaces what the
+provider held for this credential. Answer `200` or `204`.
+
+Fog calls this at the end of each deploy of the consumer, for every
+connected credential whose want lists signals. When a want that listed
+some lists none any more, fog sends `{"signals": []}` once, so the
+provider forgets them; that includes a deploy whose `integrations` block
+fog couldn't read. A want that never listed any gets no call.
+
+The call is best-effort and never fails the deploy. A provider that
+takes no signals answers `404` or `405`, which fog ignores. Any other
+failure, or a provider that is stopped or out of reach, is a warning in
+the consumer's deploy log. A list is sent again at the next deploy; the
+empty one is not, since by then the want lists none in either deploy.
+
 ### `DELETE /fog/integrations/{id}`
 
 Revoke it and answer `204`. `404` means it is already gone, which fog
@@ -176,7 +247,7 @@ and needs fog to have a domain, so use it only when the operator's click
 is not enough:
 
 1. Fog's mint call carries `return_to`, an address on fog with a one-time
-   `state` in its query. The provider answers `202 {"id": "…", "consent":
+   `state` in its query, beside any `signals`. The provider answers `202 {"id": "…", "consent":
    "/connect/<ticket>"}`, where the path is a page on its own console.
 2. Fog records the connection as pending and sends the operator's browser
    to that page under the provider's address on the domain. If fog has no
@@ -260,3 +331,83 @@ credentials at every provider, best-effort.
 A provider that is uninstalled leaves its integrations in place, shown
 with that problem, so the operator can disconnect them and clean up the
 env.
+
+## From an app's own pages
+
+An app can offer the connection where a person would look for it, in its
+own settings, in place of sending them to find the Integrations tab. Fog
+tells the app which apps are on the other end of a want with it, and
+hands it a link into fog for each one an operator could connect now.
+Connecting stays fog's to do: the link opens the consumer's Integrations
+tab asking about that one app, and the operator confirms there.
+
+### `GET /app/v1/integrations`
+
+Called with the app's own `FOG_API_TOKEN`, like the rest of `/app/v1`.
+
+```json
+{ "integrations": [
+  { "app": "hook", "title": "Hook", "role": "consumer", "installed": true, "state": "available",
+    "connectUrl": "https://fog.example.home/apps/hook/integrations?connect=stream" },
+  { "app": "glass", "role": "provider", "installed": true, "state": "connected" },
+  { "app": "sabnzbd", "role": "provider", "installed": false, "state": "available",
+    "problem": "Install sabnzbd, then connect it" }
+] }
+```
+
+The list is the apps this one wants, in the order its wants name them,
+then the installed apps that want it, by name. An app hears of no other
+app: both ends already name each other in their own declarations, so the
+answer tells neither anything new about what is installed.
+
+- `title` is the app's name as people know it, from the catalog. An app
+  no catalog lists has none: show `app`.
+- `role` is the other app's part. `provider`: this app wants it, and
+  connecting changes this app. `consumer`: it wants this app, and
+  connecting changes that one. Two apps that want each other are listed
+  once for each direction.
+- `state` is `available`, `pending` (waiting for a person to approve it at
+  the provider) or `connected`. `incomplete: true` on a connected entry
+  means the consumer has come to want more, and connecting again adds it.
+- `problem` says, in a sentence for a person, why the two can't be
+  connected now.
+- `consent: true` means connecting takes the person through the
+  provider's approval page on the way.
+- `restarts: true` means the redeploy stops the consumer for a moment. Most
+  apps swap to a new replica without a gap; one with no health check, with
+  published host ports, or with `deployStrategy: restart` can't. Say so
+  beside the button when the consumer is the app the person is using.
+- `connectUrl` is there only when an operator could connect the two now:
+  the entry is `available` or `incomplete`, with no `problem`, and fog has
+  a domain to be reached at.
+
+Add `?person=<address>` with the address of whoever is looking
+(`person:<instance>/<id>`, [sign-in](signin-contract.md)), and fog leaves
+`connectUrl` out unless that person is an operator of this household, so
+nobody is shown a button they can't use. Without `person`, the link is
+there for the app to gate itself. Either way fog asks whoever follows it
+to sign in as an operator.
+
+Fog asks no provider anything to answer, so the call is cheap enough to
+make as a settings page loads. It doesn't say whether a connected
+credential still works. The Integrations tab does.
+
+### The link
+
+Append `&return_to=<url>` to `connectUrl`, percent-encoded, to have the
+person sent back when it is done. It must be an `https` page on a host of
+one of the two apps. Fog ignores any other address and the person stays
+on the tab.
+
+The tab asks about that one app above its lists, with what the consumer
+gets from it. On Connect, fog does what the tab's own button does, waits
+for the consumer's redeploy to finish, and then goes to `return_to`. A
+consent offer goes by way of the provider's approval page and comes back
+the same. If the redeploy fails, or the consumer isn't running, the
+person stays on the tab, which says so and offers the way back as a
+button. "Not now" goes back without connecting.
+
+The app's page shows the new state the next time it asks
+`GET /app/v1/integrations`. When the app is the consumer, it was
+redeployed to get there, so it starts with the connection in its
+environment.

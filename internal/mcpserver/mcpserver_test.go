@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/store"
@@ -191,5 +192,31 @@ func TestSourceViewRedactsCredentials(t *testing.T) {
 		if got := sourceView(apps.Source{Repo: repo}); got.Repo != repo {
 			t.Errorf("sourceView(%q).Repo = %q, want it unchanged", repo, got.Repo)
 		}
+	}
+}
+
+func TestPostgresOutagesListsTheRecord(t *testing.T) {
+	st, h := newTestHandler(t)
+	began := time.Date(2026, 12, 4, 3, 28, 0, 0, time.UTC)
+	o, err := st.RecordPGOutage(began, began.Add(3*time.Minute), false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AbsorbPGOutageError(o.ID, "hub"); err != nil {
+		t.Fatal(err)
+	}
+	res := call(t, h, "fog_postgres_outages", struct{}{})
+	if res.Result.IsError {
+		t.Fatalf("unexpected tool error: %+v", res.Result.Content)
+	}
+	var out struct {
+		Outages []store.PGOutage `json:"outages"`
+	}
+	if err := json.Unmarshal(res.Result.StructuredContent, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Outages) != 1 || out.Outages[0].StartedAt != "2026-12-04T03:28:00Z" || out.Outages[0].EndedAt != "2026-12-04T03:31:00Z" ||
+		out.Outages[0].Errors["hub"] != 1 {
+		t.Fatalf("outages = %+v", out.Outages)
 	}
 }

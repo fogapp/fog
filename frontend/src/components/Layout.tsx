@@ -8,6 +8,7 @@ import { Search } from "lucide-react";
 import { SidebarMobileBar } from "../fog-ui/fog/sidebar";
 import { SidebarInset, SidebarProvider } from "../fog-ui/ui/sidebar";
 import { paths } from "../lib/paths";
+import { useSidebarTheme } from "../theme";
 import CommandPalette, { openCommandPalette } from "./CommandPalette";
 import DeployTray from "./DeployTray";
 import OutageBanner from "./OutageBanner";
@@ -40,6 +41,7 @@ export function Page({ children }: { children: ReactNode }) {
 
 export default function Layout({ handle, basic }: { handle: string; basic?: boolean }) {
   const location = useLocation();
+  const sidebarTheme = useSidebarTheme();
 
   return (
     <SidebarProvider defaultOpen={startsOpen()} style={{ "--sidebar-width": "14rem" } as CSSProperties}>
@@ -49,7 +51,10 @@ export default function Layout({ handle, basic }: { handle: string; basic?: bool
       {/* The sidebar sets its own tooltip provider with no delay; the pages keep fog's. */}
       <HintProvider>
         <SidebarInset className="min-w-0">
-          <SidebarMobileBar mark={<Logo className="h-5" />} name="fog" link={<Link to={paths.home} />} />
+          {/* The phone's bar is the sidebar's head, so it wears what the sidebar wears. */}
+          <div {...sidebarTheme} className="contents">
+            <SidebarMobileBar mark={<Logo className="h-5" />} name="fog" link={<Link to={paths.home} />} />
+          </div>
           <header className={`sticky top-0 z-30 flex h-14 shrink-0 items-center gap-3 border-b border-hair bg-fog-950/70 backdrop-blur ${GUTTER}`}>
             <Breadcrumb parts={crumbsFor(location.pathname, location.search, { basic: !!basic })} />
             <div className="ml-auto flex items-center gap-3">

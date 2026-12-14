@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -152,7 +153,47 @@ func (f *idpFixture) authorize(t *testing.T, requestURI string) *url.URL {
 	return f.follow(t, issuerURL+"/oauth2/authorize?"+q.Encode())
 }
 
+// follow loads raw in the browser and returns where fog sent it. A stop at
+// the "Continue as" page is the person continuing: follow presses it, as
+// the page does, and goes on.
 func (f *idpFixture) follow(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	loc := f.followRaw(t, raw)
+	if loc.Path == "/continue" {
+		f.continueAs(t, loc)
+		return f.followRaw(t, issuerURL+loc.Query().Get("next"))
+	}
+	return loc
+}
+
+// continueAs presses Continue on the page at loc, from fog's own origin.
+func (f *idpFixture) continueAs(t *testing.T, loc *url.URL) {
+	t.Helper()
+	if res := f.pressContinue(t, loc, issuerURL); res.StatusCode != http.StatusOK {
+		t.Fatalf("continue: %d", res.StatusCode)
+	}
+}
+
+func (f *idpFixture) pressContinue(t *testing.T, loc *url.URL, origin string) *http.Response {
+	t.Helper()
+	next, err := url.Parse(loc.Query().Get("next"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"clientId": next.Query().Get("client_id"), "requestUri": next.Query().Get("request_uri")})
+	req, _ := http.NewRequest("POST", issuerURL+"/api/signin/continue", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	res, err := f.browser.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	return res
+}
+
+func (f *idpFixture) followRaw(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	res, err := f.browser.Get(raw)
 	if err != nil {
@@ -282,6 +323,12 @@ func TestInteropMaxAgeZeroAsksAgainThenContinues(t *testing.T) {
 func TestInteropPasskeyRequiredStepsUp(t *testing.T) {
 
 	f := newIdP(t, signin.Manifest{Contract: signin.Contract, Redirect: "/auth/oidc/callback", ACR: "phr"})
+	// Someone with no passkey is let in on a password
+	// (TestAPasskeyAppTakesAPasswordUntilThereIsAPasskey).
+	op, _ := f.srv.store.PersonByHandle("admin")
+	if _, err := f.srv.store.AddPersonCredential(op.ID, store.CredentialPasskey, "{}", "Mac"); err != nil {
+		t.Fatal(err)
+	}
 	loc := f.authorize(t, f.push(t, oauth2.GenerateVerifier(), nil))
 	if loc.Path != "/confirm" || loc.Query().Get("with") != "passkey" {
 		t.Fatalf("a password session reached a passkey app: %s", loc)

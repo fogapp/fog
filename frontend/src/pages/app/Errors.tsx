@@ -24,9 +24,10 @@ import { appErrorsKey, errorGroupKey, fleetErrorsKey } from "../../queries";
 import { control } from "../../components/Field";
 import { DataTable, type Column } from "@/fog-ui/fog/data-table";
 import { useRowSelection } from "@/fog-ui/fog/table-state";
-import { BulkBar as FogBulkBar, TableCount, TableSearch, TableToolbar } from "@/fog-ui/fog/table-toolbar";
-
-const FILTERS = ["all", "open", "regressed", "resolved", "ignored"] as const;
+import { BulkBar as FogBulkBar } from "@/fog-ui/fog/table-toolbar";
+import { TableFilterBar, TableFrame, type FilterField } from "@/fog-ui/fog/table-filter-bar";
+import { applyConditions, type Condition } from "@/fog-ui/fog/table-engine";
+import { useUrlConditions } from "../../lib/useUrlConditions";
 
 const COLUMNS: Column<ErrorGroup>[] = [
   {
@@ -56,8 +57,15 @@ export function Errors({ name }: { name: string }) {
   // A ?g= param (from the fleet inbox) deep-links straight into a group.
   const [params, setParams] = useSearchParams();
   const selected = params.get("g") ? Number(params.get("g")) : null;
+  // The list's filters stay in the URL beside ?g=, so "All errors" comes
+  // back to the same view.
   const select = (id: number | null) =>
-    setParams(id === null ? {} : { g: String(id) }, { replace: true });
+    setParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (id === null) next.delete("g");
+      else next.set("g", String(id));
+      return next;
+    }, { replace: true });
 
   if (selected !== null && !Number.isNaN(selected)) {
     return <GroupDetail base={`/api/apps/${name}/errors`} id={selected} onBack={() => select(null)} />;
@@ -65,90 +73,110 @@ export function Errors({ name }: { name: string }) {
   return <GroupList name={name} onSelect={select} />;
 }
 
+// The status filter is a condition on the strip. "status is X" is the
+// server's to apply (it returns the newest 200 of that status); anything
+// else — "is not", several statuses matched by any — reads the newest 200
+// of every status and filters them here.
+const STATUSES = ["open", "regressed", "resolved", "ignored"] as const;
+
+const FIELDS: FilterField<ErrorGroup>[] = [
+  {
+    key: "status",
+    label: "Status",
+    kind: "choice",
+    options: STATUSES.map((s) => ({ value: s, label: s })),
+    value: (g) => g.status,
+    blank: false,
+  },
+];
+
+// Open is where triage starts, so it's where the page starts. Taking the
+// filter off shows every status, and still says so in the URL.
+const DEFAULTS = [{ field: "status", operator: "equals" as const, value: "open" }];
+
+/** The server's ?status= for these conditions: one status the server can narrow to, or "" for all of them. */
+function statusQuery(conditions: readonly Condition[], matchAll: boolean): string {
+  const on = conditions.filter((c) => c.field === "status" && c.operator === "equals" && c.value);
+  if (on.length !== 1 || (!matchAll && conditions.length > 1)) return "";
+  return on[0]!.value;
+}
+
 function GroupList({ name, onSelect }: { name: string; onSelect: (id: number) => void }) {
-  // Open is where triage starts, so it's where the page starts. "all" is one
-  // click away and still says which set you're looking at.
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]>("open");
+  const filters = useUrlConditions({ fields: ["status"], defaults: DEFAULTS });
+  const status = statusQuery(filters.conditions, filters.matchAll);
   const [q, setQ] = useState("");
   const [note, flash] = useFlash();
   const groups = useQuery({
-    queryKey: [...appErrorsKey, name, filter],
-    queryFn: () =>
-      get<ErrorGroup[]>(`/api/apps/${name}/errors${filter === "all" ? "" : `?status=${filter}`}`),
+    queryKey: [...appErrorsKey, name, status || "all"],
+    queryFn: () => get<ErrorGroup[]>(`/api/apps/${name}/errors${status ? `?status=${status}` : ""}`),
     refetchInterval: 15000,
   });
 
   const all = groups.data;
-  const rows = useMemo(() => search(all ?? [], q, (g) => [g.title, g.culprit, g.errorClass]), [all, q]);
+  const rows = useMemo(
+    () => search(applyConditions(all ?? [], FIELDS, filters.conditions, filters.matchAll), q, (g) => [g.title, g.culprit, g.errorClass]),
+    [all, filters.conditions, filters.matchAll, q],
+  );
   // Selection is kept to what's on screen, so a group that gets filtered
   // away — or resolved out of this list — can't be acted on from behind a
   // filter that no longer shows it.
   const shownIds = useMemo(() => rows.map((g) => String(g.id)), [rows]);
   const selection = useRowSelection(shownIds);
   const phase = phaseOf(groups, all?.length);
+  const filtered = filters.conditions.length > 0 || Boolean(q.trim());
+  const which = filters.conditions.length === 0 ? "" : status ? `${status} ` : "matching ";
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-1.5">
-        {FILTERS.map((f) => (
-          <button
-            key={f}
-            onClick={() => setFilter(f)}
-            className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-              filter === f ? "bg-fog-700 text-ink" : "text-ink-muted hover:bg-hover hover:text-ink"
-            }`}
-          >
-            {f}
-          </button>
-        ))}
-      </div>
-
-      {phase === "loading" ? (
-        <Loading label="Loading errors…" />
-      ) : phase === "error" ? (
-        <LoadError label="Couldn't load errors." error={groups.error} onRetry={() => groups.refetch()} />
-      ) : phase === "empty" ? (
-        <div className="rounded-lg border border-dashed border-edge p-8 text-center">
-          <p className="text-ink-muted">
-            {filter === "all" ? "No errors reported." : `No ${filter} errors.`}
-          </p>
-          {filter === "all" && (
-            <p className="mt-1 text-sm text-ink-muted">
-              Reports arrive automatically once the app includes the flare gem (or any Sentry SDK
-              pointed at its FLARE_DSN).
-            </p>
-          )}
+    <TableFrame
+      top="3.5rem" // under the page header (Layout), which sticks too
+      toolbar={
+        <TableFilterBar
+          fields={FIELDS}
+          {...filters}
+          search={{ value: q, onChange: setQ, placeholder: "Search errors…" }}
+          count={phase === "ready" || phase === "empty" ? rows.length : undefined}
+          noun="error"
+          actions={note ? <span role="status" className={`text-xs ${note.includes("failed") ? "text-warn" : "text-accent"}`}>{note}</span> : null}
+        />
+      }
+      bulk={
+        <BulkBar
+          ids={selection.selected.map(Number)}
+          urlFor={(id) => `/api/apps/${name}/errors/${id}`}
+          onClear={selection.clear}
+          onResult={flash}
+        />
+      }
+    >
+      {phase === "error" ? (
+        <div className="p-3">
+          <LoadError label="Couldn't load errors." error={groups.error} onRetry={() => groups.refetch()} />
         </div>
       ) : (
-        <div className="overflow-hidden rounded-lg border border-veil-edge bg-veil">
-          <TableToolbar className="border-b border-hair px-3">
-            <TableSearch value={q} onChange={setQ} placeholder="Search errors…" className="max-w-none min-w-48" />
-            {note && (
-              <span className={`shrink-0 text-xs ${note.includes("failed") ? "text-warn" : "text-accent"}`}>{note}</span>
-            )}
-            {q.trim() && <TableCount shown={rows.length} total={all!.length} />}
-          </TableToolbar>
-          <BulkBar
-            ids={selection.selected.map(Number)}
-            urlFor={(id) => `/api/apps/${name}/errors/${id}`}
-            onClear={selection.clear}
-            onResult={flash}
-          />
-          <DataTable
-            caption="Error groups"
-            columns={COLUMNS}
-            rows={rows}
-            rowKey={(g) => String(g.id)}
-            onRowClick={(g) => onSelect(g.id)}
-            selection={{ ...selection, rowLabel: (g) => `Select ${g.title}`, allLabel: "Select all errors" }}
-            filtered={Boolean(q.trim())}
-            noMatch={`No ${filter === "all" ? "" : `${filter} `}errors match “${q.trim()}”.`}
-            fixed
-            tableClassName="text-cell"
-          />
-        </div>
+        <DataTable
+          caption="Error groups"
+          columns={COLUMNS}
+          rows={rows}
+          rowKey={(g) => String(g.id)}
+          onRowClick={(g) => onSelect(g.id)}
+          loading={phase === "loading"}
+          selection={{ ...selection, rowLabel: (g) => `Select ${g.title}`, allLabel: "Select all errors" }}
+          filtered={filtered}
+          empty={
+            <>
+              <p>No errors reported.</p>
+              <p className="mt-1 text-sm">
+                Reports arrive automatically once the app includes the flare gem (or any Sentry SDK pointed at its
+                FLARE_DSN).
+              </p>
+            </>
+          }
+          noMatch={q.trim() ? `No ${which}errors match “${q.trim()}”.` : `No ${which}errors.`}
+          fixed
+          tableClassName="text-cell"
+        />
       )}
-    </div>
+    </TableFrame>
   );
 }
 

@@ -1,0 +1,82 @@
+#!/bin/sh
+# Add the bootable USB installer image to a cut release: build it, run its
+# QEMU end-to-end gate, put it in bin/release/ and name it in the release
+# directory's signed manifest, re-signed. Only the public GitHub release
+# carries the image, so scripts/publish-public.sh runs this before it
+# publishes; release.sh leaves the image out unless FOG_RELEASE_IMAGE=1
+# (and then this finds the image already there and does nothing).
+#
+#   scripts/release-image vX.Y.Z
+#
+# Needs what release.sh's image step needs (Docker running, qemu-system-x86_64
+# with UEFI firmware) and the release signing key, on the machine that cut
+# the release. It changes only bin/release/ (and bin/download.html): the
+# committed release/latest.json, which installs and updates from gitea.lan
+# read, names no image, and flash.sh reads GitHub's manifest by default.
+#
+#   FOG_SIGNING_KEY  ~/.config/fog/release-signing-key.pem
+set -eu
+
+VERSION="${1:?usage: release-image vX.Y.Z}"
+SIGNING_KEY="${FOG_SIGNING_KEY:-$HOME/.config/fog/release-signing-key.pem}"
+REL=bin/release
+IMG=fog-installer-x86_64.img
+
+cd "$(dirname "$0")/.."
+die() { printf 'release-image: %s\n' "$*" >&2; exit 1; }
+sha() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | awk '{print $1}'; }
+
+[ -f "$REL/latest.json" ] || die "no $REL/latest.json — cut the release first: ./scripts/release.sh $VERSION"
+GOT=$(tr -d ' \t\r\n' < "$REL/latest.json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+[ "$GOT" = "$VERSION" ] || die "$REL/ holds $GOT, not $VERSION — run ./scripts/release.sh $VERSION first."
+[ -f "$SIGNING_KEY" ] || die "no release signing key at $SIGNING_KEY"
+
+# Already there (a release cut with FOG_RELEASE_IMAGE=1, or a re-run): the
+# signed manifest says so, and the file must match it.
+if grep -q '"installer-x86_64"' "$REL/latest.json"; then
+  [ -f "$REL/$IMG" ] || die "$REL/latest.json names $IMG, which isn't in $REL/ — rebuild with ./scripts/release.sh $VERSION."
+  echo "==> $VERSION already carries the installer image"
+  exit 0
+fi
+
+echo "==> installer image tools"
+docker info >/dev/null 2>&1 \
+  || die "the installer image is built in Docker, and Docker isn't running"
+command -v qemu-system-x86_64 >/dev/null 2>&1 \
+  || die "the installer image's gate needs qemu-system-x86_64 (brew install qemu)"
+
+echo "==> building installer image for $VERSION"
+for arch_bin in fog-setup fog-console; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X gitea.lan/matthew/fog/internal/config.Version=fogd-version=$VERSION" \
+    -o "bin/$arch_bin-linux-amd64" "./cmd/$arch_bin"
+done
+# The image carries the release's own fogd: build.sh takes it from bin/.
+cp "$REL/fogd-linux-amd64" bin/fogd-linux-amd64
+imaging/build.sh all
+echo "==> installer end-to-end gate (QEMU)"
+imaging/test/e2e.sh
+
+cp "imaging/out/$IMG" "$REL/$IMG"
+cp "imaging/out/$IMG.sha256" "bin/$IMG.sha256"
+sed "s|<span id=\"sha\">[^<]*</span>|<span id=\"sha\">$(sha "$REL/$IMG")</span>|" \
+  site/download/index.html > bin/download.html
+
+# The image joins the manifest, named relatively like everything beside it;
+# issued_at and every other entry stay exactly as release.sh signed them.
+python3 - "$REL/latest.json" "$IMG" "$(sha "$REL/$IMG")" <<'EOF'
+import sys
+path, name, digest = sys.argv[1:]
+s = open(path).read()
+end = s.rstrip().rfind("\n  }")
+if end < 0 or '"installer-x86_64"' in s:
+    sys.exit("release-image: unexpected manifest shape")
+entry = ',\n    "installer-x86_64": { "url": "%s", "sha256": "%s" }' % (name, digest)
+open(path, "w").write(s[:end] + entry + s[end:])
+EOF
+rm -f "$REL/latest.json.sig"
+go run ./internal/selfupdate/signtool sign "$SIGNING_KEY" "$REL/latest.json"
+go run ./internal/selfupdate/signtool verify "$REL/latest.json"
+(cd "$REL" && for f in *; do [ "$f" = SHA256SUMS ] || printf '%s  %s\n' "$(sha "$f")" "$f"; done) > bin/SHA256SUMS.tmp
+mv bin/SHA256SUMS.tmp "$REL/SHA256SUMS"
+echo "==> $VERSION now carries $IMG ($(sha "$REL/$IMG"))"

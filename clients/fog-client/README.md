@@ -79,6 +79,22 @@ outside fog or when fog is unreachable.
 
 Both are uncached and take `open_timeout:` and `read_timeout:`.
 
+## Offering to connect
+
+`FogClient.integrations(person:)` lists the apps on the other end of a
+want with this one (fog:docs/integrations-contract.md, "From an app's own
+pages"): the apps it wants, then the apps that want it. Each is an
+`Integration(app, title, role, installed, state, incomplete, consent, restarts,
+problem, connect_url)`. When `connectable?`, link the person to
+`connect_url_returning_to(page)`: fog asks them to confirm, connects the
+two, waits for the redeploy and sends them back to `page`, which must be
+an https page of one of the two apps. Pass `person:` the address of
+whoever is looking and fog leaves the link out for anyone who isn't an
+operator. `restarts?` says connecting stops the app for a moment, so say
+so beside the button. `nil` when fog could not be asked, `[]` when it
+answered with nothing. Uncached, and takes `open_timeout:` and
+`read_timeout:`.
+
 ## Sign in with fog
 
 `FogClient::Signin` is the relying-party half of `fog-signin/1`
@@ -108,6 +124,12 @@ anyone else); any other app refuses them. `link!` follows `visit!`, to
 remember the visitor's identity. Refusals redirect to
 `/login#signin_error=<code>`; `FogClient::Signin::VISITOR_REFUSALS` holds the
 codes and the sentence for each.
+
+An adapter that answers `refresh_profile!(account, identity)` is handed the
+person at every sign-in, after `link!` and `apply_role!`: it keeps the
+account's name and `identity.picture` (fog's avatar address, or nil) as fog
+states them, so a rename or a new picture in fog's profile reaches the app.
+It is best-effort — a raise is reported and the sign-in carries on.
 
 The kit rate-limits the link step as `fog-link`: an adopter that limited
 it itself should remove its own, or the two share the budget.
@@ -167,9 +189,44 @@ door from `require "fog_client/signin/gate"` and
 verdict for each; fog's `internal/signin` tests check the same file with
 go-jose, so the two implementations cannot drift apart silently.
 
+## When the database is away
+
+fog's Postgres goes away for a moment now and then: a restart, a major
+upgrade, a host reboot. fog notices and counts the errors apps report during
+it against the outage (`clients/flare/README.md`, "Postgres outages").
+`FogClient::DatabaseOutage` is the app's half, for the people and jobs on the
+other end.
+
+```ruby
+# config/initializers/fog_database_outage.rb
+require "fog_client/database_outage"
+FogClient::DatabaseOutage.install(Rails.application)
+
+class ApplicationJob < ActiveJob::Base
+  retry_on StandardError, wait: :polynomially_longer, attempts: 3
+  include FogClient::DatabaseOutage::Job # after any blanket retry_on
+end
+```
+
+- **A request** that can't reach the database answers `503` with
+  `Retry-After: 10`, not `500`. A client that asked for JSON gets
+  `{"error", "errors", "status"}`. A browser gets a short page that reloads
+  itself after a GET.
+- **The error is still reported**, as Rails would have reported it, so fog
+  decides whether it was an outage. With `consider_all_requests_local` (a
+  developer's machine) Rails' own error page shows instead.
+- **A job** that lost the database tries again every 15 seconds for about
+  five minutes, counted apart from its other attempts. Only the last failure
+  is reported.
+- **A refusal is not an outage.** A pool with no connection to spare
+  (`ConnectionTimeoutError`) is answered and reported as before.
+
+`rbi/fog_client_database_outage.rbi` is its typed surface; copy it to
+`sorbet/rbi/shims/` with the sign-in one.
+
 ## Tests
 
-`cd clients/fog-client && rake test` — stdlib only, no gems to install.
+`cd clients/fog-client && rake test` — stdlib only, no gems to install (the database outage tests use Active Record and Active Job when they're installed, and skip otherwise).
 
 Vendored into apps via `scripts/sync-fog-client` (same discipline as the
 flare gem — Docker builds need zero credentials and zero network). With no

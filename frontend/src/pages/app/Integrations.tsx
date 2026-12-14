@@ -7,23 +7,62 @@
 // them back here (?connected=, ?declined=, ?error=).
 // Several can be ticked and connected together, with one redeploy after
 // them all — all but those asking approval, which go one at a time.
+//
+// An app's own page can send the operator here to connect one app
+// (?connect=<provider>&return_to=<its page>, the link GET
+// /app/v1/integrations hands it). The tab then asks about that one alone,
+// above the lists, and once the redeploy has finished sends them back
+// where they came from.
 
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { del, get, post } from "../../api";
-import type { IntegrationEntry, IntegrationsList } from "../../api";
+import type { DeployStatusResponse, IntegrationEntry, IntegrationsList } from "../../api";
 import { LoadError, Loading, errorText } from "../../components/Async";
 import AppIcon from "../../components/AppIcon";
-import Button from "../../components/Button";
+import Button, { buttonClass } from "../../components/Button";
 import { timeAgo } from "../../lib/format";
 import { paths } from "../../lib/paths";
+import type { DeployWait } from "../../lib/useAppData";
 import { catalogQuery } from "../../queries";
 import { Group, Pill, Veil } from "./cockpit";
 
 const integrationsKey = (name: string) => ["app", name, "integrations"];
 
-export function IntegrationsTab({ name, onSaved }: { name: string; onSaved: () => void }) {
+// What an app's own page asked for: this app connected to provider, and
+// the page to go back to. It is kept for the tab's session while the
+// operator is away approving at the provider, which sends them back here
+// without it.
+interface Ask { provider: string; to: string }
+const askKey = (name: string) => `fog.integrations.ask.${name}`;
+
+function readAsk(name: string, params: URLSearchParams): Ask | null {
+  const provider = params.get("connect");
+  if (provider) return { provider, to: params.get("return_to") ?? "" };
+  // Only on the way back from the provider; an ask abandoned there is over.
+  if (!(params.has("connected") || params.has("declined") || params.has("error"))) return null;
+  // Read and left in place: React may run a state initializer twice. The
+  // effect that reads how the approval went forgets it.
+  try {
+    const kept = sessionStorage.getItem(askKey(name));
+    return kept ? JSON.parse(kept) as Ask : null;
+  } catch { return null; /* no storage: the way back is lost, the connection isn't */ }
+}
+
+function forgetAsk(name: string) {
+  try { sessionStorage.removeItem(askKey(name)); } catch { /* nothing kept */ }
+}
+
+// Where the asked connection stands once Connect has been pressed.
+// "set" is connected with no redeploy to wait for: the app isn't running.
+type Phase = "" | "deploying" | "set" | "done" | "failed" | "timeout";
+
+export function IntegrationsTab({ name, onSaved, awaitDeploy }: {
+  name: string;
+  onSaved: () => void;
+  awaitDeploy: () => Promise<DeployWait>;
+}) {
   const qc = useQueryClient();
   const base = `/api/apps/${encodeURIComponent(name)}/integrations`;
   const q = useQuery({ queryKey: integrationsKey(name), queryFn: () => get<IntegrationsList>(base) });
@@ -35,12 +74,42 @@ export function IntegrationsTab({ name, onSaved }: { name: string; onSaved: () =
   const [note, setNote] = useState("");
   const [error, setError] = useState<{ text: string; forceProvider?: string } | null>(null);
 
-  // Back from a provider's approval page: say how it went, once.
   const [params, setParams] = useSearchParams();
+  const [ask, setAsk] = useState<Ask | null>(() => readAsk(name, params));
+  const [phase, setPhase] = useState<Phase>("");
+  // The way back, as fog accepts it: a page of one of the two apps.
+  const backQuery = {
+    queryKey: [...integrationsKey(name), "return", ask?.provider, ask?.to],
+    queryFn: () => get<{ url: string; app: string }>(
+      `${base}/${encodeURIComponent(ask!.provider)}/return?to=${encodeURIComponent(ask!.to)}`),
+    retry: false,
+    staleTime: Infinity,
+  };
+  const back = useQuery({ ...backQuery, enabled: !!ask?.to }).data;
+
+  // The asked connection is set: wait out the redeploy, then go back. A
+  // redeploy that failed, or an app that isn't running, keeps them here
+  // with the way back as a button.
+  const finish = async (deploying: boolean) => {
+    if (!deploying) return setPhase("set");
+    setPhase("deploying");
+    const outcome = await awaitDeploy();
+    if (outcome === "gone") return;
+    if (outcome === "timeout") return setPhase("timeout");
+    const st = await get<DeployStatusResponse>(`/api/apps/${encodeURIComponent(name)}/deploy-status`).catch(() => undefined);
+    if (st?.last?.status !== "succeeded") return setPhase("failed");
+    setPhase("done");
+    const to = ask?.to ? await qc.ensureQueryData(backQuery).catch(() => undefined) : undefined;
+    if (to) window.location.assign(to.url);
+  };
+
+  // Back from a provider's approval page: say how it went, once.
   useEffect(() => {
     const connected = params.get("connected"), declined = params.get("declined"), failed = params.get("error");
     if (!connected && !declined && !failed) return;
-    if (connected) setNote(`Connected to ${titleOf(connected)}. ${redeploySentence(name, params.get("deploying") === "1")}`);
+    forgetAsk(name);
+    if (connected && connected === ask?.provider) void finish(params.get("deploying") === "1");
+    else if (connected) setNote(`Connected to ${titleOf(connected)}. ${redeploySentence(name, params.get("deploying") === "1")}`);
     if (declined) setNote(`The request was declined in ${titleOf(declined)}, so nothing changed.`);
     if (failed) setError({ text: failed });
     setParams({}, { replace: true });
@@ -61,7 +130,16 @@ export function IntegrationsTab({ name, onSaved }: { name: string; onSaved: () =
       post<{ deploying?: boolean; consentUrl?: string }>(base, { provider: e.provider, deploy: true }),
     onSuccess: (r, e) => {
       // Approved at the provider, which sends the person back here.
-      if (r.consentUrl) return window.location.assign(r.consentUrl);
+      if (r.consentUrl) {
+        if (ask?.provider === e.provider) {
+          try { sessionStorage.setItem(askKey(name), JSON.stringify(ask)); } catch { /* they come back without it */ }
+        }
+        return window.location.assign(r.consentUrl);
+      }
+      if (ask?.provider === e.provider) {
+        void finish(!!r.deploying);
+        return settle("");
+      }
       return settle(`Connected to ${titleOf(e.provider)}. ${redeploySentence(name, !!r.deploying)}`);
     },
     onError: (err) => { setNote(""); setError({ text: errorText(err, "Couldn't connect") }); },
@@ -186,8 +264,80 @@ export function IntegrationsTab({ name, onSaved }: { name: string; onSaved: () =
     );
   };
 
+  // The one connection an app's own page sent the operator here for.
+  const asked = () => {
+    if (!ask) return null;
+    const title = titleOf(ask.provider);
+    const e = [...connected, ...available].find((x) => x.provider === ask.provider);
+    const backTitle = back ? titleOf(back.app) : "";
+    const goBack = back && <a href={back.url} className={buttonClass("secondary", "sm")}>Back to {backTitle}</a>;
+    const can = !!e && !e.problem && (e.state === "available" || !!e.incomplete);
+    const connecting = connect.isPending && connect.variables?.provider === ask.provider;
+    let text: string;
+    if (phase === "deploying") {
+      text = `Connected to ${title}. ${appTitle} is redeploying to pick it up${back ? `, and you'll go back to ${backTitle} when it's ready` : ""}.`;
+    } else if (phase === "done") {
+      text = `Connected to ${title}, and ${appTitle} has redeployed with it.`;
+    } else if (phase === "set") {
+      text = `Connected to ${title}. ${redeploySentence(name, false)}`;
+    } else if (phase === "failed") {
+      text = `Connected to ${title}, but ${appTitle} didn't redeploy. Its History tab has the deploy log.`;
+    } else if (phase === "timeout") {
+      text = `Connected to ${title}. ${appTitle} is still redeploying after 15 minutes. Its History tab has the deploy log.`;
+    } else if (!e) {
+      text = `${appTitle} doesn't connect to ${title}.`;
+    } else if (can) {
+      text = `Connect ${appTitle} to ${title}?`;
+    } else if (e.problem) {
+      text = e.problem;
+    } else {
+      text = `${appTitle} is already connected to ${title}.`;
+    }
+    const offering = phase === "" && can ? e : undefined;
+    return (
+      <Veil className="mb-6 px-5 py-4">
+        <div className="flex flex-wrap items-start gap-4">
+          <AppIcon entry={entryFor(ask.provider)} size={44} />
+          <div className="min-w-0 flex-1">
+            <p className="text-cell text-ink" role="status">{text}</p>
+            {offering && offering.capabilities.length > 0 && (
+              <ul className="mt-2 list-disc space-y-0.5 pl-5 text-hint text-ink-muted marker:text-ink-faint">
+                {offering.capabilities.map((c) => <li key={c}>{c}</li>)}
+              </ul>
+            )}
+            {offering && (
+              <p className="mt-2 text-hint text-ink-muted">
+                {offering.consent
+                  ? `You'll approve it in ${title} first. Then ${appTitle} redeploys to pick it up`
+                  : `${appTitle} redeploys to pick it up`}
+                {q.data.restarts ? ", and stops for a moment while it does." : "."}
+                {back && ` You'll go back to ${backTitle} when it's ready.`}
+              </p>
+            )}
+            {offering && offering.replaces && (
+              <p className="mt-2 text-hint text-warn">Connecting replaces settings entered by hand in Config.</p>
+            )}
+          </div>
+          <div className="flex shrink-0 gap-2">
+            {offering ? (
+              <>
+                {back
+                  ? <a href={back.url} className={buttonClass("secondary", "sm")}>Not now</a>
+                  : <Button size="sm" disabled={busy} onClick={() => setAsk(null)}>Not now</Button>}
+                <Button size="sm" variant="primary" disabled={busy} onClick={() => connect.mutate(offering)}>
+                  {connecting ? (offering.consent ? `Opening ${title}…` : "Connecting…") : offering.consent ? `Approve in ${title} →` : "Connect"}
+                </Button>
+              </>
+            ) : phase !== "deploying" && goBack}
+          </div>
+        </div>
+      </Veil>
+    );
+  };
+
   return (
     <div>
+      {asked()}
       {(note || error) && (
         <Veil className="mb-6 px-5 py-3">
           {note && <p className="text-cell text-ink">{note}</p>}
@@ -232,7 +382,8 @@ export function IntegrationsTab({ name, onSaved }: { name: string; onSaved: () =
             <Group title="Available" first={connected.length === 0}>
               <div className="space-y-3">{available.map(card)}</div>
               <p className="mt-4 text-hint text-ink-muted">
-                Connecting sets up everything {appTitle} needs and redeploys it.
+                Connecting sets up everything {appTitle} needs and redeploys it
+                {q.data.restarts ? ", which stops it for a moment." : "."}{" "}
                 An app marked “Approve in …” takes you to that app to sign in and approve, then sends you back here.
                 {pickable.length > 1 && " Tick several to connect them together with a single redeploy."}
               </p>

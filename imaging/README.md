@@ -84,9 +84,10 @@ self-update exactly as one installed by `install.sh` does
                                   # assert the dashboard answers signed-in,
                                   # then boot the stick again beside that disk
 
-This is the release gate: `./scripts/release.sh vX.Y.Z` runs it before an
-image is published (every release carries the image; `FOG_RELEASE_IMAGE=0`
-leaves it out).
+This is the release gate: `scripts/release-image vX.Y.Z` runs it before an
+image is published. Only the public GitHub release carries the image
+(`scripts/publish-public.sh --push` builds it); a gitea.lan release does
+only when cut with `FOG_RELEASE_IMAGE=1`.
 
 The wizard itself runs without hardware against a mock agent:
 

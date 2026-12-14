@@ -48,6 +48,10 @@ module FogClient
       sig { returns(T.nilable(String)) }
       def email; end
 
+      # fog's https address for their picture (signin-contract › Profile), or nil.
+      sig { returns(T.nilable(String)) }
+      def picture; end
+
       sig { returns(T.nilable(T::Boolean)) }
       def email_verified; end
 
@@ -130,6 +134,10 @@ module FogClient
 
         sig { returns(T.nilable(String)) }
         def email; end
+
+        # fog's https address for their picture, or nil.
+        sig { returns(T.nilable(String)) }
+        def photo; end
 
         sig { returns(T.nilable(String)) }
         def role; end

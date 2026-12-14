@@ -54,7 +54,7 @@ type reportedIssue struct {
 // LoopReported asks the apps for their issues forever, more often than the
 // full sweep runs: an app reports what is wrong now.
 func (sc *Scanner) LoopReported(ctx context.Context, interval time.Duration) {
-	loop.Every(ctx, time.Minute, interval, sc.SweepReported)
+	loop.Run(ctx, time.Minute, nil, sc.unlessSettingUp(interval, sc.SweepReported))
 }
 
 // SweepReported asks every app that reports its own issues, once, and

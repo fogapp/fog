@@ -42,7 +42,7 @@ case "$TARGET" in ''|*[!0-9a-f]*) [ -z "$TARGET" ] || die "target must be a comm
 
 # --- the release directory is the one release.sh signed --------------------
 
-[ -d "$REL" ] || die "no $REL/ — it is built by ./scripts/release.sh $VERSION (/ship), on this machine."
+[ -d "$REL" ] || die "no $REL/ — it is built by ./scripts/release.sh $VERSION (/deploy), on this machine."
 for f in latest.json latest.json.sig SHA256SUMS install.sh fogd.service fogd-rollback \
          fogd-linux-amd64 fogd-linux-arm64; do
   [ -f "$REL/$f" ] || die "$REL/ has no $f — rebuild it with ./scripts/release.sh $VERSION."
@@ -130,7 +130,7 @@ for name in $(printf '%s\n' "$WANT" | sort -u); do
   f="$REL/$name"
   size=$(wc -c < "$f" | tr -d ' ')
   if [ "$size" -gt "$MAX_ASSET" ]; then
-    die "${f##*/} is $size bytes; GitHub takes assets under 2 GiB, and latest.json names it. Shrink it, or cut the release with FOG_RELEASE_IMAGE=0."
+    die "${f##*/} is $size bytes; GitHub takes assets under 2 GiB, and latest.json names it. Shrink it, or cut the release again without the image."
   fi
   ASSETS="$ASSETS
 $f"

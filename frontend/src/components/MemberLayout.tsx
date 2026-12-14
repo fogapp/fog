@@ -3,14 +3,17 @@
 // No sidebar — there is no fog to administer from here.
 
 import { Link, Outlet } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { post } from "../api";
 import { meQuery, personMeQuery } from "../queries";
 import Logo from "./Logo";
+import PersonAvatar from "./PersonAvatar";
 import OutageBanner from "./OutageBanner";
 
 export default function MemberLayout({ household, handle }: { household: string; handle: string }) {
   const qc = useQueryClient();
+  const me = useQuery(meQuery);
+  const name = me.data?.displayName || handle;
 
   async function signOut() {
     await post("/api/auth/logout").catch(() => {});
@@ -26,7 +29,11 @@ export default function MemberLayout({ household, handle }: { household: string;
           <span className="text-[15px] font-semibold text-ink">{household}</span>
         </Link>
         <div className="ml-auto flex items-center gap-3 text-sm">
-          <span className="font-mono text-xs text-ink-muted">@{handle}</span>
+          <Link to="/docs" className="rounded-md px-2 py-1 text-xs text-ink-muted hover:bg-hover hover:text-ink">Docs</Link>
+          <Link to="/profile" title="Your profile" className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-hover">
+            <PersonAvatar name={name} avatar={me.data?.avatar} className="size-6" text="text-[10px]" />
+            <span className="font-mono text-xs text-ink-muted">@{handle}</span>
+          </Link>
           <button onClick={signOut} className="rounded-md px-2 py-1 text-xs text-ink-muted hover:bg-hover hover:text-ink">
             Sign out
           </button>

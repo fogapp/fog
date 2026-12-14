@@ -186,8 +186,10 @@ tone in navigation. An icon names what a row is — never decoration alone.
 
 Sixteen palettes, each in a light and a dark variant, chosen per mode on
 Settings › Preferences › Appearance and remembered by the browser
-(`fog.palette.light`, `fog.palette.dark`; the document carries `data-palette`
-beside `data-theme`). Out of the box fog is light and wears Graphite; the dark
+(`fog.palette.light`, `fog.palette.dark`, `fog.palette.contrast`; the document
+carries `data-palette` beside `data-theme`). Contrast is a third mode beside
+light and dark: the page wears a palette's light variant and the sidebar its
+dark one, by carrying `data-theme="dark"` itself. Out of the box fog is light and wears Graphite; the dark
 slot defaults to Fog. Every palette is the same eleven-stop ladder measured in
 OKLCH, re-hued and given its own beacon; amber is amber in all of them, and
 the structure tokens are per mode, not per palette. They are generated —

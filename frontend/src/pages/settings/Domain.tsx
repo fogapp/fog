@@ -12,10 +12,11 @@ import Button from "../../components/Button";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
 import ReachStep, { useReach } from "./Reach";
-import { domainStatusKey, reachQuery, settingsQuery } from "../../queries";
+import { paths } from "../../lib/paths";
+import { domainStatusKey, personMeQuery, reachQuery, settingsQuery } from "../../queries";
 import { useErrorLine } from "../../lib/useErrorLine";
 
-interface CheckResult {
+export interface CheckResult {
   domain: string;
   serverIp: string;
   tokenValid?: boolean;
@@ -74,6 +75,7 @@ export function useDomainStatus() {
 export default function Domain() {
   const qc = useQueryClient();
   const settings = useQuery(settingsQuery);
+  const signIn = useQuery(personMeQuery);
   const [domain, setDomain] = useState("");
   const [token, setToken] = useState("");
   const [check, setCheck] = useState<CheckResult | null>(null);
@@ -290,6 +292,11 @@ export default function Domain() {
                     All set — Fog is now at{" "}
                     <a href={`https://${verify.host}`} className="underline">https://{verify.host}</a>
                   </p>
+                  {signIn.data && !signIn.data.credentials.some((c) => c.kind === "passkey") && (
+                    <p className="text-sm text-accent">
+                      Next, <a href={`https://${verify.host}${paths.settings("access/signin")}`} className="underline">create your passkey</a> there, to sign in to Fog and your apps without a password.
+                    </p>
+                  )}
                   {(verify.fqdnApps ?? []).length > 0 && (
                     <div className="text-sm text-accent">
                       These apps bake the hostname in at deploy time and need one redeploy:{" "}

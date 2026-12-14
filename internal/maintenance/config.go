@@ -170,6 +170,8 @@ type Probation struct {
 var operatorOnly = map[string]string{
 	"acknowledgeHostAccess": "host folders outside fog's storage are approved by the operator in the spec editor",
 	"acknowledgeRawSockets": "raw sockets are approved by the operator in the spec editor",
+	"acknowledgeLanAccess":  "a place on the household LAN is approved by the operator in the spec editor",
+	"acknowledgeDevices":    "host devices are approved by the operator in the spec editor",
 	"secrets":               "secrets hold values the mechanic never sees; the operator sets them in the app's settings",
 }
 

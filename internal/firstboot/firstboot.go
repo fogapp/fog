@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/people"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -115,6 +116,14 @@ func apply(raw []byte, st *store.Store, log *slog.Logger) error {
 	// just above.
 	if err := st.SetSetting(store.SettingSetupDone, "1"); err != nil {
 		return fmt.Errorf("marking setup done: %w", err)
+	}
+	// The installer asked for the account and the name; fog's own guide asks
+	// the rest. Without it the server works all the same.
+	if err := st.SetSetting(store.SettingSetupGuide, store.GuideOpen); err != nil {
+		log.Warn("firstboot: the setup guide won't open", "err", err)
+	}
+	if err := backup.ScheduleNightly(st, time.Now()); err != nil {
+		log.Warn("firstboot: nightly backups aren't scheduled", "err", err)
 	}
 	// The one-shot login token: optional, and dropped (not fatal) when its
 	// deadline doesn't parse or its settings won't write — an unclaimable

@@ -4,12 +4,14 @@
 /bin/
 /fogd
 /fog-locker
+/fog
 /fog-setup
 /fog-console
 /signtool
 # a `go build` inside a cmd/ directory drops the binary there
 /cmd/*/fogd
 /cmd/*/fog-locker
+/cmd/*/fog
 /cmd/*/fog-setup
 /cmd/*/fog-console
 

@@ -43,8 +43,14 @@ var Categories = func() map[string]string {
 			m[k] = c.category
 		}
 	}
+	m[KindDocsReport] = "docs"
 	return m
 }()
+
+// KindDocsReport is the kind of an issue filed because someone said a page
+// of a manual is wrong (docs/docs-contract.md). No check finds it, so no
+// sweep resolves it: it stays until it is acknowledged.
+const KindDocsReport = "docs-report"
 
 func (sc *Scanner) checks() []check {
 	return []check{
@@ -53,7 +59,7 @@ func (sc *Scanner) checks() []check {
 		{kind: "sealed-wire-refused", category: "network", run: checkSealedWireRefused},
 		{kind: "sealed-integration-refused", category: "network", run: checkSealedIntegrationRefused},
 		{kind: "wire-unsupported", category: "network", run: checkWireUnsupported},
-		{kind: "wire-unapproved", category: "network", run: checkWireUnapproved},
+		{kind: "wire-unapproved", category: "network", run: sc.checkWireUnapproved},
 		{kind: "host-port-collision", category: "network", run: checkHostPortCollision},
 		{kind: "fog-port-taken", category: "network", run: sc.checkFogPortTaken},
 		{kind: "app-not-reapplied", category: "runtime", run: sc.checkAppNotReapplied},

@@ -73,7 +73,7 @@ func (f *publicFixture) commit(msg string) {
 	f.git(f.repo, "commit", "-q", "-m", msg)
 }
 
-// release tags HEAD as v1.0.1 and pushes it, as /ship leaves things.
+// release tags HEAD as v1.0.1 and pushes it, as /deploy leaves things.
 func (f *publicFixture) release() {
 	f.git(f.repo, "tag", "-f", "v1.0.1")
 	f.git(f.repo, "push", "-q", "-f", "origin", "main", "--tags")

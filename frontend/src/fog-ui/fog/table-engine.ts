@@ -344,3 +344,148 @@ export function downloadCsv(filename: string, csv: string): void {
   link.remove()
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
+
+// ── Conditions ───────────────────────────────────────────────────────────
+//
+// The filter bar's filters: a field, an operator and a value, any number of
+// them, all or any of which must hold. The operator names are fin's (its
+// server and saved views speak them), so a condition can go to a server as
+// it is, or be applied here to rows already in the browser.
+
+export type ConditionOperator =
+  | "equals"
+  | "not_equals"
+  | "contains"
+  | "greater_than"
+  | "less_than"
+  | "month"
+  | "gte"
+  | "lte"
+  | "blank"
+  | "present"
+
+export interface Condition {
+  /** Tells conditions on the same field apart while they're edited. */
+  id: number
+  field: string
+  operator: ConditionOperator
+  /** As typed or chosen: text, a number, an ISO date or month, a choice's value. Empty for blank / present. */
+  value: string
+}
+
+/** How a field is filtered, which decides its operators and its editor. */
+export type FieldKind = "text" | "number" | "date" | "choice"
+
+export interface ConditionField<Row> {
+  key: string
+  label: string
+  kind: FieldKind
+  /**
+   * The row's value, for filtering in the browser: text, a number, an ISO
+   * date (or a Date), or a choice's value (several for tags). Without it,
+   * conditions on the field are the server's to apply and pass every row here.
+   */
+  value?: (row: Row) => SortValue | readonly string[]
+  /** A choice field's values, in order. */
+  options?: readonly { value: string; label: string }[]
+  /** The operator a new condition starts with. Default: the kind's first. */
+  defaultOperator?: ConditionOperator
+  /** Placeholder for a text field's box. */
+  placeholder?: string
+}
+
+/** The operators each kind offers, first the default. */
+export const OPERATORS: Readonly<Record<FieldKind, readonly ConditionOperator[]>> = {
+  text: ["contains", "equals", "not_equals", "blank", "present"],
+  number: ["greater_than", "equals", "less_than", "blank", "present"],
+  date: ["month", "gte", "lte", "blank", "present"],
+  choice: ["equals", "not_equals", "blank", "present"],
+}
+
+/** How an operator reads in a filter pill. */
+export const OPERATOR_LABELS: Readonly<Record<ConditionOperator, string>> = {
+  equals: "is",
+  not_equals: "is not",
+  contains: "contains",
+  greater_than: ">",
+  less_than: "<",
+  month: "in",
+  gte: "on or after",
+  lte: "on or before",
+  blank: "is empty",
+  present: "is set",
+}
+
+/** Operators that take no value. */
+export function needsValue(operator: ConditionOperator): boolean {
+  return operator !== "blank" && operator !== "present"
+}
+
+function isoDay(value: SortValue | readonly string[]): string {
+  if (value instanceof Date) return value.toISOString().slice(0, 10)
+  return typeof value === "string" ? value.slice(0, 10) : ""
+}
+
+/** Does one condition hold for one row? A field with no `value` holds for every row. */
+export function matchesCondition<Row>(row: Row, field: ConditionField<Row> | undefined, condition: Condition): boolean {
+  if (!field?.value) return true
+  const raw = field.value(row)
+  const empty = raw === null || raw === undefined || raw === "" || (Array.isArray(raw) && raw.length === 0)
+  if (condition.operator === "blank") return empty
+  if (condition.operator === "present") return !empty
+  if (empty) return condition.operator === "not_equals"
+  const want = condition.value
+  switch (field.kind) {
+    case "number": {
+      const have = raw instanceof Date ? raw.getTime() : Number(raw)
+      const n = Number(want)
+      if (Number.isNaN(have) || Number.isNaN(n)) return false
+      if (condition.operator === "greater_than") return have > n
+      if (condition.operator === "less_than") return have < n
+      if (condition.operator === "not_equals") return have !== n
+      return have === n
+    }
+    case "date": {
+      const day = isoDay(raw)
+      if (condition.operator === "month") return day.startsWith(want)
+      if (condition.operator === "gte") return day >= want
+      if (condition.operator === "lte") return day <= want
+      if (condition.operator === "not_equals") return day !== want
+      return day === want
+    }
+    case "choice": {
+      const values = Array.isArray(raw) ? raw : [String(raw)]
+      return condition.operator === "not_equals" ? !values.includes(want) : values.includes(want)
+    }
+    default: {
+      const text = String(raw).toLowerCase()
+      const needle = want.toLowerCase()
+      if (condition.operator === "contains") return text.includes(needle)
+      if (condition.operator === "not_equals") return text !== needle
+      return text === needle
+    }
+  }
+}
+
+/** The rows the conditions let through: all of them must hold, or (matchAll false) any one. */
+export function applyConditions<Row>(
+  rows: readonly Row[],
+  fields: readonly ConditionField<Row>[],
+  conditions: readonly Condition[],
+  matchAll = true,
+): Row[] {
+  const live = conditions.filter((c) => !needsValue(c.operator) || c.value !== "")
+  if (!live.length) return [...rows]
+  const byKey = new Map(fields.map((f) => [f.key, f]))
+  return rows.filter((row) => {
+    const hits = live.map((c) => matchesCondition(row, byKey.get(c.field), c))
+    return matchAll ? hits.every(Boolean) : hits.some(Boolean)
+  })
+}
+
+let nextConditionId = 1
+
+/** A new condition on a field, with the field's default operator. */
+export function newCondition<Row>(field: ConditionField<Row>, operator?: ConditionOperator, value = ""): Condition {
+  return { id: nextConditionId++, field: field.key, operator: operator ?? field.defaultOperator ?? OPERATORS[field.kind][0]!, value }
+}

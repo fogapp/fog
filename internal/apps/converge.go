@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -31,10 +32,7 @@ func (e *Engine) converge(ctx context.Context, name string, spec *AppSpec, logBu
 		return execx.Step(ctx, convergeTimeout, what, cmd)
 	}
 
-	// Published host ports rule out a swap: the second replica would fail to
-	// bind ports the old one still holds.
-	canSwap := spec.DeployStrategy != "restart" && spec.Health != nil && len(spec.Ports) == 0
-	if !canSwap {
+	if !spec.Swaps() {
 		return composeStep("starting containers", "up", "-d", "--remove-orphans", "--pull", "missing")
 	}
 
@@ -157,6 +155,9 @@ func checkAuxNames(name string, spec *AppSpec) error {
 		if a.Name == name {
 			return fmt.Errorf("aux service %q collides with the app name", a.Name)
 		}
+	}
+	if slices.Contains(spec.Dependencies, name) {
+		return fmt.Errorf("%s can't be its own dependency", name)
 	}
 	return nil
 }
@@ -298,4 +299,12 @@ func (e *Engine) pullMissing(ctx context.Context, name string, log io.Writer) er
 	}
 	fmt.Fprintf(log, "note: could not download images ahead of the switchover (%v); carrying on\n", err)
 	return nil
+}
+
+// Swaps is whether a deploy of the app starts the new replica beside the
+// old one and switches over, rather than stopping it first. Published host
+// ports rule a swap out: the second replica would fail to bind ports the
+// old one still holds.
+func (s *AppSpec) Swaps() bool {
+	return s.DeployStrategy != "restart" && s.Health != nil && len(s.Ports) == 0
 }

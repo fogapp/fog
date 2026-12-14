@@ -596,3 +596,21 @@ func TestManifestDeclaresIssues(t *testing.T) {
 		t.Errorf("contracts = %v, unknown %v", got, m.UnknownContracts())
 	}
 }
+
+func TestManifestDeclaresDocs(t *testing.T) {
+	var m RepoManifest
+	src := "docs:\n  contract: fog-docs/1\n  openapi: swagger/v1/openapi.yaml\n"
+	if err := yaml.Unmarshal([]byte(src), &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Contracts(); len(got) != 1 || got[0] != DocsContract || len(m.UnknownContracts()) != 0 {
+		t.Errorf("contracts = %v, unknown %v", got, m.UnknownContracts())
+	}
+	if m.Docs.ManualDir() != "manual" || m.Docs.OpenAPI != "swagger/v1/openapi.yaml" {
+		t.Errorf("docs = %+v, dir %q", m.Docs, m.Docs.ManualDir())
+	}
+	m.Docs.Dir = " docs/manual "
+	if m.Docs.ManualDir() != "docs/manual" {
+		t.Errorf("dir = %q", m.Docs.ManualDir())
+	}
+}

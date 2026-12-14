@@ -7,7 +7,7 @@
 //
 // Pages are 1-based in the URL and 0-based in code. Anything at its default
 // is left out, so an untouched table has a clean URL.
-import type { Filters, SortDirection, SortState } from "@/fog-ui/fog/table-engine"
+import type { Condition, ConditionOperator, Filters, SortDirection, SortState } from "@/fog-ui/fog/table-engine"
 
 export interface TableParams {
   sort: SortState | null
@@ -87,5 +87,49 @@ export function writeTableParams(params: URLSearchParams, state: Partial<TablePa
     if (state.page && state.page > 0) next.set(n.page, String(state.page + 1))
     else next.delete(n.page)
   }
+  return next
+}
+
+// ── Conditions in the URL ────────────────────────────────────────────────
+//
+// The filter bar's conditions, one name per condition:
+//
+//   ?c.amount=greater_than:50&c.kind=equals:Sale&c.note=blank:&match=any
+//
+// (prefixed like the rest: tx.c.amount=…). Read back with fresh ids.
+
+const OPERATOR_NAMES = new Set<ConditionOperator>(["equals", "not_equals", "contains", "greater_than", "less_than", "month", "gte", "lte", "blank", "present"])
+let readId = 1_000_000
+
+export interface ConditionParams {
+  conditions: Condition[]
+  /** All must hold (the default), or any one. */
+  matchAll: boolean
+}
+
+export function readConditions(params: URLSearchParams, options: { prefix?: string; fields?: readonly string[] } = {}): ConditionParams {
+  const prefix = `${options.prefix ?? ""}c.`
+  const conditions: Condition[] = []
+  for (const [name, raw] of params) {
+    if (!name.startsWith(prefix)) continue
+    const field = name.slice(prefix.length)
+    if (options.fields && !options.fields.includes(field)) continue
+    const at = raw.indexOf(":")
+    const operator = (at < 0 ? raw : raw.slice(0, at)) as ConditionOperator
+    if (!OPERATOR_NAMES.has(operator)) continue
+    conditions.push({ id: readId++, field, operator, value: at < 0 ? "" : raw.slice(at + 1) })
+  }
+  return { conditions, matchAll: params.get(`${options.prefix ?? ""}match`) !== "any" }
+}
+
+/** `params` with the conditions written over any there; other names are kept. */
+export function writeConditions(params: URLSearchParams, state: ConditionParams, options: { prefix?: string } = {}): URLSearchParams {
+  const prefix = `${options.prefix ?? ""}c.`
+  const match = `${options.prefix ?? ""}match`
+  const next = new URLSearchParams(params)
+  for (const name of [...next.keys()]) if (name.startsWith(prefix)) next.delete(name)
+  for (const c of state.conditions) next.append(`${prefix}${c.field}`, `${c.operator}:${c.value}`)
+  if (state.matchAll || state.conditions.length < 2) next.delete(match)
+  else next.set(match, "any")
   return next
 }

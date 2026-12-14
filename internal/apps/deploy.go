@@ -16,6 +16,7 @@ import (
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/execx"
 	"gitea.lan/matthew/fog/internal/glass"
+	"gitea.lan/matthew/fog/internal/manual"
 	"gitea.lan/matthew/fog/internal/store"
 )
 
@@ -331,8 +332,12 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 			return &CancelledError{By: by}
 		}
 		e.Store.FinishDeploy(deployID, "failed", lv.String()+"\nERROR: "+err.Error())
+		stands := "The app keeps running as it was before."
+		if app.CurrentRev == 0 {
+			stands = "It has never run, so there is nothing to open yet."
+		}
 		e.Store.CreateNotice(NoticeDeployFailed, app.Name, app.Name+"'s deploy failed",
-			"The app keeps running as it was before. Its page has the full log. The error was: "+err.Error())
+			stands+" Its page has the full log. The error was: "+err.Error())
 		e.notify("Deploy failed: "+app.Name, err.Error(), false)
 		return fmt.Errorf("deploy %s rev %d: %w", app.Name, rev.Rev, err)
 	}
@@ -427,6 +432,13 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 		if err := e.Builder.CheckDockerfile(app.Name, spec.Source.Dockerfile); err != nil {
 			fmt.Fprintln(lv, err.Error())
 			return fail(err)
+		}
+		// A commit the app isn't running is a real build, not the cache
+		// answering: the tray measures this deploy against others like it.
+		if commit != app.DeployedCommit {
+			if err := e.Store.MarkDeployNewVersion(deployID); err != nil {
+				e.Log.Warn("marking a deploy as a new version", "app", app.Name, "err", err)
+			}
 		}
 		lv.setStage("building image (commit " + commit[:12] + ")")
 		image, err = e.Builder.Build(ctx, app.Name, commit, spec.Source.Dockerfile, spec.Source.BuildArgs, lv)
@@ -524,6 +536,9 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 			e.Log.Error("deploy bookkeeping write failed", "app", app.Name, "write", what, "err", err)
 		}
 	}
+	// What the repo declared about integrations before this deploy, and
+	// what it declares now: nil for an app with no repo.
+	var declaredBefore, declaredNow *Declared
 	if spec.Source.Type == "git" {
 		// The image just deployed and the one before it, for a rollback;
 		// a git app's image runs to gigabytes, and five of each was most
@@ -540,11 +555,46 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 			fmt.Fprintf(lv, "WARNING: fog.yaml's integrations block was ignored: %v\n", derr)
 			e.Log.Warn("app declares unreadable integrations", "app", app.Name, "err", derr)
 		}
+		before, _ := e.Store.AppIntegrations(app.ID)
+		declaredBefore, declaredNow = ParseDeclared(before), declared
 		record("integrations", e.Store.SetAppIntegrations(app.ID, declared.JSON()))
 		// Its place in fog's own pages (fog-shell/1), as far as it is sound.
 		record("shell", e.Store.SetAppShell(app.ID, manifest.Shell.JSON()))
 		for _, problem := range manifest.Shell.Problems() {
 			fmt.Fprintf(lv, "WARNING: fog.yaml: %s; that part of the shell block was ignored\n", problem)
+		}
+		// Its manual (fog-docs/1), graded as it will be served: a problem
+		// is said here, where the author is looking, and the manual is
+		// served all the same.
+		if strings.TrimSpace(manifest.Docs.Contract) == build.DocsContract {
+			var m *manual.Manual
+			if fsys, err := e.Builder.ManualFS(app.Name, manifest.Docs); err != nil {
+				fmt.Fprintf(lv, "WARNING: fog.yaml declares a manual in %s, but there is no such directory in the repo\n", manifest.Docs.ManualDir())
+			} else {
+				read := manual.Read(fsys, true)
+				m = &read
+				for _, problem := range read.Problems {
+					fmt.Fprintf(lv, "WARNING: manual: %s\n", problem)
+				}
+			}
+			gi := manual.GradeInput{Manual: m}
+			if f := manifest.Docs.Errors; f != "" {
+				if raw, err := e.Builder.ReadRepoFile(app.Name, f, 4<<20); err != nil {
+					fmt.Fprintf(lv, "WARNING: fog.yaml names %s for its error codes, but there is no such file in the repo\n", f)
+					gi.ErrorsMissing = true
+				} else {
+					_, gi.ErrorProblems = manual.ReadErrors(raw, m)
+					for _, problem := range gi.ErrorProblems {
+						fmt.Fprintf(lv, "WARNING: manual: %s\n", problem)
+					}
+				}
+			}
+			if f := manifest.Docs.OpenAPI; f != "" {
+				raw, err := e.Builder.ReadRepoFile(app.Name, f, 4<<20)
+				gi.OpenAPI, gi.OpenAPIMissing = raw, err != nil
+			}
+			g := manual.Assess(gi)
+			fmt.Fprintf(lv, "manual: %s (fog-docs/1; fog docs-check says why)\n", g.Level)
 		}
 		// Identity-permanence facts + contract validation (Project J): what a
 		// host change costs, and any contract fog doesn't recognise. A declared
@@ -565,6 +615,7 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 		record("deployed commit", e.Store.SetAppDeployedCommit(app.ID, commit))
 		record("update state", e.setDeployedCommitUpdate(app.ID, commit, pin != ""))
 	}
+	e.syncSignals(ctx, app, spec, declaredBefore, declaredNow, lv)
 	// The version that just went live, for the Updates tab's history and the
 	// rollbacks it offers. A git app is its commit; an image app is the
 	// digest the tag resolved to — read now, while the tag still points at
@@ -644,6 +695,19 @@ func renderEnvTemplates(env map[string]string, commit, fqdn string, lv io.Writer
 			continue
 		}
 		env[k] = strings.ReplaceAll(v, "{{fqdn}}", fqdn)
+	}
+}
+
+// syncSignals has the providers app is connected to told which signals it
+// sends them, as its wants declare them now
+// (docs/integrations-contract.md). The deploy has already succeeded: a
+// provider that could not be told is a warning in its log and nothing more.
+func (e *Engine) syncSignals(ctx context.Context, app *store.App, spec *AppSpec, was, now *Declared, lv io.Writer) {
+	if e.SyncSignals == nil {
+		return
+	}
+	for _, line := range e.SyncSignals(ctx, app, spec, was, now) {
+		fmt.Fprintf(lv, "WARNING: %s\n", line)
 	}
 }
 
@@ -782,6 +846,12 @@ func (e *Engine) finishEnv(ctx context.Context, app *store.App, spec *AppSpec, e
 			env[envVar] = fields[field]
 		}
 		log.Write([]byte("postgres provisioned\n"))
+		// The first app to need it is what starts fog's Postgres, after the
+		// app's network was prepared: put it there now, or the app's release
+		// command looks for a database that isn't on its network.
+		if err := e.joinHubs(ctx, app.Name, spec); err != nil {
+			return fmt.Errorf("putting Postgres on the app's network: %w", err)
+		}
 	}
 
 	// Template vars in env values.

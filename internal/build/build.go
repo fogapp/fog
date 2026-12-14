@@ -479,6 +479,32 @@ type RepoManifest struct {
 	// (docs/shell-contract.md): an entry, a count on it, an action on a
 	// person. Recorded as JSON at each deploy.
 	Shell ShellManifest `yaml:"shell"`
+	// Docs declares the app's manual (docs/docs-contract.md): the directory
+	// it is written in, and the API document and error codes beside it.
+	Docs DocsManifest `yaml:"docs"`
+}
+
+// DocsManifest is fog.yaml's docs block.
+type DocsManifest struct {
+	Contract string `yaml:"contract" json:"contract"` // "fog-docs/1"
+	// Dir is the manual's directory, relative to the repository root;
+	// empty means "manual".
+	Dir string `yaml:"dir" json:"dir,omitempty"`
+	// OpenAPI is an OpenAPI 3 document in the repository.
+	OpenAPI string `yaml:"openapi" json:"openapi,omitempty"`
+	// Errors is the app's error codes, a YAML file in the repository.
+	Errors string `yaml:"errors" json:"errors,omitempty"`
+}
+
+// DocsContract is what an app declares to have a manual.
+const DocsContract = "fog-docs/1"
+
+// ManualDir is the manual's directory, "manual" when the block leaves it out.
+func (d DocsManifest) ManualDir() string {
+	if dir := strings.TrimSpace(d.Dir); dir != "" {
+		return dir
+	}
+	return "manual"
 }
 
 // ExtensionsManifest is fog.yaml's extensions block.
@@ -521,6 +547,7 @@ var KnownContracts = map[string]bool{
 	IssuesContract:     true,
 	ExtensionsContract: true,
 	ShellContract:      true,
+	DocsContract:       true,
 	signin.Contract:    true,
 }
 
@@ -560,6 +587,9 @@ func (m RepoManifest) Contracts() []string {
 		out = append(out, c)
 	}
 	if c := strings.TrimSpace(m.Shell.Contract); c != "" {
+		out = append(out, c)
+	}
+	if c := strings.TrimSpace(m.Docs.Contract); c != "" {
 		out = append(out, c)
 	}
 	return out

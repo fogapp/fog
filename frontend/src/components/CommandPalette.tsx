@@ -21,6 +21,7 @@ import { SETTINGS_AREAS, type SettingsTo } from "../lib/settings";
 import { appsKey, useApps } from "../lib/useApps";
 import { filesKey } from "../lib/useFiles";
 import { displayName } from "../lib/displayName";
+import { filedUnder, useArrangement } from "../lib/arrangement";
 
 interface Item {
   id: string;
@@ -79,6 +80,7 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
     placeholderData: (prev) => prev,
     staleTime: 10_000,
   });
+  const arrangement = useArrangement();
   const current = appNameFromPath(location.pathname);
   const currentStatus = apps.data?.find((a) => a.name === current);
 
@@ -145,7 +147,14 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
   const items = useMemo((): Item[] => {
     const out: Item[] = [];
     for (const a of apps.data ?? []) {
-      out.push({ id: `app:${a.name}`, label: a.name, group: "Apps", to: paths.app(a.name), dot: <StateDot app={a} /> });
+      // Every app, whether or not the sidebar lists it: a dependency and
+      // an app the person took out are found here, by name or by where
+      // they are filed.
+      out.push({
+        id: `app:${a.name}`, label: a.name, group: "Apps", to: paths.app(a.name), dot: <StateDot app={a} />,
+        hint: filedUnder(a, arrangement) || undefined,
+        terms: [a.folder, filedUnder(a, arrangement), ...(a.dependencyOf ?? [])].filter(Boolean).join(" ").toLowerCase() || undefined,
+      });
     }
     if (current) {
       for (const s of APP_SECTIONS) {
@@ -189,7 +198,7 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
       }
     }
     return out;
-  }, [apps.data, current, currentStatus, basic, act, backup]);
+  }, [apps.data, arrangement, current, currentStatus, basic, act, backup]);
 
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();

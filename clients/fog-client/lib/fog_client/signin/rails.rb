@@ -38,6 +38,14 @@
 #                                               app's own signed-in session, for
 #                                               apps without passwords
 #   apply_role!(account, role)               -> void
+#   refresh_profile!(account, identity)      -> void      optional: called at
+#                                               every sign-in, after link! and
+#                                               apply_role!, to keep the
+#                                               account's name and picture
+#                                               (identity.name,
+#                                               identity.picture) fog's. A
+#                                               raise is reported and the
+#                                               sign-in carries on
 #   visit!(identity)                         -> account   optional: a visitor's
 #                                               account; without it the
 #                                               app hosts no visitors. Raise
@@ -121,6 +129,18 @@ module FogClient
           method = ::T::Utils.signature_for_method(method)&.method || method
         end
         method.parameters.any? { |kind, name| name == :expires_at || kind == :keyrest }
+      end
+
+      # Hands the adapter the name and picture fog states at this sign-in,
+      # when it keeps them. Best-effort: a profile that fails to save never
+      # costs the person their sign-in, so the error is returned to report.
+      def self.refresh_profile(adapter, account, identity)
+        return nil unless adapter.respond_to?(:refresh_profile!)
+
+        adapter.refresh_profile!(account, identity)
+        nil
+      rescue StandardError => e
+        e
       end
 
       # The link step takes passwords: limit it like the app's own sign-in.
@@ -227,6 +247,7 @@ module FogClient
 
         adapter.link!(account, identity)
         adapter.apply_role!(account, identity.role) if identity.role
+        refresh_profile(adapter, account, identity)
         code = start_session(adapter, account, identity)
         clear_link_cookie
         render json: { handoff: code, return_to: pending["return_to"] }
@@ -274,8 +295,17 @@ module FogClient
 
       def finish_sign_in(adapter, account, identity, return_to)
         adapter.apply_role!(account, identity.role) if identity.role
+        refresh_profile(adapter, account, identity)
         code = start_session(adapter, account, identity)
         redirect_to "/auth/complete##{URI.encode_www_form('handoff' => code, 'return_to' => return_to)}"
+      end
+
+      def refresh_profile(adapter, account, identity)
+        error = FogClient::Signin::Rails.refresh_profile(adapter, account, identity)
+        return unless error
+
+        ::Rails.logger.warn("fog sign-in: refresh_profile! failed: #{error.class}: #{error.message}")
+        report(error)
       end
 
       def signin_config = FogClient::Signin.config

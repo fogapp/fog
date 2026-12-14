@@ -29,7 +29,7 @@ signin:
   scim: /scim/v2                    # optional: accept provisioning
   roles: [admin, member, viewer]    # the app's vocabulary, most privileged first
   default: {operator: admin, member: member}   # fog role -> app role
-  acr: phr                          # optional: require a passkey
+  acr: phr                          # optional: ask for a passkey (below)
   email: true                       # optional: register for the email scope
   par: false                        # optional: allow a front-channel request
   device: true                      # optional: device sign-in
@@ -106,12 +106,13 @@ Public: `/.well-known/openid-configuration`, `/oauth2/jwks`. Client-authenticate
 | Access token | Opaque, digest at rest, 10 minutes, good only at userinfo, which re-asks the policy as the token endpoint does |
 | Limits | Authorize: 120 a minute per signed-in person, else per address. Userinfo: 120 a minute per address |
 | Scopes | `openid` required; unknown or unregistered is `invalid_scope` |
-| `prompt` | `none`, `login`; anything else is refused |
+| `prompt` | `none`, `login`, `select_account`; anything else is refused |
 | `max_age`, `acr_values`, `login_hint` | Supported; unknown `acr_values` are ignored |
 | Revocation | Access tokens; `200` whether or not the token existed |
 | Refused | Repeated parameters, implicit, hybrid, password and client-credentials grants, public clients, dynamic registration, request objects, front-channel logout. No refresh tokens |
 
-Nobody signed in goes to `/login` (`prompt=none`: `login_required`); a policy
+Nobody signed in goes to `/login` (`prompt=none`: `login_required`); someone
+signed in, on an interactive request, to [`/continue`](#continue-as); a policy
 refusal to fog's refusal page (`access_denied`); a need for a passkey or fresher
 proof to `/confirm` (`interaction_required`). An interactive request is held
 server-side with a server-set `Began`: `prompt=login` is met only by a proof made
@@ -139,7 +140,7 @@ so an app that hasn't seen the person since still ends their sessions.
 | Scope | Claims |
 |---|---|
 | `openid` | `sub`, `sid`, `auth_time`, `acr`, `amr`; `fog_home` (the home instance), `fog_session_exp` and, after a renewal, `fog_previous_sub` in the ID token; `fog_visitor: true` and `fog_home` for a visitor, in userinfo too |
-| `profile` | `preferred_username`, `name` |
+| `profile` | `preferred_username`, `name`, `picture` (when the person set one; never a visitor's) |
 | `email` | `email`, `email_verified`, only when the person has an address |
 | `roles` | `roles`: the role in this app, a one-element array |
 
@@ -157,10 +158,66 @@ with the user verified, `["pop"]` for an unverified passkey, `[]` for joining
 by invite without a password. `acr` is `urn:fog:acr:phr` for
 `pop` with `user`, otherwise `urn:fog:acr:pwd`.
 
+### Asking for a passkey
+
 `acr: phr`, or asking for it in `acr_values`, sends a lesser session to
-`/confirm?with=passkey`. `/confirm` calls `/api/people/reauth/password` or
+`/confirm?with=passkey`. Not for someone who has never made a passkey: fog lets
+them in on their password, and the `acr` claim says so (`urn:fog:acr:pwd`). An
+app that can't have that refuses the claim itself.
+
+Refusing them would protect nothing. Whoever has the password of a person
+without a passkey could sign in to fog with it and make one. From the first
+passkey on, the password alone no longer opens these apps. Fog offers to make
+one after a password sign-in, and on the "Continue as" page. A visitor still
+needs one: their own fog says how they signed in, not whether they could do
+better.
+
+ `/confirm` calls `/api/people/reauth/password` or
 `/api/people/reauth/passkey/{begin,finish}`; the proof replaces `amr` and
 `auth_time` on the same session, so the `sid` apps hold stays good.
+
+## Profile
+
+A person sets their own name and picture once, on fog's **Your profile** page
+(`/profile`, from the avatar menu), and every app shows them.
+`PATCH /api/people/me {displayName}` renames (blank is the handle);
+`PUT /api/people/me/avatar` takes the picture as the body (PNG, JPEG, GIF or
+WebP, at most 4 MB) and `DELETE` removes it. The page frames a photo, or draws
+initials on a colour, in the browser; fog decodes whatever arrives, crops the
+centre square, scales it to 256 px and re-encodes it as PNG, so what is served
+is pixels fog drew: no metadata, no SVG.
+
+The picture is served at `https://fog.<domain>/avatar/<key>?v=<version>`:
+public by that address (an app's page draws it with a plain `<img>`), never
+listable, `Cross-Origin-Resource-Policy: same-site`, cacheable for five
+minutes with an `ETag`. The key is random, made the first time a picture is
+set and kept for the person's lifetime, so the address an app stored shows a
+new picture within minutes, with no new sign-in; `v` moves only caches. A
+removed picture, or a suspended person's, answers 404, and an app falls back
+to initials. Apps learn the address from the `picture` claim, from
+`/app/v1/people` (`avatar`), and over SCIM (`photos`, `type: photo`); a
+rename reaches them the same three ways. A peer learns neither.
+
+An app stores `picture` on the account at each sign-in and draws it where it
+shows the person (fog-ui's `SidebarDock` takes it as `user.image`). Its
+`img-src` must allow `https://fog.<domain>`.
+
+### Continue as
+
+An interactive authorize from a browser already signed in to fog stops at
+`/continue`: "Sign in to Stream", the person's picture, name and handle,
+**Continue as Kim**, and **Use a different account**. The request is held
+server-side as for `/login`. Continue is `POST /api/signin/continue
+{clientId, requestUri}`, from fog's own page only (a sibling app's page shares
+fog's site and would otherwise press it), and marks the held request with
+this browser's session; authorize then issues the code for that session and
+no other. Signing in or confirming after the request began is choosing too,
+so `/login` and `/confirm` never lead to a second question. `prompt=none` is
+never stopped, and `select_account` asks what fog asks anyway.
+
+Using a different account signs this browser out of fog — one fog session per
+browser — and so out of the apps it signed in to, which the page says before
+it is pressed; the held request carries on after the next sign-in.
 
 ## Policy
 
@@ -453,7 +510,7 @@ latest with the hourly prune.
 A person is one `people` row, and one fog session is what authorize reads.
 Apps that declare the contract read `GET
 /app/v1/people` and `/app/v1/people/{address}` with `FOG_API_TOKEN`: `{address,
-handle, displayName, home: {instance, name, ours}, status, email?, pages,
+handle, displayName, home: {instance, name, ours}, status, email?, avatar?, pages,
 actions}`.
 
 Guests and bots are left out; suspended people stay, marked. `email` needs the
@@ -516,6 +573,28 @@ or starts fresh, in the same browser, by `__Host-fog_link`); `:provision`.
 `rails.rb`'s header lists what every adopter must do; other relying parties are
 held to `clients/fog-client/test/vectors/signin.json`.
 
+### Return address
+
+A link into an app lands where it pointed, however many sign-ins stand in
+the way. Every app keeps the page the person asked for as `?return_to=` on its
+`/login` (a path on its own host; the home page carries nothing), and every way
+it sends someone to `/login` keeps it:
+
+- the route guard that finds no session;
+- the 401 handler that finds a session has run out (a full load of `/login`);
+- "Sign in with fog", which passes it to `/auth/oidc/start?return_to=` (sealed in
+  the flow's `state`, back at `/auth/complete#…&return_to=` or from
+  `/auth/oidc/link`);
+- the app's own password or passkey form, which goes there once signed in.
+
+fog-ui's `fog-return-to` is the one browser-side copy: `loginPath()`,
+`readReturnTo()`, `fogSigninUrl()`, `safeReturnPath()` and `bounceToLogin()` for
+the 401 handler. It never returns to a sign-in page, and turns anything that
+could leave the host into `/`, as `safe_return_to` does on the server. fog's own
+pages do the same with `next`: a signed-out link into fog, the gate
+(`/gate/authorize?next=`) and `/oauth2/authorize` all come back to `/login?next=`,
+and the gate's `next` returns to its host.
+
 ## What the operator sees
 
 - **App › Sign-in.** *How people sign in*; *Who can sign in*, with a role per
@@ -525,11 +604,13 @@ held to `clients/fog-client/test/vectors/signin.json`.
   while a secret waits for the deploy) and *Revoke now…*.
 - **Settings › People.** *Add email…* (shown unverified), *Sessions*, and
   *Signing keys* with *Rotate now…*.
+- **Your profile.** Name and picture, for every app (see [Profile](#profile)).
 - **Settings › Your sign-in.** A person's passwords and passkeys, and *Recent
   changes*: sign-ins, passwords, passkeys and sessions, newest first. Adding a
   passkey or a first password, or removing either, takes a browser's own session
   proven within 10 minutes (a sign-in, joining, or `/confirm`, which the page
-  sends the person through: `409 reauth_required`). A session not presented
+  sends the person through: `409 reauth_required`). First-run setup has one
+  exception, for the operator's first passkey ([setup.md](setup.md#the-passkey)). A session not presented
   as fog's cookie can't change credentials at all; changing a password takes the current one. The same holds for the
   operator acting on someone else: *Set password* and *Reset identity* under
   Settings › People take the operator's own browser session, freshly proven.
@@ -736,5 +817,6 @@ Known gaps:
 - Moving house: a new domain changes `iss`, and nothing re-keys identities.
 - One-click Inbox approval of access requests.
 - Signing with anything but ES256; guests signing in; public clients, DPoP,
-  refresh tokens; pictures in claims; a people-changed event; a break-glass link
+  refresh tokens; a people-changed event (an app sees a new name at the next
+  sign-in or SCIM pass; a new picture at its stored address); a break-glass link
   in fog-client.

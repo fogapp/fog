@@ -206,6 +206,9 @@ const (
 	TrailerCase   = "Fog-Case"
 	TrailerError  = "Fixes-Error"
 	TrailerMod    = "Fog-Mod"
+	// TrailerPatch names the patch on Patch (the public registry) this
+	// commit was installed from, or was published as.
+	TrailerPatch = "Patch-Id"
 )
 
 // Patch is one commit of the stack.
@@ -221,6 +224,8 @@ type Patch struct {
 	Case   string `json:"case,omitempty"`
 	Error  string `json:"fixesError,omitempty"`
 	Mod    string `json:"mod,omitempty"`
+	// PatchID is the patch on Patch this one came from or was published as.
+	PatchID string `json:"patchId,omitempty"`
 	// Extension says the patch only adds to the app's declared extension
 	// directory, so no upstream release can conflict with it (set by the
 	// Maintenance drift, which knows the app's manifest).
@@ -254,7 +259,8 @@ func patchesIn(ctx context.Context, repo, from, to string) ([]Patch, error) {
 		"%(trailers:key=" + TrailerStatus + ",valueonly,separator=%x20)",
 		"%(trailers:key=" + TrailerCase + ",valueonly,separator=%x20)",
 		"%(trailers:key=" + TrailerError + ",valueonly,separator=%x20)",
-		"%(trailers:key=" + TrailerMod + ",valueonly,separator=%x20)"}, "%x1f") + "%x1e"
+		"%(trailers:key=" + TrailerMod + ",valueonly,separator=%x20)",
+		"%(trailers:key=" + TrailerPatch + ",valueonly,separator=%x20)"}, "%x1f") + "%x1e"
 	out, err := gitRaw(ctx, repo, nil, "log", "--reverse", "--no-merges", "--format="+format, from+".."+to, "--")
 	if err != nil {
 		return nil, err
@@ -262,11 +268,11 @@ func patchesIn(ctx context.Context, repo, from, to string) ([]Patch, error) {
 	patches := []Patch{}
 	for _, rec := range strings.Split(out, recordSep) {
 		f := strings.Split(strings.TrimLeft(rec, "\n"), fieldSep)
-		if len(f) < 8 {
+		if len(f) < 9 {
 			continue
 		}
 		p := Patch{SHA: f[0], Subject: f[1], Author: f[2], Date: f[3],
-			Case: strings.TrimSpace(f[5]), Error: strings.TrimSpace(f[6]), Mod: strings.TrimSpace(f[7])}
+			Case: strings.TrimSpace(f[5]), Error: strings.TrimSpace(f[6]), Mod: strings.TrimSpace(f[7]), PatchID: strings.TrimSpace(f[8])}
 		p.Status, p.Detail = splitStatus(strings.TrimSpace(f[4]))
 		patches = append(patches, p)
 	}
@@ -1016,7 +1022,30 @@ func (r *Repo) Files(ctx context.Context, sha string) []string {
 }
 
 // FogTrailers are the trailers that mean something only on this box.
-var FogTrailers = []string{TrailerStatus, TrailerCase, TrailerError, TrailerMod}
+var FogTrailers = []string{TrailerStatus, TrailerCase, TrailerError, TrailerMod, TrailerPatch}
+
+// patchIDRE is what a Patch id looks like, so nothing else lands in a trailer.
+var patchIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`)
+
+// SetPatchID records the patch on Patch a local patch came from or was
+// published as. Caller holds the app's lock.
+func (r *Repo) SetPatchID(ctx context.Context, sha, id string) error {
+	if !patchIDRE.MatchString(id) {
+		return fmt.Errorf("%q is not a Patch id", id)
+	}
+	return r.rewrite(ctx, sha, func(p *step) { p.trailers = map[string]string{TrailerPatch: id} })
+}
+
+// Diff is the change between two commits as a plain unified diff (no
+// commit message), the form Patch takes a reference diff in.
+func (r *Repo) Diff(ctx context.Context, from, to string) (string, error) {
+	for _, sha := range []string{from, to} {
+		if err := validSHA(sha); err != nil {
+			return "", err
+		}
+	}
+	return gitRaw(ctx, r.path, nil, "diff", "--no-color", "--no-ext-diff", "--full-index", from, to, "--")
+}
 
 // Isolate replays one patch alone onto onto (upstream's head), without
 // fog's own trailers: the commit as upstream would take it. It changes no

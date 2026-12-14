@@ -17,6 +17,7 @@ import (
 	"gitea.lan/matthew/fog/internal/appevents"
 	"gitea.lan/matthew/fog/internal/connectivity"
 	"gitea.lan/matthew/fog/internal/homedns"
+	"gitea.lan/matthew/fog/internal/pgwatch"
 	"gitea.lan/matthew/fog/internal/push"
 
 	"gitea.lan/matthew/fog/internal/apps"
@@ -85,6 +86,8 @@ type daemon struct {
 	// conn is the one judge of whether the Internet can be reached
 	// (internal/connectivity); everything that needs it asks here.
 	conn *connectivity.Monitor
+	// pgw keeps the record of when the shared Postgres was unreachable.
+	pgw *pgwatch.Watcher
 
 	// Networking.
 	tun    *tunnel.Manager
@@ -143,6 +146,9 @@ func command(args []string, stdout, stderr io.Writer) (code int, done bool) {
 		// fogd itself, run in the host's mount namespace to pin one bind
 		// source (internal/apps/pin.go).
 		return apps.PinMain(args[1:]), true
+	case "token":
+		// Mint an admin token on the box itself (token.go).
+		return tokenMain(args[1:], stdout, stderr), true
 	case "--version", "-version", "-v", "version":
 		fmt.Fprintln(stdout, "fogd", config.Version)
 		return 0, true
@@ -157,6 +163,10 @@ func command(args []string, stdout, stderr io.Writer) (code int, done bool) {
 const usage = `usage:
   fogd              run the server (systemd starts it as fogd.service)
   fogd --version    print the version and exit
+  fogd token create --name NAME [--scope read|write]
+                    mint an admin token for /admin/v1 and print it, once
+  fogd token list   list the admin tokens
+  fogd token revoke NAME
 `
 
 // run is fogd from boot to exit; it returns the process exit code. Its own

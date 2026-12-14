@@ -11,7 +11,9 @@ import (
 	"github.com/coder/websocket"
 	"github.com/creack/pty"
 
+	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/dockerx"
+	"gitea.lan/matthew/fog/internal/pg"
 )
 
 // handleAppExec bridges a websocket to `docker exec -it` through a local pty.
@@ -47,9 +49,77 @@ func (s *Server) handleAppExec(w http.ResponseWriter, r *http.Request) {
 	// The shell command line is passed to sh -c inside the container so
 	// operators can type "bundle exec rails console" naturally.
 	ex := exec.Command("docker", "exec", "-it", target, "sh", "-c", cmd)
+	serveTTY(r.Context(), conn, ex, func() { s.audit(r, "app.exec", name, map[string]any{"cmd": cmd}) })
+}
+
+// handleAppPsql opens psql on one of the app's managed databases, signed in
+// as the app's own role (pg.Console), over the same websocket protocol as
+// handleAppExec. ?db= picks a database the app declares; empty is its
+// first. Anything that keeps the session from starting is written into the
+// terminal, where the operator is looking, rather than answered as an HTTP
+// status the page would only show as "[session ended]".
+func (s *Server) handleAppPsql(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	app, err := s.store.AppByName(name)
+	if err != nil {
+		notFound(w, "app not found")
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{})
+	if err != nil {
+		return
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	fail := func(msg string) {
+		conn.Write(r.Context(), websocket.MessageBinary, []byte("\x1b[31m"+msg+"\x1b[0m\r\n"))
+	}
+
+	_, spec, err := apps.SpecAt(s.store, app.ID, 0)
+	if err != nil {
+		fail("Couldn't read the app's spec: " + err.Error())
+		return
+	}
+	if spec.Needs == nil || spec.Needs.Postgres == nil {
+		fail("This app has no database managed by fog.")
+		return
+	}
+	if s.engine == nil || s.engine.PG == nil {
+		fail("Fog's database cluster isn't available.")
+		return
+	}
+	if s.pgUpgrader != nil && s.pgUpgrader.Status().Running {
+		fail("The database cluster is being upgraded; try again when the upgrade is done.")
+		return
+	}
+	if !containerRunning(r.Context(), pg.ContainerName) {
+		fail("Fog's database cluster isn't running.")
+		return
+	}
+	db := r.URL.Query().Get("db")
+	ex, err := s.engine.PG.Console(app.Name, app.ID, spec.Needs.Postgres.Databases, db)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if db == "" {
+		db = spec.Needs.Postgres.Databases[0]
+	}
+	serveTTY(r.Context(), conn, ex, func() { s.audit(r, "app.psql", name, map[string]any{"db": db}) })
+}
+
+// containerRunning says whether the named container exists and is running.
+func containerRunning(ctx context.Context, name string) bool {
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", name).Output()
+	return err == nil && string(out) == "true\n"
+}
+
+// serveTTY runs ex on a local pty and bridges it to conn until either side
+// ends or four hours pass. audit is called once the process has started.
+func serveTTY(reqCtx context.Context, conn *websocket.Conn, ex *exec.Cmd, audit func()) {
 	tty, err := pty.Start(ex)
 	if err != nil {
-		conn.Write(r.Context(), websocket.MessageBinary, []byte("failed to start: "+err.Error()+"\r\n"))
+		conn.Write(reqCtx, websocket.MessageBinary, []byte("failed to start: "+err.Error()+"\r\n"))
 		return
 	}
 	defer func() {
@@ -59,9 +129,9 @@ func (s *Server) handleAppExec(w http.ResponseWriter, r *http.Request) {
 		}
 		ex.Wait()
 	}()
-	s.audit(r, "app.exec", name, map[string]any{"cmd": cmd})
+	audit()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Hour)
+	ctx, cancel := context.WithTimeout(reqCtx, 4*time.Hour)
 	defer cancel()
 
 	// pty -> ws

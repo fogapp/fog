@@ -17,7 +17,7 @@ export const SETTINGS_AREAS = [
       { id: "updates", label: "Updates", blurb: "Fog's own releases, and newer versions of every app.", terms: "self-update release upgrade apps" },
       { id: "docker", label: "Docker", blurb: "The engine every app runs in.", terms: "containers images engine" },
       { id: "power", label: "Power", blurb: "Reboot or shut down the machine.", terms: "reboot shutdown restart" },
-      { id: "maintenance", label: "Maintenance", blurb: "An AI mechanic that investigates errors and proposes fixes for your approval.", terms: "mechanic anthropic claude api key glass investigate patches ai" },
+      { id: "maintenance", label: "Maintenance", blurb: "An AI mechanic that investigates errors and proposes fixes for your approval.", terms: "mechanic anthropic claude api key glass investigate patches ai patch registry publish recipes" },
       { id: "activity", label: "Activity log", blurb: "Who did what on this server, and when.", terms: "audit log history" },
     ],
   },
@@ -53,6 +53,7 @@ export const SETTINGS_AREAS = [
       { id: "signin", label: "Your sign-in", blurb: "The passkeys and sessions that sign you in.", terms: "passkey password sessions security" },
       { id: "ssh", label: "SSH", blurb: "Keys that can log in to the machine itself.", terms: "ssh keys root shell" },
       { id: "ai", label: "AI assistants", blurb: "Let an assistant like Claude Code look after this server.", terms: "mcp claude tokens ai" },
+      { id: "tokens", label: "Command line", blurb: "Run this server from a terminal or a repository, without this UI.", terms: "cli api admin tokens headless terraform gitops apply automation" },
     ],
   },
   {
@@ -60,6 +61,7 @@ export const SETTINGS_AREAS = [
     label: "Preferences",
     pages: [
       { id: "appearance", label: "Appearance", blurb: "How fog looks, and how much of it the household sees.", terms: "theme dark light palette basic advanced interface mode" },
+      { id: "sidebar", label: "Sidebar", blurb: "What is in your sidebar, in what order, and the folders your apps are in.", terms: "folders infrastructure dependencies hide hidden show home organize arrange rearrange order reorder drag sections group app list navigation menu" },
       { id: "notifications", label: "Notifications", blurb: "How fog reaches your phone when something needs you.", terms: "ntfy push alerts" },
     ],
   },

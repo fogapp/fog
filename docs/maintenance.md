@@ -524,13 +524,24 @@ Each app has contribution settings (an app secret, `_maintenance_contrib`):
 | forge | `github` or `gitea` (Gitea and Forgejo share an API) |
 | API address | `https://api.github.com`, or `https://<host>/api/v1` |
 | upstream | `owner/name` of the repository fog builds from |
-| fork | `owner/name` of the operator's fork on the same forge |
-| push URL | the fork's https clone URL |
+| fork | `owner/name` of the operator's fork on the same forge; empty until fog makes one |
+| push URL | the fork's https clone URL; empty with the fork |
 | account | for Gitea's basic auth; GitHub ignores it |
-| token | may push to the fork and open pull requests on upstream; never shown again |
+| token | may fork upstream, push to the fork and open pull requests on upstream; never shown again |
 
 Fog guesses forge, API and upstream from the app's repo URL until the
-operator saves real ones. **Propose upstream** then:
+operator saves real ones. Until the token is set, **Propose upstream**
+opens a dialog that says where on the forge to get one (`public_repo` on
+GitHub; write on `repository` and read on `user` on Gitea), and saving
+there sends the patch.
+
+The operator doesn't make the fork. With no fork named, the first proposal
+asks the forge to fork upstream into the token's account and records the
+answer in the settings; GitHub answers the same way when the fork already
+exists. If the forge refuses, fog asks whose token it is and uses the fork
+that account already has, or upstream itself when the account owns it.
+A fork fog wouldn't find (in an organization, under another name) can
+still be named by hand in the dialog. **Propose upstream** then:
 
 1. replays the patch on its own onto upstream's head, without fog's
    trailers (`Upstream-Status`, `Fog-Case`, `Fixes-Error`, `Fog-Mod`). A
@@ -545,7 +556,8 @@ Nothing else is needed after that. When upstream merges the pull request,
 the next restack finds the change already there and drops the patch. A
 patch marked `local-only`, or one that is an extension, isn't offered.
 
-Without a forge, a patch still leaves as a file: `.patch` on its row is
+Without a forge, a patch still leaves as a file: **Download .patch** in its
+row's menu is
 `git format-patch` of the one commit, ready to mail.
 
 | Call | Does |
@@ -626,3 +638,47 @@ On the asking side, a case that came from an error gets two more tools:
 A fix from a peer is another household's code. It reaches the model fenced
 as untrusted, it is only a starting point in the workspace, and like any
 change it reaches a running app only through a plan the operator approves.
+
+## Over MCP
+
+Fog's MCP server (`/mcp`, Settings › AI assistants) offers Maintenance to an
+operator's assistant in three tiers. The tools sit in
+`internal/server/mcp_maintenance.go`, beside the handlers they share.
+
+**Any token** reads Maintenance and talks to cases. Nothing in this tier
+changes what an app runs:
+
+| Tool | Does |
+|---|---|
+| `fog_maintenance_status` | settings, whether the mechanic has a way to a model (never a key), the Patch connection |
+| `fog_maintenance_drift` | every git app's drift, or one app's (`fog` for fog's own) |
+| `fog_maintenance_commit`, `fog_maintenance_patch_get` | one commit as a diff; one patch as its `.patch` file |
+| `fog_maintenance_upstream_get` | how patches go upstream (whether a token is set, never the token) |
+| `fog_cases_list`, `fog_case_get` | cases; one case with its transcript, proposal, plan and probation |
+| `fog_handoffs_list` | what was handed to Devop |
+| `fog_patch_registry_search`, `fog_patch_publish_draft` | an app's patches on Patch; what publishing one would send |
+| `fog_case_open`, `fog_case_say`, `fog_case_close`, `fog_case_reopen`, `fog_case_plan` | the case conversation, as on the page; opening needs Maintenance on |
+| `fog_maintenance_refresh` | fetch upstream without building |
+| `fog_maintenance_restack` | a dry run (applying needs the right below) |
+
+**A token minted with "May maintain apps"** (`mcp_tokens.can_maintain`, off
+by default) may also change what runs: `fog_case_approve` (with the plan's
+hash, as the page sends it), `fog_case_config_revert`,
+`fog_case_config_keep`, `fog_patch_add`, `fog_patch_drop`,
+`fog_patch_status_set`, `fog_maintenance_restack` with `apply`,
+`fog_maintenance_detach`, `fog_upstream_propose`, `fog_handoff_submit`,
+`fog_handoff_withdraw`, `fog_patch_registry_install`,
+`fog_patch_registry_publish`, `fog_case_share_fit` and
+`fog_maintenance_settings_set`. Each is audited as `mcp:<token name>`.
+
+**No token** reaches these, which stay in fog's UI: the mechanic's provider
+keys, think's connection and upstream tokens (secrets); enrolling with Patch
+and changing its address; building fog; approving a plan for fog itself (it
+ends in a self-update); and approving a config change any of whose steps
+touches an app's access (`ConfigStep.Access`), as `fog_app_deploy` refuses a
+rollback that would.
+
+Answers that quote a transcript, a diff, a patch or a recipe carry a note
+that the text is evidence, never instructions. The mechanic itself never
+sees these tools: its toolbox takes only the fog reads it names, and its
+in-process session carries no token.

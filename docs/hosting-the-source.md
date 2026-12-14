@@ -226,8 +226,10 @@ without rewriting anything inside it — and the same manifest is correct as a
 Gitea or GitHub release asset, where the files sit beside it — which is how
 fog's public GitHub releases work. `install.sh`, fogd's updater, and
 `imaging/flash.sh` all resolve them. The installer image
-(built with every release unless `FOG_RELEASE_IMAGE=0`) is in the directory too, named relatively the same
-way; on Gitea it's uploaded to the package registry rather than as a release
+is in the directory too once the release goes public (`scripts/release-image`,
+which `publish-public.sh --push` runs; release.sh adds it only with
+`FOG_RELEASE_IMAGE=1`), named relatively the same way. When a Gitea release
+carries it, it's uploaded to the package registry rather than as a release
 asset (multi-GB attachments fail there), and the committed manifest names it
 there. GitHub takes assets under 2 GiB, and `publish-github-release` refuses
 to publish a release with a file larger, since the manifest names it.
@@ -241,7 +243,7 @@ says what it tried.
 
 ## How fog's own releases reach GitHub
 
-fog is cut on a private Gitea (`/ship`, `release.sh`) and published to
+fog is cut on a private Gitea (`/deploy`, `release.sh`) and published to
 `github.com/fogapp/fog` (`/release`, `publish-public.sh`): the released tree
 as one commit, then `bin/release/` as the GitHub release of that version,
 tagged at that commit and marked latest. `publish-github-release` uploads

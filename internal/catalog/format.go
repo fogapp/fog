@@ -8,6 +8,7 @@ package catalog
 //	catalog.yaml           Manifest
 //	apps/<id>/app.yaml     one Entry
 //	apps/<id>/<artwork>    the logo and screenshots its listing names
+//	packs.yaml             the Packs setup offers (packs.go), if any
 //
 // A catalog is read entry by entry: one that is malformed is left out and
 // reported as a Problem, and the rest of the catalog still loads. Only a
@@ -63,8 +64,15 @@ type Problem struct {
 // Catalog is one loaded catalog.
 type Catalog struct {
 	Manifest
-	Entries  []Entry
-	Problems []Problem
+	Entries []Entry
+	Packs   []Pack
+	// FirstSteps is what is left for a person to do once an app is running,
+	// by app id (packs.yaml).
+	FirstSteps map[string]string
+	// NeedsDomain are the apps nobody can sign in to without a domain
+	// (packs.yaml).
+	NeedsDomain []string
+	Problems    []Problem
 	// FS is the catalog's directory, which its artwork is served from.
 	FS fs.FS `json:"-"`
 }
@@ -122,6 +130,8 @@ func load(fsys fs.FS, name string, seed bool) (*Catalog, error) {
 		m.Title = name
 	}
 	c := &Catalog{Manifest: m, FS: fsys}
+	file, problems := loadPacks(fsys, name)
+	c.Packs, c.FirstSteps, c.NeedsDomain, c.Problems = file.Packs, file.FirstSteps, file.NeedsDomain, problems
 	dirs, err := fs.ReadDir(fsys, "apps")
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("apps: %w", err)
@@ -180,8 +190,8 @@ func loadEntry(fsys fs.FS, catalog, id string, seed bool) (Entry, error) {
 		return e, fmt.Errorf("app.yaml: %w", err)
 	}
 	// What fog fills in per host or per source is not the catalog's to say.
-	if e.Blocker != "" || e.Catalog != "" || e.Trusted || e.Certified {
-		return e, fmt.Errorf("app.yaml sets blocker, catalog, trusted or certified, which fog fills in itself")
+	if e.Blocker != "" || e.NeedsDomain || e.Catalog != "" || e.Trusted || e.Certified {
+		return e, fmt.Errorf("app.yaml sets blocker, needsDomain, catalog, trusted or certified, which fog fills in itself")
 	}
 	if e.ID != id {
 		return e, fmt.Errorf("id is %q but the folder is apps/%s", e.ID, id)
@@ -405,24 +415,34 @@ func Merge(cats []*Catalog) []Entry {
 	return out
 }
 
-// companionProblem is why a companion can't be offered, or "". It must be
-// an app some catalog has, whose every option fills itself.
+// companionProblem is why a companion can't be offered, or "".
 func companionProblem(byID map[string]Entry, c Companion) string {
-	target, ok := byID[c.ID]
+	if why := oneClickProblem(byID, c.ID); why != "" {
+		return "companion " + why
+	}
+	return ""
+}
+
+// oneClickProblem is why an app can't be installed without asking anything,
+// or "". It must be an app some catalog has, whose every option fills
+// itself or, being advanced and not required, may stay blank.
+func oneClickProblem(byID map[string]Entry, id string) string {
+	target, ok := byID[id]
 	if !ok {
-		return fmt.Sprintf("companion %q is in no catalog this fog reads", c.ID)
+		return fmt.Sprintf("%q is in no catalog this fog reads", id)
 	}
 	for _, o := range target.Options {
 		if strings.HasPrefix(o.Target, "volume:") {
 			// The spec's placement is the default; a companion's folder
 			// must have one so nothing is asked.
 			if !slices.ContainsFunc(target.Spec.AllVolumes(), func(v apps.Volume) bool { return v.Name == o.Target[7:] && !v.Managed() }) {
-				return fmt.Sprintf("companion %q asks where its %s folder goes, so it can't install with one click", c.ID, o.Key)
+				return fmt.Sprintf("%q asks where its %s folder goes, so it can't install with one click", id, o.Key)
 			}
 			continue
 		}
-		if o.Default == "" && o.Generate == "" && o.Key != "tz" && o.Target != "repo" {
-			return fmt.Sprintf("companion %q needs an answer for %s, so it can't install with one click", c.ID, o.Key)
+		blank := o.Advanced && !o.Required
+		if o.Default == "" && o.Generate == "" && !blank && o.Key != "tz" && o.Target != "repo" {
+			return fmt.Sprintf("%q needs an answer for %s, so it can't install with one click", id, o.Key)
 		}
 	}
 	return ""

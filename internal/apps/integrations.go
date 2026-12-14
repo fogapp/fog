@@ -110,7 +110,8 @@ func EffectiveConnection(spec *AppSpec, d *Declared) *Connection {
 }
 
 // EffectiveWants is the spec's wants plus the ones the repo declares; the
-// spec's win for the same offer or app.
+// spec's win for the same offer or app. A want is taken whole, so its
+// signals travel with whichever wins.
 func EffectiveWants(spec *AppSpec, d *Declared) []Want {
 	out := append([]Want{}, spec.Wants...)
 	if d == nil {

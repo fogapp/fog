@@ -55,7 +55,7 @@ check "dhcp: network-config" \
 ethernets:
   eth0:
     match:
-      macaddress: "BC:24:11:AA:BB:CC"
+      macaddress: "bc:24:11:aa:bb:cc"
     set-name: eth0
     dhcp4: true' "$(cat "$tmp/dhcp/seed/network-config")"
 check "dhcp: install.sh carried byte for byte" \
@@ -77,7 +77,7 @@ check "static: network-config" \
 ethernets:
   eth0:
     match:
-      macaddress: "BC:24:11:AA:BB:CC"
+      macaddress: "bc:24:11:aa:bb:cc"
     set-name: eth0
     accept-ra: true
     addresses:
@@ -97,7 +97,7 @@ check "v6: network-config" \
 ethernets:
   eth0:
     match:
-      macaddress: "BC:24:11:AA:BB:CC"
+      macaddress: "bc:24:11:aa:bb:cc"
     set-name: eth0
     dhcp4: true
     addresses:

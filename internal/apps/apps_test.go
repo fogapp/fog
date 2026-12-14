@@ -826,3 +826,97 @@ func TestComposePinsFogHost(t *testing.T) {
 		t.Errorf("a sealed app was pinned to the host:\n%s", c)
 	}
 }
+
+// An API and its worker read the same uploads: the worker mounts the
+// volume the API declares, and both bind the one folder.
+func TestRenderAuxMounts(t *testing.T) {
+	dir := t.TempDir()
+	m := &Materializer{DataDir: dir}
+	spec := &AppSpec{
+		Source:  Source{Type: "image", Image: "nginx:1"},
+		Volumes: []Volume{{Name: "config", Mount: "/etc/app", ReadOnly: true}},
+		Aux: []AuxService{
+			{Name: "api", Image: "api:1", Volumes: []Volume{{Name: "storage", Mount: "/app/storage"}}},
+			{Name: "worker", Image: "api:1", Mounts: []AuxMount{
+				{Volume: "storage", Mount: "/srv/storage"},
+				{Volume: "config", Mount: "/etc/app"}, // read-only where declared
+				{Volume: "config", Mount: "/etc/app-copy", ReadOnly: true},
+			}},
+		},
+	}
+	if err := spec.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Render("dify", spec, nil, spec.Source.Image, "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	compose, _ := os.ReadFile(filepath.Join(dir, "apps", "dify", "compose.yaml"))
+	var doc struct {
+		Services map[string]struct {
+			Volumes []string `yaml:"volumes"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(compose, &doc); err != nil {
+		t.Fatal(err)
+	}
+	storage := filepath.Join(dir, "data", "dify", "storage")
+	config := filepath.Join(dir, "data", "dify", "config")
+	if got := doc.Services["api"].Volumes; len(got) != 1 || got[0] != storage+":/app/storage" {
+		t.Errorf("api volumes = %v", got)
+	}
+	want := []string{storage + ":/srv/storage", config + ":/etc/app:ro", config + ":/etc/app-copy:ro"}
+	if got := doc.Services["worker"].Volumes; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("worker volumes = %v, want %v", got, want)
+	}
+	// One volume, declared once: nothing else counts it twice.
+	if n := len(spec.AllVolumes()); n != 2 {
+		t.Errorf("AllVolumes = %d, want 2", n)
+	}
+}
+
+func TestAuxMountsValidate(t *testing.T) {
+	base := func(aux ...AuxService) *AppSpec {
+		return &AppSpec{
+			Source:  Source{Type: "image", Image: "x"},
+			Volumes: []Volume{{Name: "data", Mount: "/data"}},
+			Aux:     append([]AuxService{{Name: "api", Image: "y", Volumes: []Volume{{Name: "storage", Mount: "/s"}}}}, aux...),
+		}
+	}
+	if err := base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "storage", Mount: "/s"}, {Volume: "data", Mount: "/d"}}}).Validate(); err != nil {
+		t.Errorf("valid mounts rejected: %v", err)
+	}
+	for name, bad := range map[string]*AppSpec{
+		"undeclared volume": base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "nope", Mount: "/n"}}}),
+		"relative path":     base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "storage", Mount: "s"}}}),
+		"dollar in path":    base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "storage", Mount: "/s${X}"}}}),
+		"colon in path":     base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "storage", Mount: "/s:rw"}}}),
+		"two at one path":   base(AuxService{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "storage", Mount: "/x"}, {Volume: "data", Mount: "/x/"}}}),
+		"over own volume":   base(AuxService{Name: "worker", Image: "y", Volumes: []Volume{{Name: "cache", Mount: "/x"}}, Mounts: []AuxMount{{Volume: "storage", Mount: "/x"}}}),
+		"own volume twice":  {Source: Source{Type: "image", Image: "x"}, Aux: []AuxService{{Name: "api", Image: "y", Volumes: []Volume{{Name: "storage", Mount: "/s"}}, Mounts: []AuxMount{{Volume: "storage", Mount: "/t"}}}}},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
+	}
+}
+
+// The review shows a sidecar's mount of a volume declared elsewhere, as it
+// would a volume of its own.
+func TestReviewListsAuxMounts(t *testing.T) {
+	spec := &AppSpec{
+		Source:                Source{Type: "image", Image: "x"},
+		Volumes:               []Volume{{Name: "media", Mount: "/media", Host: "/srv/media", ReadOnly: true}},
+		AcknowledgeHostAccess: []string{"/srv/media"},
+		Aux:                   []AuxService{{Name: "worker", Image: "y", Mounts: []AuxMount{{Volume: "media", Mount: "/in"}}}},
+	}
+	r := BuildReview("app", spec)
+	var found bool
+	for _, m := range r.Mounts {
+		if m.Service == "worker" && m.Volume == "media" && m.Mount == "/in" && m.ReadOnly && m.Host == "/srv/media" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("review mounts = %+v, want the worker's read-only mount of media", r.Mounts)
+	}
+}

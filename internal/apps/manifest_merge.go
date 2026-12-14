@@ -14,9 +14,11 @@ import (
 type ManifestChange struct {
 	Section string `json:"section"`
 	Item    string `json:"item,omitempty"`
-	// What: "added", "changed", or "kept" — something the app has that the
-	// manifest doesn't name, left as it is.
-	What string `json:"what" ts:"\"added\" | \"changed\" | \"kept\""`
+	// What: "added", "changed", "kept" — something the app has that the
+	// manifest doesn't name, left as it is — or "removed", which only an
+	// apply does (ApplyManifest): the last manifest applied named it and
+	// this one doesn't.
+	What string `json:"what" ts:"\"added\" | \"changed\" | \"kept\" | \"removed\""`
 }
 
 // MergeManifest lays a manifest's spec over an app's current one: what the
@@ -26,8 +28,9 @@ type ManifestChange struct {
 // connecting an integration added, where a volume was placed in Drive, the
 // apps it may reach, a route's hostname, the backup hour. So:
 //
-//   - env, build args, secrets, uses and reach are unions, the manifest's
-//     values first;
+//   - env, build args, secrets, uses, reach and dependencies are unions,
+//     the manifest's values first;
+//   - the folder the app is filed in stays once it has one;
 //   - a volume or a route the manifest names keeps its placement (Drive
 //     folder, host path, followed volume) or its hostname when the manifest
 //     gives none, and one it doesn't name stays;
@@ -61,6 +64,9 @@ func MergeManifest(current, manifest AppSpec) (AppSpec, []ManifestChange, error)
 	out.Secrets = unionList(manifest.Secrets, current.Secrets)
 	out.Uses = unionList(manifest.Uses, current.Uses)
 	out.Reach = unionList(manifest.Reach, current.Reach)
+	out.Dependencies = unionList(manifest.Dependencies, current.Dependencies)
+	// A folder is prescribed, not imposed: one chosen here stays.
+	out.Folder = pick(current.Folder, manifest.Folder)
 
 	out.Volumes = mergeVolumes(manifest.Volumes, current.Volumes)
 	out.Routes = mergeRoutes(manifest.Routes, current.Routes)
@@ -107,6 +113,8 @@ func MergeManifest(current, manifest AppSpec) (AppSpec, []ManifestChange, error)
 
 	out.AcknowledgeHostAccess = current.AcknowledgeHostAccess
 	out.AcknowledgeRawSockets = current.AcknowledgeRawSockets
+	out.AcknowledgeLanAccess = current.AcknowledgeLanAccess
+	out.AcknowledgeDevices = current.AcknowledgeDevices
 
 	return out, manifestChanges(current, manifest, out), nil
 }
@@ -236,6 +244,7 @@ func manifestChanges(current, manifest, merged AppSpec) []ManifestChange {
 	listed("secrets", current.Secrets, manifest.Secrets, merged.Secrets)
 	listed("uses", current.Uses, manifest.Uses, merged.Uses)
 	listed("reach", current.Reach, manifest.Reach, merged.Reach)
+	listed("dependencies", current.Dependencies, manifest.Dependencies, merged.Dependencies)
 
 	curVolumes := map[string]Volume{}
 	for _, v := range current.Volumes {
@@ -275,6 +284,7 @@ func manifestChanges(current, manifest, merged AppSpec) []ManifestChange {
 		{"backups", current.Backup, merged.Backup},
 		{"notes", current.Notes, merged.Notes},
 		{"memory limit", current.MemoryLimit, merged.MemoryLimit},
+		{"folder", current.Folder, merged.Folder},
 		{"connection", current.Connection, merged.Connection},
 		{"integrations", current.Wants, merged.Wants},
 		{"sign-in", current.Signin, merged.Signin},
@@ -288,6 +298,8 @@ func manifestChanges(current, manifest, merged AppSpec) []ManifestChange {
 		what := "changed"
 		if empty(w.cur) {
 			what = "added"
+		} else if empty(w.new) {
+			what = "removed"
 		}
 		out = append(out, ManifestChange{Section: w.section, What: what})
 	}
@@ -344,7 +356,7 @@ func ParseManifest(text string) (*Manifest, error) {
 
 // quietNews are the sections a manifest can fill in or change that an app
 // is none the worse for missing: worth taking on Config, not worth an issue.
-var quietNews = map[string]bool{"notes": true}
+var quietNews = map[string]bool{"notes": true, "folder": true, "dependencies": true}
 
 // quietChanges are the sections whose value is the server's to choose,
 // whatever the manifest says: a published manifest names where its

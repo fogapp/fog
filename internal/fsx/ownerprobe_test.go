@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -42,6 +43,24 @@ func TestCanWriteAsSeparatesVerdictFromFailure(t *testing.T) {
 	closed := filepath.Join(dir, "closed")
 	if err := os.Mkdir(closed, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	// The app's own folder, below one only root may enter: a container has it
+	// mounted and can write, so this is no refusal. A fresh install's Drive is
+	// there, below /var/lib/fog.
+	if runtime.GOOS == "linux" {
+		mine := filepath.Join(closed, "mine")
+		if err := os.Mkdir(mine, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(mine, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+		if ok, why, err := CanWriteAs(ctx, mine, 65534, 65534); err != nil || !ok {
+			t.Errorf("a folder of its own below a closed one: ok=%v why=%q err=%v", ok, why, err)
+		}
+		if left, _ := os.ReadDir(mine); len(left) != 0 {
+			t.Errorf("the probe left %v behind", left)
+		}
 	}
 	ok, why, err := CanWriteAs(ctx, closed, 65534, 65534)
 	if err != nil {

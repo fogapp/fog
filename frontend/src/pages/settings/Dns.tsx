@@ -3,11 +3,11 @@
 // the chosen lists name, and forwards the rest. It is what keeps app names
 // working while the Internet is down.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trash2 } from "lucide-react";
 import { get, post, put } from "../../api";
-import type { DnsAdGuardImport, DnsConfig, DnsImport, DnsLookup, DnsLookupResult, DnsQueries, DnsView } from "../../api";
+import type { DnsAdGuardImport, DnsConfig, DnsImport, DnsLookup, DnsLookupResult, DnsQueries, DnsQuery, DnsView } from "../../api";
 import { ErrorLine, errorText, LoadError, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import Field, { TextArea } from "../../components/Field";
@@ -17,6 +17,9 @@ import { dnsQuery } from "../../queries";
 import { SettingsPage } from "./Frame";
 import { Hint } from "@/fog-ui/fog/hint";
 import { DataTable } from "@/fog-ui/fog/data-table";
+import { applyConditions, type Condition } from "@/fog-ui/fog/table-engine";
+import { TableFilterBar, TableFrame, type FilterField } from "@/fog-ui/fog/table-filter-bar";
+import { useUrlConditions } from "../../lib/useUrlConditions";
 import { useErrorLine } from "../../lib/useErrorLine";
 import { formatDateTime } from "../../lib/format";
 
@@ -309,35 +312,79 @@ function Answer({ who, r }: { who: string; r: DnsLookupResult }) {
   );
 }
 
+// The answers a query can get, for the strip's "Answered" filter.
+const QUERY_FIELDS: FilterField<DnsQuery>[] = [
+  {
+    key: "result",
+    label: "Answered",
+    kind: "choice",
+    options: Object.entries(RESULT_LABELS).map(([value, label]) => ({ value, label })),
+    value: (q) => q.result,
+    blank: false,
+  },
+  { key: "client", label: "Device", kind: "text", value: (q) => q.client, placeholder: "192.168.1.20" },
+];
+
+// The server keeps the newest queries and can narrow them to blocked ones
+// (?blocked=1), which reaches further back than the newest 100 of all. Any
+// other filter narrows the newest 100 here.
+function blockedOnly(conditions: readonly Condition[], matchAll: boolean): boolean {
+  return conditions.some((c) => c.field === "result" && c.operator === "equals" && c.value === "blocked") && (matchAll || conditions.length === 1);
+}
+
 function QueriesSection({ counts, since }: { counts: Record<string, number>; since?: string }) {
-  const [blockedOnly, setBlockedOnly] = useState(false);
+  // The filter is the table's, so it sits on the table's strip, not the
+  // section's line; ?c.result=equals:blocked is what "Blocked only" was.
+  const filters = useUrlConditions({ fields: ["result", "client"] });
+  const [search, setSearch] = useState("");
+  const blocked = blockedOnly(filters.conditions, filters.matchAll);
   const queries = useQuery({
-    queryKey: ["dns", "queries", blockedOnly],
-    queryFn: () => get<DnsQueries>(`/api/dns/queries?limit=100${blockedOnly ? "&blocked=1" : ""}`),
+    queryKey: ["dns", "queries", blocked],
+    queryFn: () => get<DnsQueries>(`/api/dns/queries?limit=100${blocked ? "&blocked=1" : ""}`),
     refetchInterval: 10_000,
   });
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  const blocked = counts.blocked ?? 0;
-  const rows = queries.data?.queries ?? [];
+  const blockedCount = counts.blocked ?? 0;
+  const needle = search.trim().toLowerCase();
+  const rows = useMemo(
+    () =>
+      applyConditions(queries.data?.queries ?? [], QUERY_FIELDS, filters.conditions, filters.matchAll)
+        .filter((q) => !needle || q.name.toLowerCase().includes(needle) || q.client.toLowerCase().includes(needle))
+        .map((q, i) => ({ ...q, key: `${q.at}-${i}` })),
+    [queries.data, filters.conditions, filters.matchAll, needle],
+  );
+  const filtered = filters.conditions.length > 0 || Boolean(needle);
   return (
     <Section id="queries" title="Recent queries"
       description={
         total > 0
-          ? `${total.toLocaleString()} answered${since ? ` since ${formatDateTime(since)}` : ""}, ${blocked.toLocaleString()} of them blocked (${((100 * blocked) / total).toFixed(1)}%). Kept in memory only, and gone when fog restarts.`
+          ? `${total.toLocaleString()} answered${since ? ` since ${formatDateTime(since)}` : ""}, ${blockedCount.toLocaleString()} of them blocked (${((100 * blockedCount) / total).toFixed(1)}%). Kept in memory only, and gone when fog restarts.`
           : "What devices ask, and how each was answered. Kept in memory only, and gone when fog restarts."
-      }
-      actions={<Toggle checked={blockedOnly} onChange={setBlockedOnly} label="Blocked only" />}>
-      {rows.length === 0 ? (
-        <p className="text-sm text-ink-muted">{queries.isLoading ? "Reading…" : blockedOnly ? "Nothing has been blocked yet." : "No queries yet."}</p>
-      ) : (
+      }>
+      <TableFrame
+        top="3.5rem" // under the page header (Layout), which sticks too
+        toolbar={
+          <TableFilterBar
+            fields={QUERY_FIELDS}
+            {...filters}
+            search={{ value: search, onChange: setSearch, placeholder: "Search names and devices…" }}
+            count={queries.data ? rows.length : undefined}
+            noun="query"
+            plural="queries"
+          />
+        }
+      >
         <DataTable
           caption="Recent DNS queries"
-          rows={rows.map((q, i) => ({ ...q, key: `${q.at}-${i}` }))}
+          rows={rows}
           rowKey={(q) => q.key}
           density="compact"
-          inset={false}
+          loading={queries.isLoading}
+          filtered={filtered}
+          empty="No queries yet."
+          noMatch={blocked && !needle && filters.conditions.length === 1 ? "Nothing has been blocked yet." : "No recent queries match."}
           columns={[
-            { key: "at", header: "Time", className: "whitespace-nowrap pl-0 text-xs text-ink-muted", cell: (q) => new Date(q.at).toLocaleTimeString() },
+            { key: "at", header: "Time", className: "whitespace-nowrap text-xs text-ink-muted", cell: (q) => new Date(q.at).toLocaleTimeString() },
             {
               key: "name",
               header: "Name",
@@ -352,7 +399,7 @@ function QueriesSection({ counts, since }: { counts: Record<string, number>; sin
             {
               key: "result",
               header: "Answered",
-              className: "pr-0 text-xs",
+              className: "text-xs",
               cellClassName: (q) => (q.result === "blocked" || q.result === "failed" ? "text-warn" : "text-ink-muted"),
               cell: (q) => (
                 <span title={q.rule ? `${q.rule}${q.list ? ` — ${q.list}` : ""}` : undefined}>
@@ -363,7 +410,7 @@ function QueriesSection({ counts, since }: { counts: Record<string, number>; sin
             },
           ]}
         />
-      )}
+      </TableFrame>
     </Section>
   );
 }

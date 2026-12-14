@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"gitea.lan/matthew/fog/internal/notify"
 	"gitea.lan/matthew/fog/internal/offsite"
 	"gitea.lan/matthew/fog/internal/pg"
+	"gitea.lan/matthew/fog/internal/pgwatch"
 	"gitea.lan/matthew/fog/internal/portfwd"
 	"gitea.lan/matthew/fog/internal/proxy"
 	"gitea.lan/matthew/fog/internal/selfupdate"
@@ -112,7 +114,18 @@ func (d *daemon) wireApps() {
 	}
 	// A bind of another app's Drive folder renders when that app shares it
 	// with this one (apps.Engine.SharesFor).
+	// The shared Postgres's outages: one record, and one notice, in place
+	// of every app's lost-connection errors (internal/pgwatch). What fog
+	// does to the cluster itself is planned.
+	d.pgw = &pgwatch.Watcher{Store: st, Docker: d.docker, Log: log, Notify: d.notifier.Send,
+		Publish: func(state string, data map[string]any) {
+			if err := d.events.PublishFog(pgwatch.EventType, state, data); err != nil {
+				log.Warn("publish postgres event", "err", err)
+			}
+		}}
+	d.engine.PG.Expect = d.pgw.Expect
 	d.engine.Mat.SharesFor = d.engine.SharesFor
+	d.engine.Mat.CheckDevice = apps.CheckHostDevice
 	d.engine.Unreachable = d.conn.Unreachable
 
 	d.bk = &backup.Manager{DataDir: cfg.DataDir, Store: st, PG: d.engine.PG, Mat: d.engine.Mat, Log: log, Notify: d.notifier.Send, Engine: d.engine, Vault: vlt}
@@ -175,6 +188,10 @@ func (d *daemon) wireNetworking() {
 	d.home = &homedns.Server{Store: st, DataDir: cfg.DataDir, Log: log, LANIP: wan.LANIP,
 		Domain:  func() string { v, _ := st.GetSetting(store.SettingBaseDomain); return v },
 		Offline: d.conn.Offline, Unreachable: d.conn.Unreachable}
+	// This machine may look names up through the house's DNS, which is
+	// fogd's own: a release check in the seconds after a restart (the page
+	// asks as it loads) waits for it rather than failing.
+	d.updater.WaitDNS = func(ctx context.Context) bool { return d.home.WaitServing(ctx, 15*time.Second) }
 	d.dns = &dnssync.Keeper{Store: st, Vault: vlt, Log: log, Notify: d.notifier.Send, Offline: d.conn.Offline}
 }
 
@@ -331,6 +348,26 @@ func (d *daemon) wireIssues() {
 			return build.ReadCheckoutFile(b.CheckoutDir(app), name)
 		}
 	}
+	// The server holds the catalogs, and is built after the scanner.
+	d.iss.CatalogManifest = func(app store.App, current *apps.AppSpec) (*apps.AppSpec, string, bool) {
+		if d.api == nil {
+			return nil, "", false
+		}
+		return d.api.CatalogManifest(app, current)
+	}
+	d.iss.Asked = func(app store.App, current *apps.AppSpec) []string {
+		if d.api == nil {
+			return nil
+		}
+		return d.api.AskedEnv(&app, current)
+	}
+	d.iss.Wants = func(app store.App) ([]string, error) {
+		if d.api == nil {
+			return nil, errors.New("the server isn't up yet")
+		}
+		return d.api.WantedApps(&app)
+	}
+	d.iss.SettingUp = func() bool { return d.api != nil && d.api.SetupInstalling() }
 }
 
 // wireHooks connects components that react to each other: an app change
@@ -400,7 +437,7 @@ func (d *daemon) wireHTTP() {
 		Backup: d.bk, Updates: d.upd, Updater: d.updater, Tunnel: d.tun, VPN: d.vpnMgr,
 		Janitor: d.jan, Nas: d.nasMgr, Metrics: d.sampler, Flare: d.flareFwd, Fed: d.fedSvc,
 		Feedback: d.feedbackFwd, LogRing: d.logRing,
-		Issues: d.iss, PGUpgrader: d.pgUpgrader, Files: d.fm, FilesFed: d.ffed, Offsite: d.off, Connectivity: d.conn, HomeDNS: d.home,
+		Issues: d.iss, PGUpgrader: d.pgUpgrader, Files: d.fm, FilesFed: d.ffed, Offsite: d.off, Connectivity: d.conn, HomeDNS: d.home, PGWatch: d.pgw,
 		DNS: d.dns, Events: d.events, Keys: d.keys,
 		Push: d.push,
 	}, d.log)
@@ -411,6 +448,8 @@ func (d *daemon) wireHTTP() {
 	d.fedSvc.OnFeedback = hooks.OnFeedback
 	d.ffed.AppNotify = hooks.FilesChanged
 	d.engine.OnSpecChanged = hooks.SpecChanged
+	// A deploy tells the providers the app is connected to what it sends.
+	d.engine.SyncSignals = hooks.SyncSignals
 	d.srv = &http.Server{
 		Addr:              d.cfg.ListenAddr,
 		Handler:           d.api.Handler(),

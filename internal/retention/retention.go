@@ -70,6 +70,9 @@ const (
 	// A year of "when was the Internet down" answers whether the line is
 	// getting worse, and is a few rows.
 	outageRetention = 365 * 24 * time.Hour
+	// Postgres outages likewise: a year says whether the cluster has
+	// started falling over more often.
+	pgOutageRetention = 365 * 24 * time.Hour
 	// Free pages one compaction hands back: 16 MiB at SQLite's 4 KiB page,
 	// a pass of tens of milliseconds on the writer. A big prune's free
 	// space goes back over a few hours, and is reused meanwhile.
@@ -139,6 +142,9 @@ func Store(st *store.Store) []Job {
 		}},
 		{"outages", day, func(now time.Time) (int64, error) {
 			return st.PruneOutages(cutoff(now, outageRetention))
+		}},
+		{"postgres outages", day, func(now time.Time) (int64, error) {
+			return st.PrunePGOutages(cutoff(now, pgOutageRetention))
 		}},
 		{"closed maintenance cases", day, func(now time.Time) (int64, error) {
 			return st.PruneClosedCases(cutoff(now, closedCaseRetention))

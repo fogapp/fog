@@ -86,7 +86,9 @@ func (e *Engine) Container(ctx context.Context, name string) (*ContainerFacts, e
 	facts.FinishedAt = zeroTime(d.State.FinishedAt)
 	facts.ExitCode = d.State.ExitCode
 	facts.OOMKilled = d.State.OOMKilled
-	facts.RestartCount = d.RestartCount
+	// Docker counts only restarts under a policy, and app containers have
+	// none: fogd's own restarts are the rest (superviseExits).
+	facts.RestartCount = d.RestartCount + e.SupervisedRestarts(d.ID)
 	facts.RestartPolicy = d.HostConfig.RestartPolicy.Name
 	return facts, nil
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -356,21 +357,32 @@ func localAddrs() map[string]bool {
 // checkWireUnapproved: an app whose settings name another installed app in
 // a URL it isn't approved to reach. fog wires only what the operator
 // approved (reach, uses); an app installed after another mentions it gets
-// no wire on its own — this asks.
-func checkWireUnapproved(_ context.Context, sn *snapshot) report {
+// no wire on its own — this asks. Not about an app it can be connected to
+// from its Integrations tab: that is where the question is put, and
+// connecting them approves it.
+func (sc *Scanner) checkWireUnapproved(_ context.Context, sn *snapshot) report {
 	specs := map[string]*apps.AppSpec{}
-	ids := map[string]int64{}
+	byName := map[string]store.App{}
 	for _, a := range sn.apps {
 		if a.spec != nil {
 			specs[a.app.Name] = a.spec
-			ids[a.app.Name] = a.app.ID
+			byName[a.app.Name] = a.app
 		}
 	}
 	rep := report{evaluated: []int64{0}}
 	for _, ref := range apps.UnapprovedRefs(specs) {
 		consumer, provider, _ := strings.Cut(ref, " → ")
+		if sc.Wants != nil {
+			wants, err := sc.Wants(byName[consumer])
+			if err != nil {
+				return report{} // can't tell: what was asked before stands
+			}
+			if slices.Contains(wants, provider) {
+				continue
+			}
+		}
 		rep.findings = append(rep.findings, store.IssueFinding{
-			Kind: "wire-unapproved", AppID: ids[consumer], AppName: consumer, Subject: provider, Severity: "warning",
+			Kind: "wire-unapproved", AppID: byName[consumer].ID, AppName: consumer, Subject: provider, Severity: "warning",
 			Title:  fmt.Sprintf("Should %s reach %s?", consumer, provider),
 			Detail: fmt.Sprintf("%s's settings name %s, but it isn't approved to reach it, so fog doesn't connect them. Approve it only if %s should be able to call %s.", consumer, provider, consumer, provider),
 			Fix:    fmt.Sprintf("Add %s to %s's reach list.", provider, consumer),

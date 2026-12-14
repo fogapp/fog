@@ -15,6 +15,13 @@ import (
 
 func loadMerged(t testing.TB, root string, extra ...string) []Entry {
 	t.Helper()
+	entries, _ := loadStore(t, root, extra...)
+	return entries
+}
+
+// loadStore is loadMerged with the catalogs' packs beside their entries.
+func loadStore(t testing.TB, root string, extra ...string) ([]Entry, []Pack) {
+	t.Helper()
 	names := []string{}
 	for _, rm := range DefaultRemotes {
 		names = append(names, rm.Name)
@@ -29,12 +36,13 @@ func loadMerged(t testing.TB, root string, extra ...string) []Entry {
 		cats = append(cats, c)
 	}
 	entries := Merge(cats)
+	packs := MergePacks(cats, entries)
 	for _, c := range cats {
 		for _, p := range c.Problems {
 			t.Errorf("%s: %s: %s", c.Name, p.App, p.Error)
 		}
 	}
-	return entries
+	return entries, packs
 }
 
 func fixtureEntries(t testing.TB) []Entry {

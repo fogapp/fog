@@ -66,6 +66,7 @@ func (s *Server) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name            string `json:"name"`
 		CanReadAllFiles bool   `json:"canReadAllFiles"`
+		CanMaintain     bool   `json:"canMaintain"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -76,7 +77,7 @@ func (s *Server) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, digest := auth.NewToken()
-	tok, err := s.store.CreateMCPToken(name, digest, body.CanReadAllFiles)
+	tok, err := s.store.CreateMCPToken(name, digest, store.MCPRights{ReadAllFiles: body.CanReadAllFiles, Maintain: body.CanMaintain})
 	if errors.Is(err, store.ErrNameTaken) {
 		conflict(w, "a token named "+name+" already exists")
 		return
@@ -87,11 +88,12 @@ func (s *Server) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 	}
 	// The rights ride the audit entry: a broad token is the one an operator
 	// reviewing the log needs to be able to find.
-	s.audit(r, "mcp.token.create", name, map[string]any{"canReadAllFiles": tok.CanReadAllFiles})
+	s.audit(r, "mcp.token.create", name, map[string]any{"canReadAllFiles": tok.CanReadAllFiles, "canMaintain": tok.CanMaintain})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":              tok.ID,
 		"name":            tok.Name,
 		"canReadAllFiles": tok.CanReadAllFiles,
+		"canMaintain":     tok.CanMaintain,
 		"createdAt":       tok.CreatedAt,
 		"token":           token,
 	})

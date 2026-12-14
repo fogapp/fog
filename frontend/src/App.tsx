@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "./api";
 import Login from "./pages/Login";
 import Confirm from "./pages/Confirm";
+import Continue from "./pages/Continue";
 import Device from "./pages/Device";
 import Dashboard from "./pages/Dashboard";
 import Settings, { SystemRedirect } from "./pages/Settings";
@@ -26,13 +27,15 @@ const Files = lazy(() => import("./pages/files/Files"));
 const Trash = lazy(() => import("./pages/files/Trash"));
 const MemberLayout = lazy(() => import("./components/MemberLayout"));
 const MemberHome = lazy(() => import("./pages/MemberHome"));
+const Profile = lazy(() => import("./pages/Profile"));
 // First-run setup and the join page are each seen once per person. The
 // Inbox carries the error-group views it shares with an app's Errors tab,
 // so loading it on first visit keeps that tab's code a lazy chunk too.
-const Setup = lazy(() => import("./pages/Setup"));
+const Setup = lazy(() => import("./pages/setup/Setup"));
 const Join = lazy(() => import("./pages/Join"));
 const Inbox = lazy(() => import("./pages/Inbox"));
 const Maintenance = lazy(() => import("./pages/Maintenance"));
+const Docs = lazy(() => import("./pages/Docs"));
 
 // While a lazy chunk downloads the shell stays up and the main column says
 // what it's doing — same Loading line the page itself would show first.
@@ -76,6 +79,7 @@ function DriveRedirect() {
 
 export default function App() {
   const setup = useQuery(setupStatusQuery);
+  const { pathname } = useLocation();
 
   // One session, one question: who is signed in. The answer carries the
   // role, which is what decides the shell — a second query asking "…but are
@@ -134,7 +138,12 @@ export default function App() {
     );
   }
 
-  if (setup.data!.needsSetup) {
+  // Setup is the whole window until there is an account. After that it is
+  // what an administrator finds at the front door until they finish it, and
+  // only there: an app opened from its last screen signs in through fog's
+  // own pages, and those have to answer.
+  const guiding = !!setup.data!.guide && me.isSuccess && me.data.operator && (pathname === "/" || pathname === "/setup");
+  if (setup.data!.needsSetup || guiding) {
     return (
       <Routes>
         <Route path="/setup" element={<LazyPage label="Loading setup…"><Setup /></LazyPage>} />
@@ -150,11 +159,13 @@ export default function App() {
         <Route path="/login" element={<Login />} />
         {/* Confirming needs someone to confirm: sign in first, then back. */}
         <Route path="/confirm" element={<ToLoginKeepingQuery />} />
+        <Route path="/continue" element={<ToLoginKeepingQuery />} />
         <Route path="/device" element={<ToLoginKeepingQuery />} />
         <Route path="/join/:secret" element={<LazyPage label="Loading…"><Join /></LazyPage>} />
         {/* Everyone signs in at the same place, so a member's bookmarked
-            room and an operator's dashboard bounce to the one page. */}
-        <Route path="*" element={<Navigate to={paths.login} replace />} />
+            room and an operator's dashboard bounce to the one page — and
+            come back to it once signed in. */}
+        <Route path="*" element={<ToLoginRemembering />} />
       </Routes>
     );
   }
@@ -162,6 +173,10 @@ export default function App() {
   // step-up): the same page for every role, outside any shell.
   if (window.location.pathname === "/confirm") {
     return <Confirm />;
+  }
+  // "Continue as": who an app is about to be signed in as, outside any shell.
+  if (window.location.pathname === "/continue") {
+    return <Continue />;
   }
   // Approving a television's sign-in: likewise outside any shell.
   if (window.location.pathname === "/device") {
@@ -181,6 +196,9 @@ export default function App() {
           </Suspense>
         }>
           <Route path="/home" element={<LazyPage label="Loading…"><MemberHome /></LazyPage>} />
+          <Route path="/profile" element={<div className="px-4 py-8 sm:px-6"><LazyPage label="Loading…"><Profile /></LazyPage></div>} />
+          <Route path="/docs" element={<div className="px-4 py-8 sm:px-6"><LazyPage label="Loading the docs…"><Docs /></LazyPage></div>} />
+          <Route path="/docs/:source/*" element={<div className="px-4 py-8 sm:px-6"><LazyPage label="Loading the docs…"><Docs /></LazyPage></div>} />
           <Route path="*" element={<Navigate to="/home" replace />} />
         </Route>
       </Routes>
@@ -223,6 +241,9 @@ export default function App() {
             ordinary inset one. */}
         <Route path="/apps/:name" element={basic ? <Page><BasicApp /></Page> : <AppDetail />} />
         <Route path="/apps/:name/:section" element={basic ? <Page><BasicApp /></Page> : <AppDetail />} />
+        <Route path="/profile" element={<Page><LazyPage label="Loading…"><Profile /></LazyPage></Page>} />
+        <Route path="/docs" element={<Page><LazyPage label="Loading the docs…"><Docs /></LazyPage></Page>} />
+        <Route path="/docs/:source/*" element={<Page><LazyPage label="Loading the docs…"><Docs /></LazyPage></Page>} />
         <Route path="/maintenance" element={basic ? home : <LazyPage label="Loading Maintenance…"><Maintenance /></LazyPage>} />
         <Route path="/settings" element={basic ? home : <Page><Settings /></Page>} />
         <Route path="/settings/:area" element={basic ? home : <Page><Settings /></Page>} />
@@ -238,6 +259,15 @@ export default function App() {
       </Route>
     </Routes>
   );
+}
+
+// ToLoginRemembering sends someone who is not signed in to /login with the
+// page they asked for as next, so a link into fog lands where it pointed
+// once they have signed in (docs/signin-contract.md "Return address").
+function ToLoginRemembering() {
+  const { pathname, search, hash } = useLocation();
+  const here = pathname + search + hash;
+  return <Navigate to={here === "/" ? paths.login : `${paths.login}?${new URLSearchParams({ next: here })}`} replace />;
 }
 
 // ToLoginKeepingQuery sends someone who is not signed in from /confirm or

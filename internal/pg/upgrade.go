@@ -179,6 +179,9 @@ func (u *Upgrader) run(ctx context.Context) (err error) {
 		}
 	}
 	defer m.mu.Unlock()
+	// From here the cluster goes down and comes back, perhaps more than
+	// once (a rollback): all of it fog's own doing.
+	defer m.expect("the Postgres major upgrade")()
 	// The dumps are every app's data in the clear: gone once the upgrade
 	// has finished or rolled back. Kept only when a rollback failed and a
 	// person has to finish by hand.

@@ -25,13 +25,16 @@ type directoryHome struct {
 
 // directoryEntry is one person, as an app may know them.
 type directoryEntry struct {
-	Address     string             `json:"address"`
-	Handle      string             `json:"handle"`
-	DisplayName string             `json:"displayName"`
-	Home        directoryHome      `json:"home"`
-	Status      string             `json:"status"`
-	Email       string             `json:"email,omitempty"`
-	Pages       []store.PersonPage `json:"pages"`
+	Address     string        `json:"address"`
+	Handle      string        `json:"handle"`
+	DisplayName string        `json:"displayName"`
+	Home        directoryHome `json:"home"`
+	Status      string        `json:"status"`
+	Email       string        `json:"email,omitempty"`
+	// Avatar is the person's picture, as the ID token's picture claim
+	// names it; never a paired household's person's.
+	Avatar string             `json:"avatar,omitempty"`
+	Pages  []store.PersonPage `json:"pages"`
 	// Actions are what the household's apps do with this person
 	// (fog-shell/1's person block): "Message", say, and where it leads.
 	Actions []personAction `json:"actions"`
@@ -133,7 +136,7 @@ func (s *Server) directoryEntries(client *store.OIDCClient, withPeers bool) ([]d
 			continue // guests and bots are not part of an app's household
 		}
 		addr := identity.Address(inst.InstanceID, p.UID)
-		e := directoryEntry{Address: addr, Handle: p.Handle, DisplayName: displayOr(&p), Home: ours, Status: p.Status, Actions: actionsFor(addr)}
+		e := directoryEntry{Address: addr, Handle: p.Handle, DisplayName: displayOr(&p), Home: ours, Status: p.Status, Avatar: s.avatarURL(&p), Actions: actionsFor(addr)}
 		if email {
 			e.Email = p.Email
 		}

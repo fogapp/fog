@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -84,54 +85,83 @@ func (s *Server) handleDisconnectMechanicThink(w http.ResponseWriter, r *http.Re
 // gitApp is the app named in the path with its latest spec, refused unless
 // fog builds it from git.
 func (s *Server) gitApp(w http.ResponseWriter, r *http.Request) (*store.App, *apps.AppSpec, bool) {
-	if maintenance.IsFog(r.PathValue("name")) {
-		if s.self == nil {
-			notFound(w, "fog's own source isn't available here")
-			return nil, nil, false
-		}
-		app, spec := s.self.App(r.Context())
+	app, spec, err := s.gitAppNamed(r.Context(), r.PathValue("name"))
+	switch {
+	case errors.Is(err, errNoSelf):
+		notFound(w, err.Error())
+	case errors.Is(err, store.ErrNotFound):
+		notFound(w, "no such app")
+	case errors.Is(err, maintenance.ErrNotGit):
+		badRequest(w, err.Error())
+	case err != nil:
+		writeError(w, err)
+	default:
 		return app, spec, true
 	}
-	app, ok := s.appFromPath(w, r)
-	if !ok {
-		return nil, nil, false
+	return nil, nil, false
+}
+
+var errNoSelf = errors.New("fog's own source isn't available here")
+
+// gitAppNamed is gitApp for a caller with only a name: fog itself, or an
+// app fog builds from git.
+func (s *Server) gitAppNamed(ctx context.Context, name string) (*store.App, *apps.AppSpec, error) {
+	if maintenance.IsFog(name) {
+		if s.self == nil {
+			return nil, nil, errNoSelf
+		}
+		app, spec := s.self.App(ctx)
+		return app, spec, nil
+	}
+	app, err := s.store.AppByName(name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil, fmt.Errorf("no such app %q (%w)", name, store.ErrNotFound)
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	spec, err := apps.LatestSpec(s.store, app.ID)
 	if err != nil {
-		writeError(w, err)
-		return nil, nil, false
+		return nil, nil, err
 	}
 	if spec.Source.Type != "git" {
-		badRequest(w, maintenance.ErrNotGit.Error())
-		return nil, nil, false
+		return nil, nil, maintenance.ErrNotGit
 	}
-	return app, spec, true
+	return app, spec, nil
 }
 
 // handleDrift is every git app's drift, for the Maintenance page.
 func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListApps()
+	out, err := s.allDrift(r.Context())
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// allDrift is fog's own drift and every git app's.
+func (s *Server) allDrift(ctx context.Context) ([]maintenance.AppDrift, error) {
+	list, err := s.store.ListApps()
+	if err != nil {
+		return nil, err
 	}
 	specs, err := apps.LatestSpecs(s.store)
 	if err != nil {
-		writeError(w, err)
-		return
+		return nil, err
 	}
 	out := []maintenance.AppDrift{}
 	if s.self != nil {
-		out = append(out, s.self.Drift(r.Context()))
+		out = append(out, s.self.Drift(ctx))
 	}
 	for _, a := range list {
 		spec := specs[a.ID]
 		if spec == nil || spec.Source.Type != "git" {
 			continue
 		}
-		out = append(out, maintenance.Drift(r.Context(), s.engine.Builder, a, spec))
+		out = append(out, maintenance.Drift(ctx, s.engine.Builder, a, spec))
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 func (s *Server) handleAppDrift(w http.ResponseWriter, r *http.Request) {
@@ -149,24 +179,23 @@ func (s *Server) handleRefreshDrift(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if maintenance.IsFog(app.Name) {
-		if err := s.self.Fetch(r.Context()); err != nil {
-			badRequest(w, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, s.self.Drift(r.Context()))
-		return
-	}
-	key, err := s.engine.DeployKey(app.ID)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if err := s.engine.Builder.RefreshUpstream(r.Context(), app.Name, spec.Source.Repo, spec.Source.BranchOrDefault(), key); err != nil {
+	if err := s.refreshUpstream(r.Context(), app, spec); err != nil {
 		badRequest(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, s.driftOf(r.Context(), app, spec))
+}
+
+// refreshUpstream fetches an app's upstream, or fog's, without building.
+func (s *Server) refreshUpstream(ctx context.Context, app *store.App, spec *apps.AppSpec) error {
+	if maintenance.IsFog(app.Name) {
+		return s.self.Fetch(ctx)
+	}
+	key, err := s.engine.DeployKey(app.ID)
+	if err != nil {
+		return err
+	}
+	return s.engine.Builder.RefreshUpstream(ctx, app.Name, spec.Source.Repo, spec.Source.BranchOrDefault(), key)
 }
 
 // handleShowCommit is one commit as a patch — an incoming one, read from
@@ -176,16 +205,21 @@ func (s *Server) handleShowCommit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	repo := s.engine.Builder.CheckoutDir(app.Name)
-	if d := s.engine.Builder.Downstream.Get(app.Name); d != nil {
-		repo = d.Path()
-	}
-	diff, err := downstream.Show(r.Context(), repo, r.PathValue("sha"))
+	diff, err := downstream.Show(r.Context(), s.commitRepo(app), r.PathValue("sha"))
 	if err != nil {
 		notFound(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"diff": diff})
+}
+
+// commitRepo is where an app's commits are read: its stack when it has
+// one, else its build checkout.
+func (s *Server) commitRepo(app *store.App) string {
+	if d := s.engine.Builder.Downstream.Get(app.Name); d != nil {
+		return d.Path()
+	}
+	return s.engine.Builder.CheckoutDir(app.Name)
 }
 
 type addPatchRequest struct {
@@ -206,25 +240,31 @@ func (s *Server) handleAddPatch(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, "invalid JSON body")
 		return
 	}
-	ctx := r.Context()
+	if err := s.addPatch(r.Context(), app, spec, req.Patch, req.Subject, s.actor(r)); err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.driftOf(r.Context(), app, spec))
+}
+
+// addPatch lays patches onto the app's stack, committed as actor.
+func (s *Server) addPatch(ctx context.Context, app *store.App, spec *apps.AppSpec, patch, subject, actor string) error {
 	unlock := s.engine.Builder.Downstream.Lock(app.Name)
 	defer unlock()
 	stack, err := maintenance.OpenStack(ctx, s.engine.Builder, *app, spec)
 	if err != nil {
-		badRequest(w, err.Error())
-		return
+		return err
 	}
-	added, err := stack.Apply(ctx, req.Patch, req.Subject, s.actor(r)+" <"+s.actor(r)+"@fog>")
+	added, err := stack.Apply(ctx, patch, subject, actor+" <"+actor+"@fog>")
 	if err != nil {
-		badRequest(w, err.Error())
-		return
+		return err
 	}
 	subjects := []string{}
 	for _, p := range added {
 		subjects = append(subjects, p.Subject)
 	}
-	s.audit(r, "maintenance.patch.add", app.Name, map[string]any{"patches": subjects})
-	writeJSON(w, http.StatusOK, s.driftOf(ctx, app, spec))
+	s.auditAs(actor, "maintenance.patch.add", app.Name, map[string]any{"patches": subjects})
+	return nil
 }
 
 // patchStack is the app's stack for a change to one of its patches.
@@ -241,6 +281,23 @@ func (s *Server) patchStack(w http.ResponseWriter, r *http.Request) (*store.App,
 		return nil, nil, nil, nil, false
 	}
 	return app, spec, d, unlock, true
+}
+
+// withPatchStack runs fn on the named app's stack, holding its lock.
+func (s *Server) withPatchStack(ctx context.Context, name string, fn func(*store.App, *apps.AppSpec, *downstream.Repo) error) error {
+	if s.engine == nil {
+		return errMCPNoEngine
+	}
+	app, spec, err := s.gitAppNamed(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer s.engine.Builder.Downstream.Lock(app.Name)()
+	d := s.engine.Builder.Downstream.Get(app.Name)
+	if d == nil {
+		return errors.New(app.Name + " has no patches")
+	}
+	return fn(app, spec, d)
 }
 
 func (s *Server) handleDropPatch(w http.ResponseWriter, r *http.Request) {
@@ -311,19 +368,29 @@ func (s *Server) handleRestack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var res *downstream.RestackResult
-	var err error
-	if maintenance.IsFog(app.Name) {
-		res, err = s.self.Restack(r.Context(), req.Apply)
-	} else {
-		res, err = maintenance.Restack(r.Context(), s.engine, app, spec, s.actor(r), req.Apply)
-	}
-	if err != nil && !errors.Is(err, maintenance.ErrRestackConflict) {
+	res, err := s.restack(r.Context(), app, spec, s.actor(r), req.Apply)
+	if err != nil {
 		badRequest(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"result": res,
 		"drift": s.driftOf(r.Context(), app, spec)})
+}
+
+// restack is a restack of an app's stack, or fog's. A conflict is an
+// answer, not an error: the result says where it stopped.
+func (s *Server) restack(ctx context.Context, app *store.App, spec *apps.AppSpec, actor string, apply bool) (*downstream.RestackResult, error) {
+	var res *downstream.RestackResult
+	var err error
+	if maintenance.IsFog(app.Name) {
+		res, err = s.self.Restack(ctx, apply)
+	} else {
+		res, err = maintenance.Restack(ctx, s.engine, app, spec, actor, apply)
+	}
+	if err != nil && !errors.Is(err, maintenance.ErrRestackConflict) {
+		return nil, err
+	}
+	return res, nil
 }
 
 // ---- cases ----
@@ -403,15 +470,24 @@ func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	msgs, err := s.store.CaseMessages(c.ID)
+	out, err := s.caseDetailOf(r.Context(), c)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// caseDetailOf is one case as the Maintenance page and the MCP tools show it.
+func (s *Server) caseDetailOf(ctx context.Context, c *store.Case) (*caseDetail, error) {
+	msgs, err := s.store.CaseMessages(c.ID)
+	if err != nil {
+		return nil, err
+	}
 	out := caseDetail{Case: s.caseView(*c), Transcript: maintenance.Transcript(msgs)}
 	if c.Proposal != "" {
-		out.Proposal, _ = s.mechanic.Proposal(r.Context(), c)
-		out.ProposalMod = s.mechanic.ProposalMod(r.Context(), c)
+		out.Proposal, _ = s.mechanic.Proposal(ctx, c)
+		out.ProposalMod = s.mechanic.ProposalMod(ctx, c)
 	}
 	if c.ConfigProposal != "" {
 		var cp maintenance.ConfigProposal
@@ -431,7 +507,7 @@ func (s *Server) handleGetCase(w http.ResponseWriter, r *http.Request) {
 			out.Plan = &p
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	return &out, nil
 }
 
 func (s *Server) handleCaseMessage(w http.ResponseWriter, r *http.Request) {
@@ -556,22 +632,31 @@ func (s *Server) handlePutMaintenanceSettings(w http.ResponseWriter, r *http.Req
 	if !readJSON(w, r, &req) {
 		return
 	}
-	next := s.mechanic.LoadSettings()
-	if req.Enabled != nil {
-		next.Enabled = *req.Enabled
-	}
-	if req.AutoInvestigate != nil {
-		next.AutoInvestigate = *req.AutoInvestigate
-	}
-	if req.HandOff != nil {
-		next.HandOff = *req.HandOff
-	}
-	if err := s.mechanic.SaveSettings(next); err != nil {
+	next, err := s.setMaintenanceSettings(req.Enabled, req.AutoInvestigate, req.HandOff, s.actor(r))
+	if err != nil {
 		writeError(w, err)
 		return
 	}
-	s.audit(r, "maintenance.settings", "mechanic", map[string]any{"enabled": next.Enabled, "autoInvestigate": next.AutoInvestigate, "handOff": next.HandOff})
 	writeJSON(w, http.StatusOK, next)
+}
+
+// setMaintenanceSettings changes the settings given and keeps the rest.
+func (s *Server) setMaintenanceSettings(enabled, autoInvestigate, handOff *bool, actor string) (maintenance.Settings, error) {
+	next := s.mechanic.LoadSettings()
+	if enabled != nil {
+		next.Enabled = *enabled
+	}
+	if autoInvestigate != nil {
+		next.AutoInvestigate = *autoInvestigate
+	}
+	if handOff != nil {
+		next.HandOff = *handOff
+	}
+	if err := s.mechanic.SaveSettings(next); err != nil {
+		return next, err
+	}
+	s.auditAs(actor, "maintenance.settings", "mechanic", map[string]any{"enabled": next.Enabled, "autoInvestigate": next.AutoInvestigate, "handOff": next.HandOff})
+	return next, nil
 }
 
 // MaintenanceLoop watches deployed fixes until they hold or roll back.
@@ -591,18 +676,25 @@ func (s *Server) handleDetach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	defer s.engine.Builder.Downstream.Lock(app.Name)()
-	stack, err := maintenance.OpenStack(r.Context(), s.engine.Builder, *app, spec)
-	if err != nil {
+	if err := s.setDetached(r.Context(), app, spec, req.Detached, s.actor(r)); err != nil {
 		badRequest(w, err.Error())
 		return
 	}
-	if err := stack.SetDetached(req.Detached); err != nil {
-		writeError(w, err)
-		return
-	}
-	s.audit(r, "maintenance.detach", app.Name, map[string]any{"detached": req.Detached})
 	writeJSON(w, http.StatusOK, s.driftOf(r.Context(), app, spec))
+}
+
+// setDetached takes an app off upstream, or puts it back.
+func (s *Server) setDetached(ctx context.Context, app *store.App, spec *apps.AppSpec, detached bool, actor string) error {
+	defer s.engine.Builder.Downstream.Lock(app.Name)()
+	stack, err := maintenance.OpenStack(ctx, s.engine.Builder, *app, spec)
+	if err != nil {
+		return err
+	}
+	if err := stack.SetDetached(detached); err != nil {
+		return err
+	}
+	s.auditAs(actor, "maintenance.detach", app.Name, map[string]any{"detached": detached})
+	return nil
 }
 
 // ---- upstream ----
@@ -747,5 +839,9 @@ func (s *Server) askPeersForFixes(ctx context.Context, fingerprints []string) []
 			out = append(out, f)
 		}
 	}
+	// Patch, the public registry, after the households this one knows.
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	out = append(out, s.maintConfig().AskPatch(pctx, fingerprints)...)
+	cancel()
 	return out
 }

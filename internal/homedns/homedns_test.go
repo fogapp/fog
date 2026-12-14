@@ -472,3 +472,41 @@ func TestUpstreamForms(t *testing.T) {
 		t.Fatalf("DNS over HTTPS: %v %v", resp, err)
 	}
 }
+
+// A release check right after a restart waits for the server, which this
+// machine looks names up through: until the config is applied and the
+// listeners are up, and no longer than it is given.
+func TestWaitServing(t *testing.T) {
+	ctx := context.Background()
+	s, st := newServer(t, Config{Enabled: true, Upstreams: []string{"127.0.0.1:1"}})
+	if !s.WaitServing(ctx, time.Second) {
+		t.Fatal("an applied, listening server was not ready")
+	}
+
+	// Before the first Apply nothing is known, so it waits.
+	fresh := &Server{Store: st, DataDir: t.TempDir(), Listen: "127.0.0.1:0"}
+	t.Cleanup(fresh.stop)
+	start := time.Now()
+	if fresh.WaitServing(ctx, 150*time.Millisecond) {
+		t.Fatal("ready before it was ever applied")
+	}
+	if time.Since(start) < 150*time.Millisecond {
+		t.Fatal("gave up before its time")
+	}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		fresh.Apply(ctx)
+	}()
+	if !fresh.WaitServing(ctx, 2*time.Second) {
+		t.Fatal("did not see the server come up")
+	}
+
+	// Switched off, there is nothing to wait for.
+	cfg := Load(st)
+	cfg.Enabled = false
+	Save(st, cfg)
+	s.Apply(ctx)
+	if !s.WaitServing(ctx, time.Second) {
+		t.Fatal("waited on a server that is switched off")
+	}
+}

@@ -14,6 +14,7 @@ import {
   type FileFedShare,
   type FileFedSubscription,
   type FilesBackupStatus,
+  type AdminToken,
   type MCPToken,
   type MaintenanceProvider,
   type MaintenanceSettings,
@@ -135,6 +136,11 @@ export const tunnelQuery = queryOptions({
 export const mcpTokensQuery = queryOptions({
   queryKey: ["mcp-tokens"],
   queryFn: () => get<{ tokens: MCPToken[] }>("/api/settings/mcp-tokens"),
+});
+
+export const adminTokensQuery = queryOptions({
+  queryKey: ["admin-tokens"],
+  queryFn: () => get<{ tokens: AdminToken[] }>("/api/settings/admin-tokens"),
 });
 
 export const maintenanceProviderQuery = queryOptions({

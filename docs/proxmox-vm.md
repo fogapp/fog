@@ -1,8 +1,8 @@
 # Fog as a Proxmox VM
 
 `proxmox-vm.sh` builds a new Fog server as a VM on a Proxmox VE node:
-Debian 13's official cloud image as its disk, Docker, `fogd`, and the
-first-run wizard waiting on port 8080. Nothing to build or flash — about five
+Debian 13's official cloud image as its disk, Docker, `fogd`, and
+[setup](setup.md) waiting on port 8080. Nothing to build or flash — about five
 minutes, most of it the VM installing packages.
 
 ## VM or container?
@@ -28,8 +28,8 @@ In the Proxmox web UI, open the node → **Shell**, and paste:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-vm.sh)"
 ```
 
-You get a menu: **default settings** (VM at the next free id, `fog`, 2 cores,
-4 GB RAM, 32 GB disk, DHCP) or **advanced**, which asks for every value. Then
+You get a menu: **default settings** (VM at the next free id, `fog`, 4 cores,
+8 GB RAM, 64 GB disk, DHCP) or **advanced**, which asks for every value. Then
 it downloads the Debian image (once — later runs reuse it), creates the VM,
 watches the install inside it, and prints the dashboard URL.
 
@@ -49,9 +49,9 @@ this table.
 | `--vmid N` | `FOG_VMID` | next free id |
 | `--hostname NAME` | `FOG_HOSTNAME` | `fog` — also `http://<name>.local` |
 | `--root-password PW` | `FOG_ROOT_PASSWORD` | none; root can't log in on the console |
-| `--disk GB` | `FOG_DISK` | `32` |
-| `--cores N` | `FOG_CORES` | `2` |
-| `--ram MB` | `FOG_RAM` | `4096` |
+| `--disk GB` | `FOG_DISK` | `64` |
+| `--cores N` | `FOG_CORES` | `4` |
+| `--ram MB` | `FOG_RAM` | `8192` |
 | `--cpu TYPE` | `FOG_CPU` | `host` |
 | `--storage NAME` | `FOG_STORAGE` | asked, or the only `images` storage |
 | `--iso-storage NAME` | `FOG_ISO_STORAGE` | asked, or the only `iso` storage |
@@ -73,8 +73,8 @@ this table.
 | `--manifest-url URL` | `FOG_MANIFEST_URL` | resolved from `--source` |
 | `--raw-base URL` | `FOG_RAW_BASE` | resolved from `--source` (passed to `install.sh`; every installed file comes from the manifest) |
 | `--timezone TZ` | `FOG_TZ` | the node's |
-| `--admin-user NAME` | `FOG_ADMIN_USER` | the web wizard creates it |
-| `--admin-password PW` | `FOG_ADMIN_PASSWORD` | the web wizard creates it |
+| `--admin-user NAME` | `FOG_ADMIN_USER` | created in the browser |
+| `--admin-password PW` | `FOG_ADMIN_PASSWORD` | created in the browser |
 | `--server-name NAME` | `FOG_SERVER_NAME` | the hostname |
 | `--base-domain DOMAIN` | `FOG_BASE_DOMAIN` | none |
 | `--yes` | `FOG_YES=1` | asks to confirm |
@@ -120,7 +120,7 @@ common baseline such as `x86-64-v3` so the VM can migrate.
 ```sh
 qm terminal 210                  # the serial console (Ctrl+O to leave)
 qm guest exec 210 -- journalctl -u fogd -n 50   # a command inside, no login needed
-qm set 210 --memory 8192         # more RAM (applies at the next boot)
+qm set 210 --memory 16384         # more RAM (applies at the next boot)
 qm destroy 210 --purge           # discard the whole server
 ```
 
@@ -156,10 +156,20 @@ take one before a risky change.
   each failed. `--manifest-url` names the manifest outright.
 - **"past the 180-day limit"** — the newest release the source offers was
   signed more than 180 days ago ([hosting-the-source.md](hosting-the-source.md)).
-- **"the guest agent never answered"** — cloud-init didn't get far enough
-  to install it, usually because the VM has no network or no route to
-  `deb.debian.org`. `qm terminal <vmid>` shows cloud-init's progress; check
-  the bridge, VLAN, and DHCP.
+- **Anything after "starting VM"** — the node keeps a log of the run,
+  `/var/log/fog-proxmox-vm-<vmid>.log`: everything the VM's console said, with
+  the time, and a check every half minute of whether the VM has an address and
+  can reach Debian. If the script fails or you stop it with Ctrl+C, it adds the
+  state of the VM, its network and its own logs. Look at it before you destroy
+  the VM, and at its end first. It is replaced by the next run with that ID.
+- **Waiting on "booting"** — the line under it is the VM's own console, with
+  the time so far. A minute or two is usual. If it sits on one line, that is
+  what the VM is stuck on. "waiting for the network" gives up after a minute
+  or two and says whether the VM has no address (check the bridge, VLAN and
+  DHCP) or has one but can't look up names (check its gateway and DNS). `qm
+  terminal` can't attach while the script is reading the console.
+- **"the guest agent never answered"** — fifteen minutes went by. The last
+  lines of the VM's console are printed; `qm terminal <vmid>` has the rest.
 - **"the install inside the VM failed"** — the end of the VM's
   `/var/log/fog-setup.log` is printed. The VM is left running so you can
   look: `qm guest exec <vmid> -- cat /var/log/fog-setup.log`.

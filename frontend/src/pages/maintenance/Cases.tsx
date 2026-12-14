@@ -1,14 +1,15 @@
 // Cases: the mechanic's work. Each case is one investigation, opened from an
 // Inbox item or asked for here, with its conversation, the tools it used,
-// and — once it has one — the patch it proposes. The case's id rides the
-// URL (?case=12), so a link from the Inbox opens it.
+// and — once it has one — the patch it proposes. The tab is the table of
+// cases; a case's id in the URL (?case=12) opens that case in its place, so
+// a link from the Inbox lands on it.
 
-import { useLayoutEffect, useRef, useState } from "react";
-import { ChevronRight, Plus } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Plus } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { get, post, type CaseDetail, type CaseEntry, type CaseView, type OpenCaseRequest } from "../../api";
-import { ErrorLine, LoadError, Loading, Spinner } from "../../components/Async";
+import { ErrorLine, LoadError, Loading, Spinner, phaseOf } from "../../components/Async";
 import Button from "../../components/Button";
 import Markdown from "../../components/Markdown";
 import { casesQuery, maintenanceProviderQuery } from "../../queries";
@@ -19,103 +20,257 @@ import { useErrorLine } from "../../lib/useErrorLine";
 import PlanPanel from "./PlanPanel";
 import ConfigPanel from "./ConfigPanel";
 import Shipped from "./Shipped";
-import { caseStatusWord } from "./caseStatus";
+import { STATUS_WORDS, caseStatusWord } from "./caseStatus";
+import { AppMark, AppName, isFog } from "./AppMark";
+import Modal from "../../components/Modal";
+import { timeAgo } from "../../lib/format";
+import { useFlash } from "../../lib/useFlash";
+import { useUrlConditions } from "../../lib/useUrlConditions";
+import { search } from "../app/Errors";
+import { DataTable, type Column } from "@/fog-ui/fog/data-table";
+import { useRowSelection } from "@/fog-ui/fog/table-state";
+import { BulkBar } from "@/fog-ui/fog/table-toolbar";
+import { TableFilterBar, TableFrame, type FilterField } from "@/fog-ui/fog/table-filter-bar";
+import { applyConditions } from "@/fog-ui/fog/table-engine";
 
 export default function Cases() {
   const [params, setParams] = useSearchParams();
   const open = Number(params.get("case")) || 0;
   const select = (id: number) => setParams((p) => { if (id) p.set("case", String(id)); else p.delete("case"); return p; });
-  const q = useQuery(casesQuery);
-  const provider = useQuery(maintenanceProviderQuery);
-  const [asking, setAsking] = useState(false);
-  const canAsk = !!provider.data?.ready;
-  const openCases = q.data?.filter((c) => !isEnded(c)) ?? [];
-  const closedCases = q.data?.filter(isEnded) ?? [];
-  // The closed cases fold away, but open themselves when the case on
-  // screen is one of them (a link from the Inbox to a closed case).
-  const [showClosed, setShowClosed] = useState<boolean | null>(null);
-  const showingClosed = showClosed ?? closedCases.some((c) => c.id === open);
-  return (
-    <div className={`grid min-h-0 flex-1 gap-6 py-6 lg:grid-cols-[18rem_1fr] ${GUTTER}`}>
-      <div className="flex min-h-0 flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-ink">Cases</h2>
-          {canAsk && (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={asking ? "Hide the new case form" : "New case"}
-              aria-expanded={asking}
-              title="New case"
-              onClick={() => setAsking(!asking)}
-            >
-              <Plus className={`transition-transform ${asking ? "rotate-45" : ""}`} aria-hidden />
-            </Button>
-          )}
-        </div>
-        {provider.data && !provider.data.ready && (
-          <p className="text-xs text-ink-muted">The mechanic is off until it's connected to think or has an API key (Settings › AI assistants).</p>
-        )}
-        {canAsk && asking && (
-          <NewCase
-            onOpened={(id) => {
-              setAsking(false);
-              select(id);
-            }}
-          />
-        )}
-        {q.isError && <LoadError label="Couldn't list the cases." error={q.error} onRetry={() => q.refetch()} />}
-        {!q.data && !q.isError && <Loading label="Loading cases…" />}
-        {q.data && q.data.length === 0 && (
-          <p className="text-xs text-ink-muted">No cases yet. Investigate something from the Inbox{canAsk && ", or ask with +"}.</p>
-        )}
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <ul className="space-y-1">
-            {openCases.map((c) => <CaseItem key={c.id} c={c} selected={open === c.id} onSelect={select} />)}
-          </ul>
-          {closedCases.length > 0 && (
-            <div className="mt-3 border-t border-hair pt-2">
-              <button
-                onClick={() => setShowClosed(!showClosed)}
-                aria-expanded={showingClosed}
-                className="flex w-full items-center gap-1 px-1 py-1 text-xs font-medium text-ink-muted hover:text-ink"
-              >
-                <ChevronRight className={`size-3.5 transition-transform ${showingClosed ? "rotate-90" : ""}`} aria-hidden />
-                Closed <span className="font-normal">({closedCases.length})</span>
-              </button>
-              {showingClosed && (
-                <ul className="mt-1 space-y-1">
-                  {closedCases.map((c) => <CaseItem key={c.id} c={c} selected={open === c.id} onSelect={select} />)}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
+  if (open) {
+    return (
+      <div className={`flex min-h-0 max-w-5xl flex-1 flex-col py-6 ${GUTTER}`}>
+        <CaseThread key={open} id={open} onBack={() => select(0)} />
       </div>
-      <div className="flex min-h-0 min-w-0 flex-col">
-        {open ? <CaseThread key={open} id={open} /> : <p className="text-sm text-ink-muted">Pick a case to see the mechanic's work.</p>}
-      </div>
-    </div>
-  );
+    );
+  }
+  return <CaseList onSelect={select} />;
 }
 
 const isEnded = (c: CaseView) => c.status === "closed" || c.status === "failed";
 
-function CaseItem({ c, selected, onSelect }: { c: CaseView; selected: boolean; onSelect: (id: number) => void }) {
+const KIND_LABELS: Record<string, string> = { fix: "Fix a problem", change: "Change how it works", port: "Port a patch" };
+
+// A case that wants the operator reads loudest; one that is over, quietest.
+const STATUS_TONE: Record<string, string> = {
+  waiting: "bg-warn/10 text-warn",
+  proposed: "bg-accent/10 text-accent",
+  planned: "bg-accent/10 text-accent",
+  failed: "bg-warn/10 text-ink-muted ring-1 ring-warn/40",
+  closed: "bg-fog-700/50 text-ink-muted",
+};
+
+function CaseStatus({ c }: { c: CaseView }) {
+  const tone = c.running ? "" : STATUS_TONE[c.status];
   return (
-    <li>
-      <button
-        onClick={() => onSelect(c.id)}
-        className={`w-full rounded-md px-2.5 py-2 text-left text-sm ${selected ? "bg-accent/10 text-accent" : isEnded(c) ? "text-ink-muted hover:bg-hover hover:text-ink" : "text-ink hover:bg-hover"}`}
+    <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium ${tone || "bg-fog-700/50 text-ink"}`}>
+      {c.running && <Spinner />}
+      {caseStatusWord(c)}
+    </span>
+  );
+}
+
+const COLUMNS: Column<CaseView>[] = [
+  {
+    key: "case",
+    header: "Case",
+    className: "overflow-hidden",
+    sortValue: (c) => c.title.toLowerCase(),
+    cell: (c) => (
+      <>
+        <p className={`truncate font-medium ${isEnded(c) ? "text-ink-muted" : "text-ink"}`}>{c.title}</p>
+        <p className="mt-0.5 truncate text-xs text-ink-muted">
+          Case {c.id} · {KIND_LABELS[c.kind] ?? c.kind}
+        </p>
+      </>
+    ),
+  },
+  {
+    key: "app",
+    header: "App",
+    className: "w-44 overflow-hidden",
+    hideBelow: "lg",
+    sortValue: (c) => c.app ?? null,
+    cell: (c) => (c.app ? <AppName app={c.app} className="max-w-full text-ink" /> : <span className="text-ink-faint">—</span>),
+  },
+  { key: "status", header: "Status", className: "w-36", sortValue: (c) => caseStatusWord(c), cell: (c) => <CaseStatus c={c} /> },
+  {
+    key: "updated",
+    header: "Updated",
+    align: "right",
+    className: "w-32 whitespace-nowrap",
+    cellClassName: "text-xs text-ink-muted",
+    firstDirection: "desc",
+    sortValue: (c) => c.updatedAt,
+    cell: (c) => timeAgo(c.updatedAt),
+  },
+];
+
+// Open is where the work is, so it's where the list starts; taking the
+// filter off shows the closed cases too.
+const DEFAULTS = [{ field: "state", operator: "equals" as const, value: "open" }];
+
+// The cases as a table: filtered, searched, and ticked several at a time, so
+// a run of cases about the same thing (a database that fell over, and every
+// app that noticed) closes in one go.
+function CaseList({ onSelect }: { onSelect: (id: number) => void }) {
+  const cases = useQuery(casesQuery);
+  const provider = useQuery(maintenanceProviderQuery);
+  const canAsk = !!provider.data?.ready;
+  const [asking, setAsking] = useState(false);
+  const [q, setQ] = useState("");
+  const [note, flash] = useFlash();
+  const all = cases.data;
+  const fields = useMemo<FilterField<CaseView>[]>(() => {
+    const apps = [...new Set((all ?? []).map((c) => c.app).filter((a): a is string => !!a))].sort();
+    return [
+      {
+        key: "state",
+        label: "State",
+        kind: "choice",
+        options: [{ value: "open", label: "open" }, { value: "closed", label: "closed" }],
+        value: (c) => (isEnded(c) ? "closed" : "open"),
+        blank: false,
+      },
+      {
+        key: "status",
+        label: "Status",
+        kind: "choice",
+        options: STATUS_WORDS.map((s) => ({ value: s, label: s })),
+        value: (c) => caseStatusWord(c),
+        blank: false,
+      },
+      { key: "app", label: "App", kind: "choice", options: apps.map((a) => ({ value: a, label: a })), value: (c) => c.app ?? null, blank: "No app" },
+      {
+        key: "kind",
+        label: "Kind",
+        kind: "choice",
+        options: Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label })),
+        value: (c) => c.kind,
+        blank: false,
+      },
+    ];
+  }, [all]);
+  const filters = useUrlConditions({ fields: ["state", "status", "app", "kind"], defaults: DEFAULTS });
+  const rows = useMemo(
+    () => search(applyConditions(all ?? [], fields, filters.conditions, filters.matchAll), q, (c) => [c.title, c.app, `case ${c.id}`, caseStatusWord(c)]),
+    [all, fields, filters.conditions, filters.matchAll, q],
+  );
+  // Only what's on screen can be acted on: a case filtered away, or closed
+  // out of this view, leaves the selection with it.
+  const shownIds = useMemo(() => rows.map((c) => String(c.id)), [rows]);
+  const selection = useRowSelection(shownIds);
+  const picked = useMemo(() => rows.filter((c) => selection.selected.includes(String(c.id))), [rows, selection.selected]);
+  const phase = phaseOf(cases, all?.length);
+  const filtered = filters.conditions.length > 0 || Boolean(q.trim());
+
+  return (
+    <div className={`min-h-0 flex-1 space-y-3 overflow-y-auto py-6 ${GUTTER}`}>
+      {provider.data && !provider.data.ready && (
+        <p className="text-xs text-ink-muted">The mechanic is off until it's connected to think or has an API key (Settings › AI assistants).</p>
+      )}
+      <TableFrame
+        toolbar={
+          <TableFilterBar
+            fields={fields}
+            {...filters}
+            search={{ value: q, onChange: setQ, placeholder: "Search cases…" }}
+            count={phase === "ready" || phase === "empty" ? rows.length : undefined}
+            noun="case"
+            actions={
+              <>
+                {note && <span role="status" className={`text-xs ${note.includes("couldn't") ? "text-warn" : "text-accent"}`}>{note}</span>}
+                {canAsk && (
+                  <Button size="sm" onClick={() => setAsking(true)}>
+                    <Plus aria-hidden /> New case
+                  </Button>
+                )}
+              </>
+            }
+          />
+        }
+        bulk={<CaseBulkBar cases={picked} onClear={selection.clear} onResult={flash} />}
       >
-        <span className="line-clamp-2">{c.title}</span>
-        <span className="mt-0.5 flex items-center gap-1.5 text-xs text-ink-muted">
-          {c.running && <Spinner />}
-          {c.app && <span>{c.app} ·</span>}
-          {caseStatusWord(c)}
-        </span>
-      </button>
-    </li>
+        {phase === "error" ? (
+          <div className="p-3">
+            <LoadError label="Couldn't list the cases." error={cases.error} onRetry={() => cases.refetch()} />
+          </div>
+        ) : (
+          <DataTable
+            caption="Cases"
+            columns={COLUMNS}
+            rows={rows}
+            rowKey={(c) => String(c.id)}
+            onRowClick={(c) => onSelect(c.id)}
+            loading={phase === "loading"}
+            selection={{ ...selection, rowLabel: (c) => `Select case ${c.id}: ${c.title}`, allLabel: "Select all cases" }}
+            filtered={filtered}
+            empty={
+              <>
+                <p>No cases yet.</p>
+                <p className="mt-1 text-sm">Investigate something from the Inbox{canAsk && ", or ask the mechanic with New case"}.</p>
+              </>
+            }
+            noMatch={q.trim() ? `No cases match “${q.trim()}”.` : "No cases match these filters."}
+            fixed
+            tableClassName="text-cell"
+          />
+        )}
+      </TableFrame>
+      {asking && (
+        <Modal title="New case" onClose={() => setAsking(false)}>
+          <NewCase
+            onOpened={(id) => {
+              setAsking(false);
+              onSelect(id);
+            }}
+          />
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+// Closing and reopening are one POST per case, so the bar counts what came
+// back: a case the mechanic is still working on won't close, and the ones
+// that didn't go through stay ticked for another try.
+function CaseBulkBar({ cases, onClear, onResult }: { cases: CaseView[]; onClear: () => void; onResult: (note: string) => void }) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState("");
+  const closable = cases.filter((c) => !isEnded(c));
+  const reopenable = cases.filter(isEnded);
+
+  async function run(action: "close" | "reopen", targets: CaseView[], done: string) {
+    setBusy(action);
+    onResult("");
+    const results = await Promise.allSettled(targets.map((c) => post(`/api/maintenance/cases/${c.id}/${action}`, {})));
+    const failed = results.filter((r) => r.status === "rejected").length;
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: casesQuery.queryKey }),
+      qc.invalidateQueries({ queryKey: ["maintenance-case"] }),
+    ]);
+    setBusy("");
+    if (failed === 0) {
+      onResult(`${targets.length} ${done}`);
+      onClear();
+    } else {
+      onResult(`${targets.length - failed} of ${targets.length} ${done}; ${failed} couldn't be${action === "close" ? " (still being worked on)" : ""}`);
+    }
+  }
+
+  return (
+    <BulkBar count={cases.length} noun="case" onClear={onClear} className="border-hair bg-fog-800/40 px-3">
+      {closable.length > 0 && (
+        <Button size="sm" disabled={!!busy} onClick={() => run("close", closable, "closed")}>
+          {busy === "close" ? "Closing…" : closable.length === cases.length ? "Close" : `Close ${closable.length}`}
+        </Button>
+      )}
+      {reopenable.length > 0 && (
+        <Button size="sm" disabled={!!busy} onClick={() => run("reopen", reopenable, "reopened")}>
+          {busy === "reopen" ? "Reopening…" : reopenable.length === cases.length ? "Reopen" : `Reopen ${reopenable.length}`}
+        </Button>
+      )}
+    </BulkBar>
   );
 }
 
@@ -138,14 +293,14 @@ function NewCase({ onOpened }: { onOpened: (id: number) => void }) {
   });
   return (
     <form
-      className="space-y-2 rounded-lg border border-hair p-3"
+      className="space-y-3"
       onSubmit={(e) => {
         e.preventDefault();
         create.mutate({ app: app || undefined, kind, prompt });
       }}
     >
       <textarea
-        className="block h-20 w-full rounded-md border border-hair bg-transparent p-2 text-sm text-ink"
+        className="block h-28 w-full rounded-md border border-hair bg-transparent p-2 text-sm text-ink"
         placeholder="Ask the mechanic… (“why does Fin's import fail?”, “make Fin tag transfers”)"
         autoFocus
         value={prompt}
@@ -170,7 +325,7 @@ function NewCase({ onOpened }: { onOpened: (id: number) => void }) {
   );
 }
 
-function CaseThread({ id }: { id: number }) {
+function CaseThread({ id, onBack }: { id: number; onBack: () => void }) {
   const qc = useQueryClient();
   const key = ["maintenance-case", id];
   const q = useQuery({
@@ -215,13 +370,20 @@ function CaseThread({ id }: { id: number }) {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [shape]);
-  if (q.isError) return <LoadError label="Couldn't open that case." error={q.error} onRetry={() => q.refetch()} />;
-  if (!q.data) return <Loading label="Opening the case…" />;
+  const back = (
+    <button onClick={onBack} className="flex shrink-0 items-center gap-1 self-start text-sm text-ink-muted hover:text-ink">
+      <ArrowLeft className="size-3.5" aria-hidden /> All cases
+    </button>
+  );
+  if (q.isError) return <div className="space-y-4">{back}<LoadError label="Couldn't open that case." error={q.error} onRetry={() => q.refetch()} /></div>;
+  if (!q.data) return <div className="space-y-4">{back}<Loading label="Opening the case…" /></div>;
   const c = q.data.case;
   const ended = isEnded(c);
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
+      {back}
       <div className="flex shrink-0 flex-wrap items-start gap-3">
+        {c.app && <AppMark app={c.app} size={36} />}
         <div className="min-w-0 flex-1">
           <h3 className="text-base font-semibold text-ink">{c.title}</h3>
           <p className="text-xs text-ink-muted">
@@ -324,8 +486,6 @@ function ToolRun({ entries }: { entries: CaseEntry[] }) {
   );
 }
 
-const KIND_LABELS: Record<string, string> = { fix: "Fix a problem", change: "Change how it works", port: "Port a patch" };
-
 // CaseFacts heads the case's opening message: what kind of case it is and
 // which app it is about.
 function CaseFacts({ c }: { c: CaseView }) {
@@ -339,7 +499,7 @@ function CaseFacts({ c }: { c: CaseView }) {
         <div className="flex gap-1.5">
           <dt className="text-ink-muted">App</dt>
           <dd className="font-medium">
-            {c.app === "fog" ? <span className="text-ink">fog</span> : <Link to={paths.app(c.app)} className="text-accent hover:underline">{c.app}</Link>}
+            {isFog(c.app) ? <span className="text-ink">fog</span> : <Link to={paths.app(c.app)} className="text-accent hover:underline">{c.app}</Link>}
           </dd>
         </div>
       )}

@@ -13,8 +13,13 @@ func TestCategoriesCoverEveryCheck(t *testing.T) {
 			}
 		}
 	}
-	if len(Categories) != kinds {
-		t.Fatalf("%d categories for %d kinds (a kind registered twice?)", len(Categories), kinds)
+	// Beside the checks' kinds, the one filed by people and agents rather
+	// than found by a check.
+	if Categories[KindDocsReport] != "docs" {
+		t.Errorf("%s: category %q", KindDocsReport, Categories[KindDocsReport])
+	}
+	if len(Categories) != kinds+1 {
+		t.Fatalf("%d categories for %d kinds (a kind registered twice?)", len(Categories), kinds+1)
 	}
 	if Categories["pg-dump-skew"] != "database" || Categories["files-offer-changed"] != "storage" {
 		t.Errorf("unexpected mapping: %v", Categories)

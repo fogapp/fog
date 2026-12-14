@@ -2,14 +2,23 @@ package apps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/execx"
 	"gitea.lan/matthew/fog/internal/store"
 )
@@ -306,4 +315,223 @@ func mustAppID(t *testing.T, e *Engine, name string) int64 {
 		t.Fatal(err)
 	}
 	return a.ID
+}
+
+// Before a reboot every running app is stopped: its workers and main
+// service before its helpers, its desired state untouched so the boot pass
+// starts it again, and an app the operator stopped left alone. If the
+// power-off fails, resume starts them again.
+func TestQuiesceForPowerOff(t *testing.T) {
+	e, _ := fleetEngine(t)
+	// Apps stop in parallel: one line per call, naming its app.
+	perApp := filepath.Join(t.TempDir(), "calls.log")
+	fakeDockerCLI(t, `echo "$(basename "$PWD"): $@" >> "`+perApp+`"`)
+	mkFleetApp(t, e, "jobs", "running", `{"processes":[{"name":"worker","command":["w"]}],"aux":[{"name":"redis","image":"redis"}]}`)
+	mkFleetApp(t, e, "web", "running", `{}`)
+	mkFleetApp(t, e, "parked", "stopped", `{}`)
+
+	calls := func(app string) []string {
+		var out []string
+		for _, l := range strings.Split(cliLog(t, perApp), "\n") {
+			if rest, ok := strings.CutPrefix(l, app+": "); ok {
+				out = append(out, rest)
+			}
+		}
+		return out
+	}
+
+	resume := e.QuiesceForPowerOff(context.Background())
+	if got, want := calls("jobs"), []string{"compose stop jobs jobs-worker", "compose stop"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("jobs calls = %q, want %q: processes before helpers", got, want)
+	}
+	if got, want := calls("web"), []string{"compose stop"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("web calls = %q, want %q", got, want)
+	}
+	if got := calls("parked"); len(got) != 0 {
+		t.Errorf("a stopped app was touched: %q", got)
+	}
+	for _, name := range []string{"jobs", "web"} {
+		if got := desiredState(t, e, name); got != "running" {
+			t.Errorf("%s desired state = %q, want running", name, got)
+		}
+	}
+	// The locks are held: nothing restarts an app until the power goes.
+	if _, ok := e.tryLock("web"); ok {
+		t.Error("web's lock was free after quiescing")
+	}
+
+	resume(context.Background())
+	if _, ok := e.tryLock("web"); !ok {
+		t.Error("web's lock still held after resume")
+	}
+	for _, name := range []string{"jobs", "web"} {
+		if got := calls(name); got[len(got)-1] != "compose start" {
+			t.Errorf("resume didn't start %s: %q", name, got)
+		}
+	}
+}
+
+// fakeCtr is one container the fake Docker API (serveContainers) reports.
+type fakeCtr struct {
+	app, state            string // state: running, exited
+	startedAt, finishedAt string
+	exitCode              int
+}
+
+// serveContainers points the Engine's Docker client at a fake API over
+// ctrs (by container ID): the label-filtered list, inspect, and POSTs, which
+// are appended to the returned log as "METHOD path".
+func serveContainers(t *testing.T, e *Engine, ctrs map[string]fakeCtr) (posts func() []string) {
+	t.Helper()
+	sockDir, err := os.MkdirTemp("", "fog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var mu sync.Mutex
+	var log []string
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path[strings.Index(r.URL.Path, "/containers"):]
+		if r.Method != http.MethodGet {
+			mu.Lock()
+			log = append(log, r.Method+" "+path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if path == "/containers/json" {
+			var f map[string][]string
+			json.Unmarshal([]byte(r.URL.Query().Get("filters")), &f)
+			label := f["label"][0]
+			var cs []dockerx.ContainerSummary
+			for id, c := range ctrs {
+				if label == "fog.app" || label == "fog.app="+c.app {
+					cs = append(cs, dockerx.ContainerSummary{ID: id, State: c.state, Labels: map[string]string{"fog.app": c.app}})
+				}
+			}
+			json.NewEncoder(w).Encode(cs)
+			return
+		}
+		c := ctrs[strings.Split(path, "/")[2]]
+		fmt.Fprintf(w, `{"State":{"Running":%t,"StartedAt":%q,"FinishedAt":%q,"ExitCode":%d}}`,
+			c.state == "running", c.startedAt, c.finishedAt, c.exitCode)
+	}))
+	t.Setenv("DOCKER_SOCK", sock)
+	e.Docker = dockerx.New()
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(log)
+	}
+}
+
+// After a late mount only the apps that could have missed the share are
+// restarted: one with a container that started before the mount, or with
+// nothing running (parked waiting for it, so started). One the boot pass
+// started after the mount already sees the share and is left running.
+func TestRestartAppsUnderSkipsAppsStartedAfterTheMount(t *testing.T) {
+	e, _ := fleetEngine(t)
+	perApp := filepath.Join(t.TempDir(), "calls.log")
+	fakeDockerCLI(t, `echo "$(basename "$PWD"): $@" >> "`+perApp+`"`)
+
+	before := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	after := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+	serveContainers(t, e, map[string]fakeCtr{
+		"early.0":  {app: "early", state: "running", startedAt: after},
+		"early.1":  {app: "early", state: "running", startedAt: before}, // a worker Docker started before the mount
+		"late.0":   {app: "late", state: "running", startedAt: after},   // the boot pass started it once mounted
+		"late.1":   {app: "late", state: "running", startedAt: after},
+		"parked.0": {app: "parked", state: "exited"}, // waiting for the share
+	})
+
+	const onShare = `{"volumes":[{"host":"/mnt/nas/media","mount":"/media"}]}`
+	for _, name := range []string{"early", "late", "parked"} {
+		mkFleetApp(t, e, name, "running", onShare)
+	}
+
+	e.RestartAppsUnder(context.Background(), "/mnt/nas", "nas")
+
+	log := cliLog(t, perApp)
+	for _, want := range []string{"early: compose restart", "parked: compose restart"} {
+		if !strings.Contains(log, want+"\n") {
+			t.Errorf("missing %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "late:") {
+		t.Errorf("an app started after the mount was restarted:\n%s", log)
+	}
+}
+
+// fogd starts again a container of a running app that exited, crash or
+// clean — what a restart policy did before app containers lost theirs — and
+// nothing else: a container fog stopped on purpose (NoteStopped) or one that
+// went down with the host stays down, as does an app parked, busy, stopped,
+// or not of the current render. A second exit right after waits out a
+// backoff.
+func TestSuperviseExits(t *testing.T) {
+	e, _ := fleetEngine(t)
+	at := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(time.RFC3339Nano) }
+	exited := func(app string, finished string, code int) fakeCtr {
+		return fakeCtr{app: app, state: "exited", startedAt: at(-time.Hour), finishedAt: finished, exitCode: code}
+	}
+	ctrs := map[string]fakeCtr{
+		"clean.0":      exited("clean", at(time.Second), 0),
+		"crashed.0":    exited("crashed", at(time.Second), 137),
+		"fogstopped.0": exited("fogstopped", at(time.Second), 0),
+		"parked.0":     exited("parked", at(time.Second), 0),
+		"busy.0":       exited("busy", at(time.Second), 1),
+		"stopped.0":    exited("stopped", at(time.Second), 0),
+		"older.0":      exited("older", at(time.Second), 1),
+		"withhost.0":   exited("withhost", at(-time.Hour), 255),
+	}
+	for id, c := range ctrs {
+		desired := "running"
+		if c.app == "stopped" {
+			desired = "stopped"
+		}
+		mkFleetApp(t, e, c.app, desired, `{}`)
+		if c.app == "older" {
+			id = "someone-else"
+		}
+		b, _ := json.Marshal(renderedRecord{Rules: RulesVersion, Containers: []string{id}})
+		if err := os.WriteFile(filepath.Join(e.Mat.AppDir(c.app), renderedFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	posts := serveContainers(t, e, ctrs)
+
+	// Before the boot pass has run, nothing: every container is down with
+	// the host, and the pass starts what should run once its storage is up.
+	e.superviseExits(context.Background())
+	if got := posts(); len(got) != 0 {
+		t.Fatalf("started before the boot pass: %q", got)
+	}
+
+	e.bootPassDone.Store(time.Now().Add(-time.Minute).UnixNano())
+	e.stoppedAt.Store("fogstopped", time.Now().Add(time.Hour).UnixNano())
+	e.waiting.Store("parked", waitState{storage: true})
+	unlock := e.lock("busy")
+	defer unlock()
+	e.superviseExits(context.Background())
+	got := posts()
+	slices.Sort(got)
+	if want := []string{"POST /containers/clean.0/start", "POST /containers/crashed.0/start"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("starts = %q, want %q", got, want)
+	}
+	if n := e.SupervisedRestarts("crashed.0"); n != 1 {
+		t.Errorf("crashed.0 restarts = %d, want 1", n)
+	}
+
+	// Still exited (the fake never starts anything): the backoff holds the
+	// next try back.
+	e.superviseExits(context.Background())
+	if got := posts(); len(got) != 2 {
+		t.Errorf("restarted again inside its backoff: %q", got)
+	}
 }

@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Try this checkout on a real Proxmox node before it is released.
+#
+#   scripts/test-on-proxmox          then paste the line it prints on the node
+#
+# It builds fogd from the working tree, signs it with a key made for this run,
+# and serves it from this machine, with the household's catalogs and app
+# repositories beside it. The line creates a VM with proxmox-vm.sh, just as a
+# person would, but installs from here. Flags after the line go to
+# proxmox-vm.sh (--ram 16384, --storage tank, …).
+#
+# In the test VM alone, git is told to read two addresses from here instead:
+#
+#   fog's own catalog    so the packs and the apps that aren't published yet
+#                        are in it, trusted as fog's own are
+#   https://fog-test.invalid/<app>.git    where that catalog says those are
+#
+# so what is committed on each ~/src/<app>'s main is what the VM builds,
+# pushed or not. Nothing is published, tagged or pushed, and no key fog trusts
+# is used. Everything is served under a random path, to this network only,
+# until Ctrl+C: keep it running while the VM installs apps.
+#
+#   FOG_TEST_SRC=~/src       where the other repositories are
+#   FOG_TEST_IP=…            this machine's address, as the node reaches it
+#   FOG_TEST_PORT=8099       its web port; the next one up serves git
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+SRC="${FOG_TEST_SRC:-$HOME/src}"
+PORT="${FOG_TEST_PORT:-8099}"
+GIT_PORT=$((PORT + 1))
+GITEA="${FOG_GIT_HOST:-http://gitea.lan}/${FOG_GIT_OWNER:-matthew}"
+
+die() { echo "test-on-proxmox: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+IP="${FOG_TEST_IP:-}"
+if [ -z "$IP" ]; then
+  # The address the default route leaves by.
+  IP=$(python3 -c 'import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("192.0.2.1",9)); print(s.getsockname()[0])' 2>/dev/null) \
+    || die "can't tell this machine's address; set FOG_TEST_IP"
+fi
+for r in fog-apps beta-catalog; do
+  [ -d "$SRC/$r/.git" ] || die "no $r checkout under $SRC (FOG_TEST_SRC)"
+done
+python3 - "$IP" "$PORT" "$GIT_PORT" <<'PY' || die "ports $PORT and $GIT_PORT must be free on $IP (FOG_TEST_PORT)"
+import socket,sys
+for p in sys.argv[2:]:
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((sys.argv[1],int(p))); s.close()
+PY
+
+WORK=$(mktemp -d)
+chmod 0700 "$WORK"
+PIDS=""
+cleanup() {
+  for p in $PIDS; do kill "$p" 2>/dev/null || true; done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+TOKEN=$(openssl rand -hex 12)
+WEB="$WORK/web/$TOKEN"
+GIT="$WORK/git/$TOKEN"
+mkdir -p "$WEB" "$GIT"
+
+# ------------------------------------------------------------- the build ---
+
+# Above the newest release, so install.sh and the updater both order it last.
+LAST=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+[ -n "$LAST" ] || LAST=v0.0.0
+VERSION="${LAST%.*}.$((${LAST##*.} + 1))-test.$(date +%s)"
+say "building $VERSION from $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' and uncommitted changes')"
+[ -d frontend/node_modules ] || (cd frontend && npm ci --silent)
+(cd frontend && npm run build >/dev/null 2>&1) || die "the frontend doesn't build: cd frontend && npm run build"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
+  -ldflags "-s -w -X gitea.lan/matthew/fog/internal/config.Version=fogd-version=$VERSION" \
+  -o "$WEB/fogd-linux-amd64" ./cmd/fogd
+cp packaging/fogd.service packaging/fogd.socket packaging/fogd-rollback install.sh proxmox-vm.sh "$WEB/"
+
+sha() { shasum -a 256 "$1" | awk '{print $1}'; }
+{
+  printf '{\n  "version": "%s",\n  "issued_at": %s,\n  "artifacts": {' "$VERSION" "$(date +%s)"
+  sep=""
+  for kf in linux-amd64:fogd-linux-amd64 fogd.service:fogd.service fogd.socket:fogd.socket \
+      fogd-rollback:fogd-rollback install.sh:install.sh; do
+    printf '%s\n    "%s": { "url": "%s", "sha256": "%s" }' "$sep" "${kf%%:*}" "${kf#*:}" "$(sha "$WEB/${kf#*:}")"
+    sep=","
+  done
+  printf '\n  }\n}\n'
+} > "$WEB/latest.json"
+go build -o "$WORK/signtool" ./internal/selfupdate/signtool
+"$WORK/signtool" keygen "$WORK/key.pem" >/dev/null
+"$WORK/signtool" sign "$WORK/key.pem" "$WEB/latest.json" >/dev/null
+# The scripts pin a key as openssl writes one: the 32 bytes after a fixed
+# ed25519 header.
+PUBKEY=$("$WORK/signtool" pubkey "$WORK/key.pem" | python3 -c 'import base64,sys
+print(base64.b64encode(bytes.fromhex("302a300506032b6570032100")+base64.b64decode(sys.stdin.read())).decode())')
+
+# ------------------------------------------------ catalogs and app repos ---
+
+say "gathering the catalogs and the apps in them"
+CAT="$WORK/catalog"
+mkdir -p "$CAT"
+git -C "$SRC/beta-catalog" archive HEAD apps packs.yaml | tar -x -C "$CAT"
+# The published catalog last: where both have an app, it is the real one.
+git -C "$SRC/fog-apps" archive HEAD | tar -x -C "$CAT"
+REPOS=$(python3 - "$CAT" <<'PY'
+import pathlib, re, sys
+repos = set()
+for f in sorted(pathlib.Path(sys.argv[1], "apps").glob("*/app.yaml")):
+    s = f.read_text()
+    m = re.search(r"^firstParty:\s*(\S+)\s*$", s, re.M)
+    if not m or re.search(r"^publicRepo:", s, re.M):
+        continue  # not fog's own, or published already
+    repos.add(m[1])
+    f.write_text(s[:m.end()] + "\npublicRepo: https://fog-test.invalid/%s.git" % m[1] + s[m.end():])
+print("\n".join(sorted(repos)))
+PY
+)
+git -C "$CAT" init -q -b main
+git -C "$CAT" add -A
+git -C "$CAT" -c user.name=test -c user.email=test@fog-test.invalid -c commit.gpgsign=false commit -qm "test catalog"
+git clone -q --bare "$CAT" "$GIT/catalog.git"
+for r in $REPOS; do
+  if [ -d "$SRC/$r/.git" ]; then
+    git clone -q --bare --branch main --single-branch "$SRC/$r" "$GIT/$r.git"
+  elif ! GIT_TERMINAL_PROMPT=0 git clone -q --bare --branch main --single-branch "$GITEA/$r.git" "$GIT/$r.git" 2>/dev/null; then
+    echo "    no $r: it isn't under $SRC, and $GITEA/$r.git didn't answer. Uses that need it will fail to install." >&2
+    continue
+  fi
+  printf '    %-14s %s\n' "$r" "$(git --git-dir="$GIT/$r.git" log -1 --format='%h %s' main | cut -c1-60)"
+done
+
+# ---------------------------------------------------- the line to paste ---
+
+cat > "$WEB/proxmox.sh" <<OUT
+#!/usr/bin/env bash
+# Made by scripts/test-on-proxmox for one run. Creates a test VM from it.
+set -euo pipefail
+BASE=http://$IP:$PORT/$TOKEN
+VMID=\${FOG_VMID:-\$(pvesh get /cluster/nextid | tr -dc 0-9)}
+export FOG_RELEASE_KEYS='$PUBKEY'
+f=\$(mktemp); trap 'rm -f "\$f"' EXIT
+curl -fsSL "\$BASE/proxmox-vm.sh" -o "\$f"
+bash "\$f" --vmid "\$VMID" --hostname fog-test --tags 'fog;test' --no-onboot --source "\$BASE" --yes "\$@"
+# The last of it: where git finds the catalog and the apps, in this VM only.
+printf '  ▸ pointing the test VM at the catalogs on $IP\n'
+set_sources() {
+  qm guest exec "\$VMID" -- bash -c 'set -e; cat > /etc/systemd/system/fogd.service.d/20-test-sources.conf <<CONF
+[Service]
+Environment=GIT_CONFIG_COUNT=2
+Environment=GIT_CONFIG_KEY_0=url.git://$IP:$GIT_PORT/$TOKEN/catalog.git.insteadOf
+Environment=GIT_CONFIG_VALUE_0=https://github.com/fogapp/catalog.git
+Environment=GIT_CONFIG_KEY_1=url.git://$IP:$GIT_PORT/$TOKEN/.insteadOf
+Environment=GIT_CONFIG_VALUE_1=https://fog-test.invalid/
+CONF
+systemctl daemon-reload; systemctl restart fogd'
+}
+out=\$(set_sources) && printf '%s' "\$out" | grep -Eq '"exitcode" *: *0' \\
+  || { printf '  ✗ that failed, so setup there will offer no apps: %s\n' "\${out:-no answer}" >&2; exit 1; }
+printf '  ✔ ready. Discard it with: qm stop %s && qm destroy %s --purge\n\n' "\$VMID" "\$VMID"
+OUT
+bash -n "$WEB/proxmox.sh"
+
+python3 -m http.server "$PORT" --bind "$IP" --directory "$WORK/web" >"$WORK/web.log" 2>&1 &
+PIDS="$PIDS $!"
+# Not "git daemon": that is a wrapper, and stopping it leaves the server running.
+"$(git --exec-path)/git-daemon" --reuseaddr --listen="$IP" --port="$GIT_PORT" --base-path="$WORK/git" --export-all --informative-errors "$WORK/git" >"$WORK/git.log" 2>&1 &
+PIDS="$PIDS $!"
+sleep 1
+curl -fsS -o /dev/null "http://$IP:$PORT/$TOKEN/latest.json" || die "the web server didn't start: $(cat "$WORK/web.log")"
+git ls-remote "git://$IP:$GIT_PORT/$TOKEN/catalog.git" >/dev/null || die "the git server didn't start: $(cat "$WORK/git.log")"
+# Nobody lists what is here without the path.
+printf '<!doctype html>\n' > "$WORK/web/index.html"
+
+cat <<OUT
+
+Paste this in the Proxmox node's shell:
+
+  bash -c "\$(curl -fsSL http://$IP:$PORT/$TOKEN/proxmox.sh)"
+
+Not your real domain: the domain step points *.<domain> at the test server,
+and whatever answers there now would stop. Use a spare one, or skip the step.
+
+Serving until Ctrl+C. Leave it running until the VM has installed its apps.
+OUT
+wait

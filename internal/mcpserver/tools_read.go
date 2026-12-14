@@ -5,6 +5,7 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,7 +36,7 @@ func (s *server) addReadTools(srv *mcp.Server) {
 		Description: "The last N lines of an app's container logs (no streaming)."},
 		s.appLogs)
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_app_log_lines",
-		Description: "The structured (JSON) lines an app's container wrote after a point in time, e.g. Thruster's request log with each response's duration and size, stamped by Docker. For a collector such as Glass: pass the previous answer's `next` as `since` to carry on without gaps or repeats."},
+		Description: "The structured (JSON) lines an app's container wrote after a point in time, e.g. Thruster's request log with each response's duration and size, stamped by Docker. For a collector such as Glass: pass the previous answer's `next` as `since` to carry on without gaps or repeats. A call reads back at most the container's newest 2000 lines; when more than that was written after `since`, the answer starts at the oldest of them and says `skipped`."},
 		s.appLogLines)
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_issues_list",
 		Description: "List configuration issues found by Fog's scanner. Default shows active (open + acknowledged) issues with severity, detail, and the suggested fix."},
@@ -55,6 +56,39 @@ func (s *server) addReadTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_offsite_status",
 		Description: "Offsite backup targets: each bucket's immutability grade, what it holds and costs, when it last synced, and any offsite alarms (stale copies, failed syncs or verifies)."},
 		s.offsiteStatus)
+	mcp.AddTool(srv, &mcp.Tool{Name: "fog_postgres_outages",
+		Description: "The latest stretches the shared Postgres (fog-postgres) could not be reached, newest first: when each began and ended (no end while it lasts), whether fog brought it about itself (planned, and why), and how many of each app's lost-connection errors were counted against it instead of filed."},
+		s.postgresOutages)
+}
+
+// ---- postgres outages ----
+
+type postgresOutagesIn struct {
+	Limit int `json:"limit,omitempty" jsonschema:"how many outages, newest first (default 20, at most 100)"`
+}
+
+type postgresOutagesOut struct {
+	Outages []store.PGOutage `json:"outages"`
+}
+
+// postgresOutages is the outage record pgwatch keeps (internal/pgwatch),
+// for a reader such as Glass that explains the apps' errors by it.
+func (s *server) postgresOutages(_ context.Context, _ *mcp.CallToolRequest, in postgresOutagesIn) (*mcp.CallToolResult, postgresOutagesOut, error) {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	outages, err := s.Store.RecentPGOutages(limit)
+	if err != nil {
+		return nil, postgresOutagesOut{}, err
+	}
+	if outages == nil {
+		outages = []store.PGOutage{}
+	}
+	return nil, postgresOutagesOut{Outages: outages}, nil
 }
 
 // ---- offsite ----
@@ -139,6 +173,9 @@ type appArg struct {
 }
 
 type deployView struct {
+	// ID is the deploy's own; Rev is the configuration it ran, shared by
+	// every update and rollback until the configuration changes.
+	ID         int64  `json:"id"`
 	Rev        int64  `json:"rev"`
 	Status     string `json:"status"`
 	Actor      string `json:"actor"`
@@ -193,7 +230,7 @@ func (s *server) appGet(ctx context.Context, _ *mcp.CallToolRequest, in appArg) 
 	out.Deploys = make([]deployView, 0, len(deploys))
 	for _, d := range deploys {
 		out.Deploys = append(out.Deploys, deployView{
-			Rev: d.Rev, Status: d.Status, Actor: d.Actor,
+			ID: d.ID, Rev: d.Rev, Status: d.Status, Actor: d.Actor,
 			StartedAt: d.StartedAt, FinishedAt: d.FinishedAt,
 		})
 	}
@@ -280,6 +317,11 @@ const (
 	logLinesBytes   = 4 * 1024 * 1024
 	// With no cursor, how far back the first read looks.
 	logLinesLookback = 2 * time.Minute
+	// How many of the container's newest lines a call asks Docker for
+	// (logsSince), and so how far back it reads: a minute of a busy app is
+	// a few hundred, so a collector calling every minute is answered whole
+	// from the tail.
+	logLinesTail = 2000
 )
 
 type appLogLinesIn struct {
@@ -296,6 +338,10 @@ type appLogLinesOut struct {
 	// or not, or since itself when nothing new was written.
 	Next      string `json:"next"`
 	Truncated bool   `json:"truncated,omitempty"`
+	// Skipped says more was written after since than one call reads back
+	// (logLinesTail): the lines between since and the first one read are
+	// not in this answer, and the next call carries on from Next.
+	Skipped bool `json:"skipped,omitempty"`
 }
 
 func (s *server) appLogLines(ctx context.Context, _ *mcp.CallToolRequest, in appLogLinesIn) (*mcp.CallToolResult, appLogLinesOut, error) {
@@ -323,18 +369,50 @@ func (s *server) appLogLines(ctx context.Context, _ *mcp.CallToolRequest, in app
 	if err != nil {
 		return nil, out, fmt.Errorf("no container for app %q", in.Name)
 	}
-	rc, err := s.Docker.LogsSince(ctx, target.ID, dockerSince(since))
+	text, skipped, err := s.logsSince(ctx, target.ID, since)
 	if err != nil {
 		return nil, out, err
 	}
-	defer rc.Close()
-	lines, last, truncated := jsonLines(rc, since, limit, logLinesBytes)
+	lines, last, truncated := jsonLines(bytes.NewReader(text), since, limit, logLinesBytes)
 	if last.IsZero() {
 		last = since
 	}
-	out.Container, out.Lines, out.Truncated = target.ID, lines, truncated
+	out.Container, out.Lines, out.Truncated, out.Skipped = target.ID, lines, truncated, skipped
 	out.Next = last.UTC().Format(time.RFC3339Nano)
 	return nil, out, nil
+}
+
+// logsSince is what the container wrote from since on, among its newest
+// logLinesTail lines: Docker finds a tail by reading back from the end of
+// the log, so a call costs the same however far behind its cursor is.
+// Docker answers a plain since by decoding the whole log from its first
+// line instead (30 MB a container under fog's log-opts): up to tens of
+// seconds, past Glass's 15 s read timeout, so a collector that fell more
+// than a tail behind was never answered, never moved its cursor, and asked
+// again every minute for good. So there is no plain read: when the tail
+// does not reach back to since (reachesBack), skipped says so and the
+// answer starts at the tail's oldest line — the lines before it are lost
+// to the collector, rather than everything after them.
+func (s *server) logsSince(ctx context.Context, id string, since time.Time) (text []byte, skipped bool, err error) {
+	rc, err := s.Docker.LogsTailSince(ctx, id, dockerSince(since), logLinesTail)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rc.Close()
+	// One longest line past logLinesBytes, so that jsonLines, which stops at
+	// the end of the line that crosses it, stops on a whole line.
+	read := logLinesBytes + logLineMaxBytes
+	b, err := io.ReadAll(io.LimitReader(rc, int64(read)))
+	if err != nil {
+		return nil, false, err
+	}
+	tail := logLinesTail
+	if len(b) == read {
+		// Cut short, so its count of lines says nothing: only its first
+		// line can show it reached back.
+		tail = 0
+	}
+	return b, !reachesBack(b, since, tail), nil
 }
 
 // ---- issues ----

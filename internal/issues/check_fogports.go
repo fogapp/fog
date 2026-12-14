@@ -38,7 +38,7 @@ func (sc *Scanner) checkFogPortTaken(_ context.Context, sn *snapshot) report {
 		rep.findings = append(rep.findings, store.IssueFinding{
 			Kind: "fog-port-taken", AppID: a.app.ID, AppName: a.app.Name, Severity: "critical",
 			Title: fmt.Sprintf("%s publishes %s of fog's own", a.app.Name, plural(held, "a port", "ports")),
-			Detail: fmt.Sprintf("%s publishes host %s, which %s. Docker starts apps before fog at boot, so it would take the port first and answer in fog's place. fog no longer deploys or starts it, and stops it if it runs.",
+			Detail: fmt.Sprintf("%s publishes host %s, which %s. It could take the port before fog's own service and answer in its place. fog no longer deploys or starts it, and stops it if it runs.",
 				a.app.Name, strings.Join(held, ", "), strings.Join(dedupe(owners), " and ")+" "+plural(dedupe(owners), "holds", "hold")),
 			Fix:    "Publish it on other host ports, then deploy it.",
 			FixURL: "/apps/" + a.app.Name + "/config",

@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { AppSpec, AuxService, Connection, NasShare } from "../api";
+import type { AppSpec, AuxService, Connection, Device, LanAccess, NasShare } from "../api";
 import AppFolderChoices from "./AppFolderChoices";
 import Field, { control, controlArea } from "./Field";
 import PathBrowser from "./PathBrowser";
 import { useFilesStatus } from "../lib/useFiles";
+import { useApps } from "../lib/useApps";
+import { prescribedFolders } from "../lib/arrangement";
 import { validateGitRepo } from "../lib/gitUrl";
 import { APPS_DIR, CONTENT_DIR, applyPlacement, defaultContentFolder, driveAreaOf, AREA_LABELS, placementOf, type VolumePlacement, type PlacementContext } from "../lib/volumePlacement";
 import { nasQuery, subscriptionsQuery } from "../queries";
@@ -15,6 +17,11 @@ import { Hint as ControlHint } from "@/fog-ui/fog/hint";
 // Editable working copy: secrets are edited as key/value here; values are
 // sent separately from the spec (the spec only carries secret names).
 export interface SpecDraft {
+  // The spec this draft was read from. Everything the form has no field for
+  // (the app's start command, its deploy strategy, integrations, sign-in,
+  // and whatever a spec gains later) rides along from here, so a save that
+  // changes one variable can't quietly drop the rest.
+  base?: AppSpec;
   sourceType: "image" | "git";
   image: string;
   repo: string;
@@ -22,14 +29,18 @@ export interface SpecDraft {
   dockerfile: string;
   buildArgs: { k: string; v: string }[];
   env: { k: string; v: string }[];
-  secrets: { k: string; v: string; existing: boolean }[];
+  // existing: a value is stored. declared: the spec names it but nothing is
+  // stored yet (an optional secret left blank at install) — its name is the
+  // spec's, and a blank value leaves it unset rather than storing "".
+  secrets: { k: string; v: string; existing: boolean; declared?: boolean }[];
   // follows rides along untouched: wiring sets it, and a save from this form
   // must not quietly drop it.
   volumes: { name: string; mount: string; files: string; host: string; owner: string; readOnly: boolean; follows?: string }[];
   files: { name: string; mount: string; content: string }[];
   routes: { host: string; port: string; noBuffer: boolean; auth: boolean; lanOnly: boolean }[];
   ports: { port: string; hostPort: string; protocol: "tcp" | "udp" }[];
-  processes: { name: string; command: string }[];
+  // lan and devices are edited under App access, service by service.
+  processes: { name: string; command: string; lan?: LanAccess; devices?: Device[] }[];
   // Sidecar services pass through the editor untouched — they're part of
   // the app's template (its own database, broker), not a per-field edit.
   aux: AuxService[];
@@ -56,6 +67,12 @@ export interface SpecDraft {
   // The other apps it may call on the network, as a comma list
   // (AppSpec.reach): the operator's approval, one app at a time.
   reach: string;
+  // Where the app is filed in the sidebar and on Home (AppSpec.folder; ""
+  // is the Apps list), and the apps it depends on, as a comma list
+  // (AppSpec.dependencies): each is left out of the list while this app is
+  // installed.
+  folder: string;
+  dependencies: string;
   // Keep CAP_NET_RAW (AppSpec.acknowledgeRawSockets), which fog drops.
   acknowledgeRawSockets?: boolean;
   connection?: Connection;
@@ -67,6 +84,11 @@ export interface SpecDraft {
   // (lib/hostAccess). Each volume row toggles its own; a sidecar's ride
   // along untouched, like the sidecar.
   acknowledgeHostAccess: string[];
+  // The household-LAN addresses and host devices the operator approved for
+  // this app's processes and sidecars (AppSpec.acknowledgeLanAccess,
+  // acknowledgeDevices).
+  acknowledgeLanAccess: string[];
+  acknowledgeDevices: string[];
 }
 
 export function emptyDraft(): SpecDraft {
@@ -75,12 +97,14 @@ export function emptyDraft(): SpecDraft {
     env: [], secrets: [], volumes: [], files: [], routes: [], ports: [], processes: [], aux: [], release: "",
     pgDatabases: "", pgExtensions: "", pgInject: [], healthPath: "", memoryLimit: "", notes: "",
     updatePolicy: "manual", backupEnabled: false, backupBeforeUpdate: undefined,
-    backupHourUTC: "", backupMode: "", backupTimeout: "", uses: "", reach: "", acknowledgeHostAccess: [],
+    backupHourUTC: "", backupMode: "", backupTimeout: "", uses: "", reach: "", folder: "", dependencies: "", acknowledgeHostAccess: [],
+    acknowledgeLanAccess: [], acknowledgeDevices: [],
   };
 }
 
 export function draftFromSpec(spec: AppSpec, secretKeys: string[]): SpecDraft {
   return {
+    base: spec,
     sourceType: spec.source.type,
     image: spec.source.image ?? "",
     repo: spec.source.repo ?? "",
@@ -88,12 +112,17 @@ export function draftFromSpec(spec: AppSpec, secretKeys: string[]): SpecDraft {
     dockerfile: spec.source.dockerfile ?? "",
     buildArgs: Object.entries(spec.source.buildArgs ?? {}).map(([k, v]) => ({ k, v })),
     env: Object.entries(spec.env ?? {}).map(([k, v]) => ({ k, v })),
-    secrets: secretKeys.map((k) => ({ k, v: "", existing: true })),
+    // Stored secrets, then the ones the spec declares that have no value
+    // yet: leaving those out would drop them from the spec on the next save.
+    secrets: [
+      ...secretKeys.map((k) => ({ k, v: "", existing: true })),
+      ...(spec.secrets ?? []).filter((k) => !secretKeys.includes(k)).map((k) => ({ k, v: "", existing: false, declared: true })),
+    ],
     volumes: (spec.volumes ?? []).map((v) => ({ name: v.name, mount: v.mount, files: v.files ?? "", host: v.host ?? "", owner: v.owner ?? "", readOnly: !!v.readOnly, follows: v.follows })),
     files: (spec.files ?? []).map((f) => ({ ...f })),
     routes: (spec.routes ?? []).map((r) => ({ host: r.host ?? "", port: String(r.port), noBuffer: !!r.noBuffer, auth: !!r.auth, lanOnly: !!r.lanOnly })),
     ports: (spec.ports ?? []).map((p) => ({ port: String(p.port), hostPort: p.hostPort ? String(p.hostPort) : "", protocol: p.protocol ?? "tcp" })),
-    processes: (spec.processes ?? []).map((p) => ({ name: p.name, command: p.command.join(" ") })),
+    processes: (spec.processes ?? []).map((p) => ({ name: p.name, command: p.command.join(" "), lan: p.lan, devices: p.devices })),
     aux: spec.aux ?? [],
     release: (spec.release ?? []).join(" "),
     pgDatabases: (spec.needs?.postgres?.databases ?? []).join(", "),
@@ -110,20 +139,33 @@ export function draftFromSpec(spec: AppSpec, secretKeys: string[]): SpecDraft {
     backupTimeout: spec.backup?.timeout ?? "",
     uses: (spec.uses ?? []).join(", "),
     reach: (spec.reach ?? []).join(", "),
+    folder: spec.folder ?? "",
+    dependencies: (spec.dependencies ?? []).join(", "),
     acknowledgeRawSockets: spec.acknowledgeRawSockets,
     connection: spec.connection,
     network: spec.network,
     sealedPeer: spec.sealedPeer,
     acknowledgeHostAccess: spec.acknowledgeHostAccess ?? [],
+    acknowledgeLanAccess: spec.acknowledgeLanAccess ?? [],
+    acknowledgeDevices: spec.acknowledgeDevices ?? [],
   };
 }
 
 const splitList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
 const splitCmd = (s: string) => s.trim().split(/\s+/).filter(Boolean);
+// A command is edited as one line and split on spaces, which would break
+// apart an argument that holds spaces (sh -c "…"). Text nobody changed
+// goes back as the list it came from.
+const cmdOf = (text: string, original?: string[]) =>
+  original?.length && original.join(" ") === text ? original : splitCmd(text);
 
 export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<string, string> } {
   const dbs = splitList(d.pgDatabases);
+  const base = d.base;
+  const { postgres: _basePostgres, ...otherNeeds } = base?.needs ?? {};
   const spec: AppSpec = {
+    // First, so every field the form does edit is laid over it below.
+    ...base,
     source:
       d.sourceType === "git"
         ? {
@@ -155,20 +197,26 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
       })),
     processes: d.processes
       .filter((p) => p.name.trim() && p.command.trim())
-      .map((p) => ({ name: p.name.trim(), command: splitCmd(p.command) })),
+      .map((p) => ({
+        name: p.name.trim(), command: cmdOf(p.command, base?.processes?.find((b) => b.name === p.name.trim())?.command),
+        lan: p.lan?.address.trim() ? { address: p.lan.address.trim() } : undefined,
+        devices: p.devices?.length ? p.devices : undefined,
+      })),
     aux: d.aux.length ? d.aux : undefined,
-    release: d.release.trim() ? splitCmd(d.release) : undefined,
+    release: d.release.trim() ? cmdOf(d.release, base?.release) : undefined,
     needs: dbs.length
       ? {
+          ...otherNeeds,
           postgres: {
+            ...base?.needs?.postgres,
             databases: dbs,
             extensions: splitList(d.pgExtensions),
             inject: Object.fromEntries(d.pgInject.filter((e) => e.k.trim()).map((e) => [e.k.trim(), e.v.trim()])),
           },
         }
-      : undefined,
+      : Object.keys(otherNeeds).length ? otherNeeds : undefined,
     notes: d.notes.trim() || undefined,
-    health: d.healthPath.trim() ? { path: d.healthPath.trim() } : undefined,
+    health: d.healthPath.trim() ? { ...base?.health, path: d.healthPath.trim() } : undefined,
     memoryLimit: d.memoryLimit.trim() || undefined,
     updatePolicy: d.updatePolicy === "manual" ? undefined : d.updatePolicy,
     // Mode/timeout survive a disable so re-enabling doesn't silently demote a
@@ -186,16 +234,20 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
       : undefined,
     uses: splitList(d.uses).length ? splitList(d.uses) : undefined,
     reach: splitList(d.reach).length ? splitList(d.reach) : undefined,
+    folder: d.folder.trim() || undefined,
+    dependencies: splitList(d.dependencies).length ? [...new Set(splitList(d.dependencies))] : undefined,
     acknowledgeRawSockets: d.acknowledgeRawSockets || undefined,
     connection: d.connection,
     network: d.network,
     sealedPeer: d.sealedPeer,
     acknowledgeHostAccess: boundAcknowledgements(d),
+    acknowledgeLanAccess: askedAcknowledgements(d.acknowledgeLanAccess, lanServices(d).map((x) => x.lan?.address.trim() ?? "")),
+    acknowledgeDevices: askedAcknowledgements(d.acknowledgeDevices, lanServices(d).flatMap((x) => (x.devices ?? []).map((v) => v.path))),
   };
   // Only send secret values that were entered (blank = keep existing).
   const secrets: Record<string, string> = {};
   for (const s of d.secrets) {
-    if (s.k.trim() && (s.v !== "" || !s.existing)) secrets[s.k.trim()] = s.v;
+    if (s.k.trim() && (s.v !== "" || !(s.existing || s.declared))) secrets[s.k.trim()] = s.v;
   }
   return { spec, secrets };
 }
@@ -213,11 +265,112 @@ function boundAcknowledgements(d: SpecDraft): string[] | undefined {
   return out.length ? out : undefined;
 }
 
+// LanService is one process or sidecar, as the LAN and devices rows see it.
+interface LanService { kind: "process" | "aux"; index: number; name: string; lan?: LanAccess; devices?: Device[] }
+
+function lanServices(d: SpecDraft): LanService[] {
+  return [
+    ...d.processes.map((p, index) => ({ kind: "process" as const, index, name: p.name, lan: p.lan, devices: p.devices })),
+    ...d.aux.map((a, index) => ({ kind: "aux" as const, index, name: a.name, lan: a.lan, devices: a.devices })),
+  ];
+}
+
+// askedAcknowledgements keeps the acknowledgements a service still asks
+// for: the server refuses one nothing uses, so a cleared address or a
+// removed device takes its acknowledgement with it.
+function askedAcknowledgements(acks: string[], asked: string[]): string[] | undefined {
+  const out = acks.filter((a) => asked.includes(a));
+  return out.length ? out : undefined;
+}
+
+// Devices are edited as a comma list, each "host path" or "host path=path
+// in the container".
+function formatDevices(devs?: Device[]): string {
+  return (devs ?? []).map((v) => (v.mount ? `${v.path}=${v.mount}` : v.path)).join(", ");
+}
+
+function parseDevices(text: string): Device[] {
+  return text.split(",").map((t) => t.trim()).filter(Boolean).map((t) => {
+    const [path, mount] = t.split("=").map((x) => x.trim());
+    return mount ? { path, mount } : { path };
+  });
+}
+
+// LanDevicesEditor gives a worker process or a sidecar a place on the
+// household LAN and hands it host devices. Each row is approved on its own:
+// the checkbox is the operator's say, and an edit withdraws it.
+function LanDevicesEditor({ draft, set }: EditorProps) {
+  const services = lanServices(draft).filter((s) => s.name.trim());
+  if (services.length === 0) return null;
+  const update = (s: LanService, patch: { lan?: LanAccess; devices?: Device[] }) => {
+    const next = { lan: s.lan, devices: s.devices, ...patch };
+    if (s.kind === "process") {
+      set({ processes: draft.processes.map((p, i) => (i === s.index ? { ...p, ...next } : p)) });
+    } else {
+      set({ aux: draft.aux.map((a, i) => (i === s.index ? { ...a, ...next } : a)) });
+    }
+  };
+  return (
+    <div className="space-y-2">
+      <Hint>
+        Home network and devices: a worker process or a sidecar can be given its own address on your home network (to
+        find and be found by the devices on it) and a serial adapter or GPU of this server's. Pick an address your
+        router never hands out.
+      </Hint>
+      {services.map((s) => {
+        const address = s.lan?.address.trim() ?? "";
+        const paths = (s.devices ?? []).map((v) => v.path);
+        const asks = address !== "" || paths.length > 0;
+        const approved = asks
+          && (address === "" || draft.acknowledgeLanAccess.includes(address))
+          && paths.every((p) => draft.acknowledgeDevices.includes(p));
+        return (
+          <div key={`${s.kind}-${s.name}`} className="flex flex-wrap items-center gap-2">
+            <span className="w-32 truncate text-sm text-ink" title={s.name}>{s.name}</span>
+            <input className={`${rowInput} w-40 font-mono`} placeholder="192.168.1.240" aria-label={`${s.name} home network address`}
+              value={s.lan?.address ?? ""}
+              onChange={(ev) => update(s, { lan: ev.target.value ? { address: ev.target.value } : undefined })} />
+            <input className={`${rowInput} min-w-0 flex-1 font-mono`} placeholder="/dev/serial/by-id/usb-…" aria-label={`${s.name} devices`}
+              defaultValue={formatDevices(s.devices)}
+              onBlur={(ev) => update(s, { devices: parseDevices(ev.target.value) })} />
+            <label className="flex items-center gap-2 text-sm text-ink-muted"
+              title="On your home network it can see and talk to every device there. A device it is handed is this server's own hardware.">
+              <input type="checkbox" checked={approved} disabled={!asks}
+                onChange={(ev) => set({
+                  acknowledgeLanAccess: [
+                    ...draft.acknowledgeLanAccess.filter((a) => a !== address),
+                    ...(ev.target.checked && address ? [address] : []),
+                  ],
+                  acknowledgeDevices: [
+                    ...draft.acknowledgeDevices.filter((p) => !paths.includes(p)),
+                    ...(ev.target.checked ? paths : []),
+                  ],
+                })} />
+              Allow
+            </label>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // volumeAckKey is what a volume's acknowledgement is spelled as: its host
 // path, or its Drive folder (no leading slash); "" for neither.
 const volumeAckKey = (v: VolumeDraft) => (v.host.trim() ? cleanHostPath(v.host) : v.files.trim() ? cleanDriveRel(v.files) : "");
 
 const rowInput = control;
+
+// One width for a list's name column: wide enough to read its longest name
+// whole (PAPERCLIP_TOOL_ACTION_SIGNING_SECRET is 36 letters), never under
+// the old fixed 12rem, and never more than half the row, so the value keeps
+// its share on a narrow screen. Names are set in mono, which is what makes
+// a count of letters a width.
+const keyInput = `${rowInput} shrink-0 font-mono text-[13px]`;
+function keyWidth(keys: string[]): React.CSSProperties {
+  const longest = Math.max(0, ...keys.map((k) => k.length));
+  return { width: `clamp(12rem, calc(${longest + 1}ch + 1.5rem), 50%)` };
+}
 
 function AddBtn({ onClick, label }: { onClick: () => void; label: string }) {
   return (
@@ -591,9 +744,9 @@ export function EnvEditor({ draft, set }: EditorProps) {
     <div className="space-y-2">
       {draft.env.map((e, i) => (
         <div key={i} className="flex gap-2">
-          <input className={`${rowInput} w-48`} placeholder="KEY" value={e.k}
+          <input className={keyInput} style={keyWidth(draft.env.map((x) => x.k))} placeholder="KEY" value={e.k}
             onChange={(ev) => set({ env: draft.env.map((x, j) => (j === i ? { ...x, k: ev.target.value } : x)) })} />
-          <input className={`${rowInput} flex-1`} placeholder="value" value={e.v}
+          <input className={`${rowInput} min-w-0 flex-1`} placeholder="value" value={e.v}
             onChange={(ev) => set({ env: draft.env.map((x, j) => (j === i ? { ...x, v: ev.target.value } : x)) })} />
           <RemoveBtn onClick={() => set({ env: draft.env.filter((_, j) => j !== i) })} />
         </div>
@@ -609,9 +762,11 @@ export function SecretsEditor({ draft, set }: EditorProps) {
       <Hint>Encrypted at rest; injected as env vars at deploy. Leave the value blank to keep an existing secret.</Hint>
       {draft.secrets.map((s, i) => (
         <div key={i} className="flex gap-2">
-          <input className={`${rowInput} w-48`} placeholder="KEY" value={s.k} disabled={s.existing}
+          <input className={keyInput} style={keyWidth(draft.secrets.map((x) => x.k))} placeholder="KEY" value={s.k} disabled={s.existing || s.declared}
+            title={s.k}
             onChange={(ev) => set({ secrets: draft.secrets.map((x, j) => (j === i ? { ...x, k: ev.target.value } : x)) })} />
-          <input className={`${rowInput} flex-1`} type="password" placeholder={s.existing ? "•••••• (unchanged)" : "value"} value={s.v}
+          <input className={`${rowInput} min-w-0 flex-1`} type="password" value={s.v}
+            placeholder={s.existing ? "•••••• (unchanged)" : s.declared ? "not set — leave blank to keep it unset" : "value"}
             onChange={(ev) => set({ secrets: draft.secrets.map((x, j) => (j === i ? { ...x, v: ev.target.value } : x)) })} />
           <RemoveBtn onClick={() => set({ secrets: draft.secrets.filter((_, j) => j !== i) })} />
         </div>
@@ -654,6 +809,7 @@ export function AccessEditor({ draft, set }: EditorProps) {
           onChange={(ev) => set({ acknowledgeRawSockets: ev.target.checked })} />
         Allow raw sockets (a DHCP server, a network scanner)
       </label>
+      <LanDevicesEditor draft={draft} set={set} />
       <label className="block text-sm text-ink-muted"
         title="Apps share no network. This app reaches another only if it is named here (or connected on the Integrations tab) — never just because a setting mentions it.">
         Apps it may call on the network
@@ -801,6 +957,49 @@ export function NotesEditor({ draft, set }: EditorProps) {
   );
 }
 
+// Where the app sits in the sidebar and on Home. Neither field changes how
+// the app runs, so a save here needs no deploy.
+export function OrganizationEditor({ draft, set }: EditorProps) {
+  const apps = useApps({ staleTime: 30_000 });
+  return (
+    <div className="max-w-lg space-y-4">
+      <FolderField value={draft.folder} onChange={(folder) => set({ folder })} folders={prescribedFolders(apps.data ?? [])} />
+      <Field
+        label="Depends on"
+        value={draft.dependencies}
+        onChange={(e) => set({ dependencies: e.target.value })}
+        placeholder="sabnzbd, another-app"
+        hint="Apps that exist to serve this one, by name, separated by commas. Each is left out of the sidebar and Home and listed on this app's page, unless someone adds it to their own sidebar; search still finds it."
+      />
+    </div>
+  );
+}
+
+// The folder an app is filed in: free text, with the folders already in
+// use offered as it is typed, so one folder is not spelled two ways.
+export function FolderField({ value, onChange, folders }: { value: string; onChange: (v: string) => void; folders: string[] }) {
+  // Infrastructure is the folder fog's own apps prescribe: always offered.
+  const offered = [...new Set(["Infrastructure", ...folders])];
+  return (
+    <>
+      <Field
+        label="Folder"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        list="app-folders"
+        maxLength={32}
+        placeholder="None: in the Apps list"
+        hint="Where the app starts in the sidebar and on Home, for everyone. Each person can move it, and rename or hide the folder, in their own sidebar (Settings › Preferences › Sidebar)."
+      />
+      <datalist id="app-folders">
+        {offered.map((f) => (
+          <option key={f} value={f} />
+        ))}
+      </datalist>
+    </>
+  );
+}
+
 export function FilesEditor({ draft, set }: EditorProps) {
   return (
     <div className="space-y-2">
@@ -853,6 +1052,11 @@ export default function SpecEditor({ draft, onChange, source = true, app = "" }:
             <p key={a.name} className="text-sm text-ink-muted">
               <span className="font-medium text-ink">{a.name}</span>
               <span className="ml-2 font-mono text-xs text-ink-muted">{a.image}</span>
+              {(a.mounts ?? []).length > 0 && (
+                <span className="ml-2 text-xs text-ink-muted">
+                  also mounts {(a.mounts ?? []).map((m) => m.volume).join(", ")}
+                </span>
+              )}
             </p>
           ))}
         </Section>
@@ -869,6 +1073,7 @@ export default function SpecEditor({ draft, onChange, source = true, app = "" }:
       )}
 
       <RuntimeEditor {...props} />
+      <Section title="Organization"><OrganizationEditor {...props} /></Section>
       <NotesEditor {...props} />
 
       {showFiles ? (

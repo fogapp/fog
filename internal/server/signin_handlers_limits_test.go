@@ -173,6 +173,10 @@ func TestCredentialsChangeOnlyWithAFreshProof(t *testing.T) {
 
 	srv, h := newTestServer(t)
 	op := setup(t, h)
+	// Setup's own passkey has a rule of its own (setup_passkey_test.go).
+	if w := do(t, h, "POST", "/api/setup/guide/finish", "", withCookie(op)); w.Code != http.StatusOK {
+		t.Fatalf("finish setup: %d %s", w.Code, w.Body)
+	}
 	stale := func(c *http.Cookie) {
 		t.Helper()
 		execSQL(t, srv.store, fmt.Sprintf(`UPDATE people_sessions SET auth_time = '%s' WHERE token_digest = '%s'`,

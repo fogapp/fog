@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // fakeChown stands in for volumeChown: it appends each call to a log file,
@@ -251,6 +253,36 @@ func TestExecFileIsRenderedExecutable(t *testing.T) {
 		}
 		if st.Mode().Perm() != want {
 			t.Errorf("files/%s mode = %v, want %v", name, st.Mode().Perm(), want)
+		}
+	}
+}
+
+// Every app container, workers and sidecars too, renders with no restart
+// policy (RestartPolicy) — quoted, since a bare `no` is YAML's false and
+// compose refuses a boolean there.
+func TestEveryServiceRendersWithoutARestartPolicy(t *testing.T) {
+	m := &Materializer{DataDir: t.TempDir()}
+	spec := &AppSpec{
+		Source:    Source{Type: "image", Image: "x:latest"},
+		Processes: []Process{{Name: "worker", Command: []string{"w"}}},
+		Aux:       []AuxService{{Name: "redis", Image: "redis:7"}},
+	}
+	if err := m.Render("app", spec, nil, "x:latest", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(m.AppDir("app"), "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Services map[string]map[string]any `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, svc := range []string{"app", "app-worker", "redis"} {
+		if got, ok := doc.Services[svc]["restart"].(string); !ok || got != "no" {
+			t.Errorf("%s restart = %#v, want the string \"no\"", svc, doc.Services[svc]["restart"])
 		}
 	}
 }

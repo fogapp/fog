@@ -2,9 +2,11 @@
 // things that are about the person at the keyboard rather than the box —
 // appearance, which mode of fog they want, the fogd they are talking to,
 // sign out — then the inbox's bell and the settings cog, whose menu lists
-// the Settings areas (each with its pages' badges) and then the overview.
-// Fog is one
-// administrator in practice, so the "profile" is just the handle.
+// the Settings areas (each with its pages' badges), Updates, and then the
+// overview.
+// The avatar is the person's own picture and name, from Your profile —
+// the same ones every app that signs them in shows — and the head of its
+// menu (picture, name, handle) is the link to that page.
 //
 // The mode switch lives here because it has to be reachable from basic
 // mode, which hides everything else: one click to the menu, one to switch.
@@ -12,7 +14,7 @@
 
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Info, LogOut, Palette, Shuffle } from "lucide-react";
+import { CircleArrowUp, Info, LogOut, Palette, Shuffle } from "lucide-react";
 import { post } from "../api";
 import { errorText } from "./Async";
 import { useSettingToggle } from "../lib/useSettingToggle";
@@ -42,10 +44,16 @@ export default function Dock({ handle, basic }: { handle: string; basic?: boolea
   const counts = useInboxCounts();
   const attention = useSettingsAttention(!basic);
   const closeSheet = () => setOpenMobile(false);
+  const me = useQuery(meQuery);
 
   const dock = (
     <SidebarDock
-      user={{ name: handle }}
+      user={{
+        name: me.data?.displayName || handle,
+        detail: `@${handle}`,
+        image: me.data?.avatar,
+        link: <Link to={paths.profile} onClick={closeSheet} title="Your profile" />,
+      }}
       menu={<AccountItems basic={basic} onGo={closeSheet} />}
       notifications={basic ? undefined : { link: <InboxBellTrigger />, unread: counts.unviewed.total }}
       settings={
@@ -64,25 +72,41 @@ export default function Dock({ handle, basic }: { handle: string; basic?: boolea
 }
 
 // One item per Settings area; an area opens its first page. The badges
-// are its pages' own (apps overdue for a backup under Storage, updates
-// under Server), so the menu says which area the cog's dot is about.
+// are its pages' own (apps overdue for a backup under Storage), so the
+// menu says which area the cog's dot is about. Updates is the one page
+// with an item of its own, the page most often wanted on its own, and
+// carries its count itself rather than leaving it on Server.
+const UPDATES = "server/updates";
+
 function SettingsAreaItems({ pathname, onGo }: { pathname: string; onGo: () => void }) {
+  const updates = paths.settings(UPDATES);
+  const onUpdates = pathname === updates || pathname.startsWith(`${updates}/`);
   return (
     <>
       {SETTINGS_AREAS.map((a) => {
         const to = paths.settings(a.id);
-        const here = pathname === to || pathname.startsWith(`${to}/`);
+        const here = !onUpdates && (pathname === to || pathname.startsWith(`${to}/`));
         return (
           <DropdownMenuItem key={a.id} asChild>
             <Link to={to} onClick={onGo} aria-current={here ? "page" : undefined} className={here ? "font-medium text-accent" : undefined}>
               <span className="min-w-0 flex-1 truncate">{a.label}</span>
-              {a.pages.map((p) => (
-                <SettingsBadge key={p.id} to={`${a.id}/${p.id}`} />
-              ))}
+              {a.pages
+                .filter((p) => `${a.id}/${p.id}` !== UPDATES)
+                .map((p) => (
+                  <SettingsBadge key={p.id} to={`${a.id}/${p.id}`} />
+                ))}
             </Link>
           </DropdownMenuItem>
         );
       })}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem asChild>
+        <Link to={updates} onClick={onGo} aria-current={onUpdates ? "page" : undefined} className={onUpdates ? "font-medium text-accent" : undefined}>
+          <CircleArrowUp aria-hidden />
+          <span className="min-w-0 flex-1 truncate">Updates</span>
+          <SettingsBadge to={UPDATES} />
+        </Link>
+      </DropdownMenuItem>
     </>
   );
 }
@@ -122,7 +146,7 @@ function AccountItems({ basic, onGo }: { basic?: boolean; onGo: () => void }) {
     <>
       <DropdownMenuLabel className="text-xs font-normal text-ink-muted">Appearance</DropdownMenuLabel>
       <DropdownMenuRadioGroup value={pref} onValueChange={(p) => setTheme(p as ThemePref)}>
-        {(["system", "light", "dark"] as ThemePref[]).map((p) => (
+        {(["system", "light", "dark", "contrast"] as ThemePref[]).map((p) => (
           <DropdownMenuRadioItem key={p} value={p} className="capitalize">
             {p}
           </DropdownMenuRadioItem>

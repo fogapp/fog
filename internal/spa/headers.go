@@ -111,7 +111,9 @@ func finishFraming(h http.Header) {
 	sandboxed := false
 	for _, p := range csps {
 		if strings.Contains(p, "frame-ancestors") {
-			h.Set("X-Frame-Options", xfoFor(p))
+			if x := xfoFor(p); x != "" {
+				h.Set("X-Frame-Options", x)
+			}
 			return
 		}
 		for _, d := range strings.Split(p, ";") {
@@ -129,9 +131,23 @@ func finishFraming(h http.Header) {
 	h.Set("X-Frame-Options", "DENY")
 }
 
+// xfoFor is the X-Frame-Options that says what a policy's frame-ancestors
+// says, "" when it names origins of its own (an app's help, framed by the
+// app): X-Frame-Options can't name another origin, and a browser that knows
+// frame-ancestors ignores it anyway.
 func xfoFor(policy string) string {
-	if strings.Contains(policy, "frame-ancestors 'none'") {
-		return "DENY"
+	for _, d := range strings.Split(policy, ";") {
+		f := strings.Fields(d)
+		if len(f) == 0 || !strings.EqualFold(f[0], "frame-ancestors") {
+			continue
+		}
+		switch {
+		case len(f) == 2 && f[1] == "'none'":
+			return "DENY"
+		case len(f) == 2 && f[1] == "'self'":
+			return "SAMEORIGIN"
+		}
+		return ""
 	}
 	return "SAMEORIGIN"
 }

@@ -1,7 +1,7 @@
 # Fog as a Proxmox LXC container
 
 `proxmox-lxc.sh` builds a new Fog server as an LXC container on a Proxmox VE
-node: Debian 13, Docker, `fogd`, and the first-run wizard waiting on port
+node: Debian 13, Docker, `fogd`, and [setup](setup.md) waiting on port
 8080. It is the fastest way to get a Fog server — a couple of minutes, no
 image to build or flash — and the natural fit when the box you already own is
 a Proxmox host.
@@ -18,8 +18,8 @@ In the Proxmox web UI, open the node → **Shell**, and paste:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-lxc.sh)"
 ```
 
-You get a menu: **default settings** (CT at the next free id, `fog`, 2 cores,
-4 GB RAM, 32 GB disk, DHCP) or **advanced**, which asks for every value. Then
+You get a menu: **default settings** (CT at the next free id, `fog`, 4 cores,
+8 GB RAM, 64 GB disk, DHCP) or **advanced**, which asks for every value. Then
 it creates the container, installs into it, and prints the dashboard URL.
 
 Nothing is asked twice and nothing outside the new container is touched. If a
@@ -37,9 +37,9 @@ used, so the same script serves both. `--help` prints this table.
 | `--ctid N` | `FOG_CTID` | next free id |
 | `--hostname NAME` | `FOG_HOSTNAME` | `fog` — also `http://<name>.local` |
 | `--root-password PW` | `FOG_ROOT_PASSWORD` | none; use `pct enter` |
-| `--disk GB` | `FOG_DISK` | `32` |
-| `--cores N` | `FOG_CORES` | `2` |
-| `--ram MB` | `FOG_RAM` | `4096` |
+| `--disk GB` | `FOG_DISK` | `64` |
+| `--cores N` | `FOG_CORES` | `4` |
+| `--ram MB` | `FOG_RAM` | `8192` |
 | `--swap MB` | `FOG_SWAP` | `512` |
 | `--storage NAME` | `FOG_STORAGE` | asked, or the only `rootdir` storage |
 | `--template-storage NAME` | `FOG_TEMPLATE_STORAGE` | first `vztmpl` storage |
@@ -62,7 +62,7 @@ used, so the same script serves both. `--help` prints this table.
 | `--manifest-url URL` | `FOG_MANIFEST_URL` | resolved from `--source` |
 | `--raw-base URL` | `FOG_RAW_BASE` | resolved from `--source` (passed to `install.sh`; every installed file comes from the manifest) |
 | `--timezone TZ` | `FOG_TZ` | the node's timezone |
-| `--admin-user NAME` | `FOG_ADMIN_USER` | the web wizard creates it |
+| `--admin-user NAME` | `FOG_ADMIN_USER` | created in the browser |
 | `--admin-password PW` | `FOG_ADMIN_PASSWORD` | " |
 | `--server-name NAME` | `FOG_SERVER_NAME` | the hostname |
 | `--base-domain DOMAIN` | `FOG_BASE_DOMAIN` | none |
@@ -71,15 +71,15 @@ used, so the same script serves both. `--help` prints this table.
 
 ### Unattended
 
-Give `--admin-user` and `--admin-password` and the first-run wizard is
-completed for you (the same `POST /api/setup` the browser would send), so the
-dashboard is ready to sign in to when the script finishes:
+Give `--admin-user` and `--admin-password` and the account is created for you
+(the same `POST /api/setup` the browser would send). Sign in when the script
+finishes, and [the rest of setup](setup.md) is waiting:
 
 ```sh
 FOG_ADMIN_PASSWORD='a long passphrase' \
   ./proxmox-lxc.sh --yes --ctid 210 --hostname mist \
     --ipv4 192.168.1.60/24 --gateway 192.168.1.1 \
-    --disk 64 --ram 8192 --admin-user admin --base-domain home.example.com
+    --disk 128 --ram 16384 --admin-user admin --base-domain home.example.com
 ```
 
 Passwords on the command line are visible in the node's process list — pass
@@ -165,7 +165,7 @@ this path over a VM.
 
 ```sh
 pct enter 210                    # a shell inside, from the node
-pct set 210 --memory 8192        # more RAM; --cores likewise
+pct set 210 --memory 16384        # more RAM; --cores likewise
 pct resize 210 rootfs +32G       # a bigger disk, online
 journalctl -u fogd -f            # inside the container
 pct destroy 210                  # discard the whole server

@@ -52,6 +52,11 @@ type homeApp struct {
 	UpdateAvailable bool     `json:"updateAvailable"`
 	OpenErrors      *int64   `json:"openErrors,omitempty"`
 	Contracts       []string `json:"contracts,omitempty"`
+	// Folder is where the app is filed, and DependencyOf the installed apps
+	// that name it as a dependency: fog's own pages leave such an app out
+	// of the list, and a start page may do the same.
+	Folder       string   `json:"folder,omitempty"`
+	DependencyOf []string `json:"dependencyOf,omitempty"`
 }
 
 type homeInbox struct {
@@ -151,7 +156,7 @@ func (s *Server) homeView(r *http.Request, self *store.App) (*homeView, error) {
 		a := homeApp{
 			Name: st.Name, Title: st.Name, State: st.State, DesiredState: st.DesiredState,
 			Healthy: st.Healthy, Deploying: st.Deploying, UpdateAvailable: st.UpdateAvailable,
-			OpenErrors: st.OpenErrors,
+			OpenErrors: st.OpenErrors, Folder: st.Folder, DependencyOf: st.DependencyOf,
 		}
 		if e, ok := listed[st.Name]; ok {
 			a.Title, a.Icon = e.Title, e.Logo

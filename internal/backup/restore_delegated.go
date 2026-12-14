@@ -224,6 +224,8 @@ func (m *Manager) delegatedRestoreFromPath(ctx context.Context, appName string, 
 	if stopErr != nil {
 		return fmt.Errorf("refusing to restore %s: it could not be stopped first (%v): %s", appName, stopErr, strings.TrimSpace(string(out)))
 	}
+	// Down on purpose until the restore starts it (superviseExits).
+	m.Engine.NoteStopped(appName)
 
 	if err := m.StageArtifact(appName, spec, artifactPath, confirmIdentity, forgetSecrets, "fog-restore"); err != nil {
 		return err

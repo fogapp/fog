@@ -650,10 +650,14 @@ socket_port_dropin() {
 }
 
 say "starting fogd $VERSION..."
+# The socket stops with fogd: while it listens, any request (a browser's
+# poll) starts the old fogd again, and the socket's restart then refuses
+# with "service already active" — read here as a failed start, and rolled
+# back.
 started=0
 if socket_port_dropin && systemctl daemon-reload && systemctl enable --quiet fogd.socket fogd \
-  && { systemctl stop fogd >/dev/null 2>&1 || true; } \
-  && systemctl restart fogd.socket && systemctl start fogd; then
+  && { systemctl stop fogd.socket fogd >/dev/null 2>&1 || true; } \
+  && systemctl start fogd.socket && systemctl start fogd; then
   sleep 5
   if systemctl is-active --quiet fogd; then started=1; fi
 fi

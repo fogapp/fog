@@ -44,11 +44,16 @@ func (s *Server) currentPerson(r *http.Request) *personCtx {
 	return p
 }
 
-// actor names who is making the request, for the audit log. Empty on an
-// unauthenticated one, which no audited handler is.
+// actor names who is making the request, for the audit log: the signed-in
+// person, or the admin token behind a request to /admin/v1 (api:<name>,
+// admin_handlers.go). Empty on an unauthenticated one, which no audited
+// handler is.
 func (s *Server) actor(r *http.Request) string {
 	if pc := s.currentPerson(r); pc != nil {
 		return pc.Person.Handle
+	}
+	if tok := adminTokenOf(r); tok != nil {
+		return AdminActorPrefix + ":" + tok.Name
 	}
 	return ""
 }
@@ -1102,7 +1107,7 @@ func (s *Server) webAuthnUser(p *store.Person) (waUser, []store.PersonCredential
 
 func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 	pc := s.currentPerson(r)
-	if !s.credentialSession(w, r, pc, true) {
+	if !s.credentialSession(w, r, pc, !s.setupsFirstPasskey(pc)) {
 		return
 	}
 	rp, err := people.RelyingParty(r, s.baseDomain(), s.householdName())
@@ -1127,7 +1132,7 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 	pc := s.currentPerson(r)
-	if !s.credentialSession(w, r, pc, true) {
+	if !s.credentialSession(w, r, pc, !s.setupsFirstPasskey(pc)) {
 		return
 	}
 	var req struct {

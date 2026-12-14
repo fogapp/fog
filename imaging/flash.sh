@@ -140,7 +140,7 @@ on macOS: brew install openssl@3). FOG_ALLOW_UNSIGNED=1 skips the check."
   # entry with sed so a bare rescue shell without python still works.
   ENTRY=$(tr -d '\n' < "$WORK/latest.json" | sed -n 's/.*"installer-x86_64"[^{]*{\([^}]*\)}.*/\1/p')
   [ -n "$ENTRY" ] || die "manifest has no installer-x86_64 artifact yet.
-Releases carry one unless cut with FOG_RELEASE_IMAGE=0.
+fog's public GitHub releases carry one; a private release only when cut with FOG_RELEASE_IMAGE=1.
 Or point at any hosted copy: FOG_IMAGE_URL=http://host/path/$IMG_NAME"
   IMG_URL=$(printf '%s' "$ENTRY" | sed -n 's/.*"url"[^"]*"\([^"]*\)".*/\1/p')
   IMG_SHA=$(printf '%s' "$ENTRY" | sed -n 's/.*"sha256"[^"]*"\([^"]*\)".*/\1/p')

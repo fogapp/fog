@@ -196,3 +196,59 @@ func (c *Client) NetworksByLabel(ctx context.Context, label string) ([]NetworkIn
 	err := c.get(ctx, "/networks?filters="+url.QueryEscape(string(filters)), &out)
 	return out, err
 }
+
+// LanNetwork is the household LAN as a Docker network: a macvlan on Parent.
+type LanNetwork struct {
+	Parent  string // the host interface
+	Subnet  string // its IPv4 network, as a prefix
+	Gateway string // the router
+}
+
+// lanDetail is the part of a macvlan network's inspect fog reads.
+type lanDetail struct {
+	Driver  string            `json:"Driver"`
+	Options map[string]string `json:"Options"`
+	IPAM    struct {
+		Config []struct {
+			Subnet string `json:"Subnet"`
+		} `json:"Config"`
+	} `json:"IPAM"`
+}
+
+// EnsureLanNetwork creates the macvlan network that is the household LAN,
+// if it doesn't exist. One that exists on another interface or subnet (the
+// machine moved networks) is refused, never reused: its containers would
+// hold addresses the LAN no longer has. Docker hands out no address on it
+// by itself — every container that joins names its own.
+func (c *Client) EnsureLanNetwork(ctx context.Context, name string, lan LanNetwork, labels map[string]string) error {
+	allocMu.Lock()
+	defer allocMu.Unlock()
+	var n lanDetail
+	err := c.get(ctx, "/networks/"+url.PathEscape(name), &n)
+	if err == nil {
+		subnet := ""
+		if len(n.IPAM.Config) > 0 {
+			subnet = n.IPAM.Config[0].Subnet
+		}
+		if n.Driver != "macvlan" || n.Options["parent"] != lan.Parent || subnet != lan.Subnet {
+			return fmt.Errorf("network %s exists for another LAN (%s on %s, not %s on %s); stop the apps on it, remove it with `docker network rm %s`, and fog will recreate it",
+				name, subnet, n.Options["parent"], lan.Subnet, lan.Parent, name)
+		}
+		return nil
+	}
+	if !hasStatus(err, http.StatusNotFound) {
+		return fmt.Errorf("checking network %s: %w", name, err)
+	}
+	body := map[string]any{
+		"Name": name, "Driver": "macvlan", "CheckDuplicate": true, "Labels": labels,
+		"Options": map[string]string{"parent": lan.Parent},
+		"IPAM": map[string]any{"Driver": "default", "Config": []map[string]string{
+			{"Subnet": lan.Subnet, "Gateway": lan.Gateway},
+		}},
+	}
+	err = c.do(ctx, c.http, http.MethodPost, "/networks/create", body, nil)
+	if err == nil || hasStatus(err, http.StatusConflict) {
+		return nil
+	}
+	return fmt.Errorf("creating network %s on %s: %w", name, lan.Parent, err)
+}

@@ -25,6 +25,7 @@ rules are the ones written here.
 catalog.yaml              the catalog itself
 apps/<id>/app.yaml        one app
 apps/<id>/<artwork>       the logo and screenshots app.yaml names
+packs.yaml                the uses setup offers, if the catalog has any
 ```
 
 Anything else in the repository (a README, CI) is ignored.
@@ -133,9 +134,31 @@ The parts most catalogs use:
   `files: Content/<Library>` (Movies, Music…). Any other folder is refused.
 - **`routes`**: at least one. The store installs apps people open.
 - **`aux`** sidecars for a database or broker the app brings with it, or
-  **`needs.postgres`** for a database in fog's shared Postgres.
+  **`needs.postgres`** for a database in fog's shared Postgres. Sidecars
+  sit on a private network of the app's own, so they can't reach fog's
+  shared Postgres; an app whose database is used from a sidecar brings
+  its own. A sidecar that must read another's files (an API and its
+  worker, both reading uploads) lists them under **`mounts`**:
+  `{volume: <a volume declared elsewhere in the spec>, mount: <path>}`.
+  The volume stays one volume, backed up once, and a volume declared
+  read-only is read-only wherever it is mounted. Since fog v0.15.3.
 - **`files`** with `content`: small config files or init hooks, written
   into the container.
+- **`folder`**: where the app is filed in the sidebar and on Home. Leave
+  it out for an app people open; an app that keeps a fog going rather than
+  being used for its own sake (a broker, a model server, a metrics store)
+  says `folder: Infrastructure`. Any short name is a folder, and the
+  operator may change it at install. It is where the app starts: each
+  person can move it, and rename, reorder or hide the folder, in their own
+  sidebar. Since fog v0.15.23.
+- **`dependencies`**: the apps this one runs on top of and that nobody
+  opens for their own sake, by id: `dependencies: [sabnzbd]`. While this
+  app is installed, each one named that is also installed is left out of
+  the sidebar and Home and listed on this app's page instead, unless a
+  person adds it to their own sidebar; search still finds it. It only moves where an app is listed: what this app may read
+  or reach is still `uses`, and offering to install one is still
+  `companions`. An app nothing depends on any more is listed again. Since
+  fog v0.15.23.
 
 ### `options`
 
@@ -157,8 +180,9 @@ asks nothing.
 
 Other apps offered alongside this one. A companion may be in any catalog the
 fog reads. It is offered only when every one of its options can be answered
-without asking (a default, a generator, or the timezone). Otherwise fog
-drops it from the offer and reports why.
+without asking (a default, a generator, or the timezone), or is `advanced`
+and not `required`, so it may stay blank. Otherwise fog drops it from the
+offer and reports why.
 
 ### Artwork
 
@@ -182,6 +206,68 @@ a fog's operator may host themselves. The clone URL then comes from that
 fog's settings (Add app › App store › the cog › First-party app source),
 and the entry's `publicRepo` (e.g. Fin's `https://github.com/fogapp/fin.git`) is
 the fallback when there is none.
+
+## `packs.yaml`
+
+Setup asks how a person will use fog, and installs the apps
+for each answer. Each answer is a pack:
+
+```yaml
+packs:
+  - id: video
+    title: Watch videos              # an answer to the question
+    blurb: Download and watch TV, movies and YouTube.
+    apps: [stream, hook]
+  - id: developer
+    title: Install developer tools
+    blurb: Monitoring, Git hosting and builds.
+    apps: [glass, gitea, devop]
+    extra: true                      # offered apart, after the uses
+  - id: ai
+    title: Enable AI
+    blurb: Lets apps summarize, sort and answer.
+    apps: [think]
+    keyApps: [net, chat]             # can use a provider's key through it
+    extra: true
+
+firstSteps:                          # what is left for a person, by app
+  sabnzbd: Add your news server
+
+needsDomain: [fin, chat]             # nobody can sign in to these without a domain
+```
+
+- `apps` names only what the pack is about, from any catalog the fog reads.
+  Each app's `default: true` companions come with it, installed first, so
+  Hook brings SABnzbd without the pack saying so.
+- Choosing several packs installs every app in them once.
+- Connections aren't listed either. Each app declares the apps it
+  [wants](integrations-contract.md#wants), and that is what there is to
+  connect among the ones installed.
+- A pack is offered whole or not at all. Each of its apps must install
+  without asking anything, as a companion must; a pack that names one that
+  can't, or that no catalog has, is left out and reported in the app store's
+  settings. One with an app this fog has no source for is left out too, and
+  one this machine can't run is shown with the reason.
+- If two catalogs have a pack with the same id, the one higher in the list
+  wins.
+- `keyApps`, on the pack that enables AI, names the apps that can ask an
+  outside provider's models through the pack's app. Setup shows which of them
+  were chosen beside the field for the provider's key, and has those allowed
+  to use it. Leave out an app that promises never to ask a model outside the
+  house. The pack's app takes the key in an option called
+  `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`, and the apps allowed it in one
+  called `THINK_SERVER_FRONTIER_APPS`.
+- `firstSteps` says, in a few words that start with a verb, what a person has
+  to do in an app once it is running. Setup's last screen lists them. An app
+  that needs nothing isn't in it.
+- `needsDomain` names the apps, from any catalog, that nobody could sign in to
+  on a fog without a domain: those with no sign-in but fog's, and those whose own
+  passkeys need an https address. The store and setup say so and don't install
+  them until there is one. An older fog refuses a `packs.yaml` with this key, and
+  does without the packs.
+
+It is a file of its own because a fog older than packs ignores a file it
+doesn't know, and would refuse a `catalog.yaml` with a key it doesn't.
 
 ## How a fog reads a catalog
 

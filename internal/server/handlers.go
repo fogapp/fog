@@ -169,12 +169,15 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done, _ := s.store.GetSetting(store.SettingSetupDone)
-	writeJSON(w, http.StatusOK, setupStatus{NeedsSetup: n == 0, SetupDone: done == "1", Version: config.Version})
+	writeJSON(w, http.StatusOK, setupStatus{NeedsSetup: n == 0, SetupDone: done == "1", Guide: s.guideOpen(), Version: config.Version})
 }
 
 // setupStatus is what /api/setup/status answers: whether the box still
 // wants its first operator, and which fog it is.
 type setupStatus struct {
+	// Guide: an operator exists, and the rest of setup (the guide) is still
+	// to be finished.
+	Guide      bool   `json:"guide"`
 	NeedsSetup bool   `json:"needsSetup"`
 	SetupDone  bool   `json:"setupDone"`
 	Version    string `json:"version"`
@@ -248,6 +251,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		s.store.SetSetting(store.SettingBaseDomain, strings.ToLower(strings.TrimSpace(req.BaseDomain)))
 	}
 	s.store.SetSetting(store.SettingSetupDone, "1")
+	s.store.SetSetting(store.SettingSetupGuide, store.GuideOpen)
+	if err := backup.ScheduleNightly(s.store, time.Now()); err != nil {
+		s.log.Error("setup: nightly backups aren't scheduled", "err", err)
+	}
 	s.auditAs(handle, "setup.complete", "", nil)
 
 	token, _, err := s.mintPersonSession(r, personID, 0, "web", "pwd")
@@ -324,6 +331,7 @@ func (s *Server) handleSetupClaim(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	pc := s.currentPerson(r)
 	writeJSON(w, http.StatusOK, meView{
+		Avatar:      pc.Person.Avatar,
 		DisplayName: pc.Person.DisplayName,
 		Handle:      pc.Person.Handle,
 		Operator:    pc.Operator,
@@ -335,6 +343,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // decides which shell the UI mounts. Its fields are in alphabetical order,
 // as they came out when this was built as a map.
 type meView struct {
+	// Avatar is the person's picture on fog's own origin, if they set one.
+	Avatar      string `json:"avatar,omitempty"`
 	DisplayName string `json:"displayName"`
 	Handle      string `json:"handle"`
 	Operator    bool   `json:"operator"`

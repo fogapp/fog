@@ -119,7 +119,7 @@ export function SignInTab({ name }: { name: string }) {
           {view.mode === "oidc" && (
             <p className="text-cell text-ink">
               {name} signs people in with fog <Pill tone="ok">fog-signin/1</Pill>
-              <span className="mt-1 block text-hint text-ink-muted">Each person uses their fog passkey. {name} learns who they are and the role you give them here.</span>
+              <span className="mt-1 block text-hint text-ink-muted">Each person uses their fog passkey, or their password if they have none. {name} learns who they are and the role you give them here.</span>
             </p>
           )}
           {view.mode === "gate" && (
@@ -224,7 +224,7 @@ export function SignInTab({ name }: { name: string }) {
             <Kv label="Issuer" action={view.issuer ? <CopyButton text={view.issuer} /> : undefined}><span className="font-mono text-cell">{view.issuer || "—"}</span></Kv>
             <Kv label="Client id"><span className="font-mono text-cell">{view.client.clientId}</span></Kv>
             {view.client.redirectUris.map((u) => <Kv key={u} label="Redirect"><span className="font-mono text-cell">{u}</span></Kv>)}
-            {view.client.requiredAcr && <Kv label="Requires"><span className="text-cell">a passkey</span></Kv>}
+            {view.client.requiredAcr && <Kv label="Requires"><span className="text-cell">a passkey, from anyone who has one</span></Kv>}
             {rotate.isSuccess && rotate.variables === true && (
               <p className="mt-2 text-hint text-ink-muted">
                 The old secret no longer works. {rotate.data?.redeploying ? `${name} is redeploying with the new one; sign-in returns when it's done.` : `${name} can't sign anyone in until it is redeployed with the new one.`}

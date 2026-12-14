@@ -29,6 +29,12 @@ export default function PlanPanel({ detail, onCase }: { detail: CaseDetail; onCa
     onSuccess: (d) => { onCase(d); },
     onError: err.fail("Couldn't apply the plan"),
   });
+  const share = useMutation({
+    mutationFn: () => post<{ revision: number }>(`${base}/share-fit`, {}),
+    onMutate: err.clear,
+    onError: err.fail("Couldn't share the fit"),
+  });
+  const fromPatch = c.source?.startsWith("patch:") && (c.status === "watching" || c.status === "closed");
   const canPlan = !c.running && (c.status === "proposed" || c.status === "waiting" || c.status === "planned");
   return (
     <div className="space-y-3 rounded-lg border border-accent/30 p-3">
@@ -53,6 +59,18 @@ export default function PlanPanel({ detail, onCase }: { detail: CaseDetail; onCa
           <ol className="list-decimal space-y-1 pl-5 text-sm text-ink">
             {plan.steps.map((s, i) => <li key={i}>{s}</li>)}
           </ol>
+          {plan.envelope && (
+            <div className={`rounded-md border p-2 text-xs ${plan.envelope.inside_envelope && plan.envelope.clean ? "border-ok/30 text-ok" : "border-warn/40 text-warn"}`}>
+              {plan.envelope.inside_envelope
+                ? plan.envelope.clean ? "Patch checked the fit: it stays inside the recipe's envelope, and its scan is clean." : "Patch checked the fit: inside the recipe's envelope, but its scan found problems:"
+                : "Patch checked the fit: it goes outside the recipe's envelope:"}
+              {plan.envelope.findings.length > 0 && (
+                <ul className="mt-1 list-disc pl-5">
+                  {plan.envelope.findings.map((f, i) => <li key={i}>{f.message}{f.path ? ` (${f.path}${f.line ? `:${f.line}` : ""})` : ""}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
           {c.status === "planned" && (
             <div className="flex gap-2">
               <Button size="sm" variant="primary" disabled={approve.isPending} onClick={() => approve.mutate()}>
@@ -62,6 +80,18 @@ export default function PlanPanel({ detail, onCase }: { detail: CaseDetail; onCa
             </div>
           )}
           {c.status === "applying" && <p className="text-xs text-accent">Applying…</p>}
+        </div>
+      )}
+      {fromPatch && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+          {share.data ? (
+            <span className="text-ok">Shared with the patch's author as proposed revision {share.data.revision}.</span>
+          ) : (
+            <>
+              <span className="flex-1">This fit holds here. Share it with the patch's author on Patch, so other fogs on this version get it without fitting it again?</span>
+              <Button size="sm" disabled={share.isPending} onClick={() => share.mutate()}>{share.isPending ? "Sharing…" : "Share the fit"}</Button>
+            </>
+          )}
         </div>
       )}
       <ErrorLine error={err.error} />

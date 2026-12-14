@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { useTheme } from "../theme";
 import { control } from "./Field";
+import type { PostgresNeed } from "../api.gen";
 
 // xterm paints its own canvas, so it can't inherit the page's tokens — it
 // gets a palette per theme instead. The dark one is the screen-within-a-page
@@ -23,10 +24,24 @@ const TERM_THEME = {
   },
 } as const;
 
-export default function Terminal({ appName }: { appName: string }) {
+const TEMPLATES = ["/bin/sh", "bash", "bundle exec rails console", "bin/rails dbconsole"];
+
+// A session is the websocket endpoint it runs on, relative to the app:
+// a command in the app's container, or psql on one of its managed
+// databases. psql runs in fog's database cluster, signed in as the app's
+// own role (internal/pg/console.go), so it needs neither a client in the
+// app's image nor the connection details from anyone.
+const execSession = (cmd: string) => `exec?cmd=${encodeURIComponent(cmd)}`;
+const psqlSession = (db: string) => `psql?db=${encodeURIComponent(db)}`;
+
+export default function Terminal({ appName, postgres }: { appName: string; postgres?: PostgresNeed }) {
   const { theme } = useTheme();
   const [cmd, setCmd] = useState("/bin/sh");
   const [running, setRunning] = useState(false);
+  // The session running now. Restart runs the command box, as it always
+  // has, unless this is psql, which a button started without touching the
+  // box: then Restart reopens it.
+  const sessionRef = useRef("");
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -56,8 +71,9 @@ export default function Terminal({ appName }: { appName: string }) {
     setRunning(false);
   }
 
-  function start(command: string) {
+  function start(session: string) {
     stop();
+    sessionRef.current = session;
     termRef.current?.dispose();
     const term = new XTerm({
       fontSize: 13,
@@ -73,7 +89,7 @@ export default function Terminal({ appName }: { appName: string }) {
 
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(
-      `${proto}://${window.location.host}/api/apps/${appName}/exec?cmd=${encodeURIComponent(command)}`,
+      `${proto}://${window.location.host}/api/apps/${appName}/${session}`,
     );
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
@@ -101,6 +117,8 @@ export default function Terminal({ appName }: { appName: string }) {
     winResizeRef.current = onWinResize;
   }
 
+  const databases = postgres?.databases ?? [];
+
   useEffect(() => {
     if (termRef.current) termRef.current.options.theme = TERM_THEME[theme];
   }, [theme]);
@@ -113,11 +131,11 @@ export default function Terminal({ appName }: { appName: string }) {
         <input
           value={cmd}
           onChange={(e) => setCmd(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && start(cmd)}
+          onKeyDown={(e) => e.key === "Enter" && start(execSession(cmd))}
           className={`${control} flex-1 font-mono`}
           placeholder="/bin/sh"
         />
-        <button onClick={() => start(cmd)}
+        <button onClick={() => start(running && sessionRef.current.startsWith("psql") ? sessionRef.current : execSession(cmd))}
           className="rounded-md bg-accent px-3 py-1.5 text-sm font-semibold text-accent-on hover:bg-accent-hover">
           {running ? "Restart" : "Connect"}
         </button>
@@ -128,10 +146,17 @@ export default function Terminal({ appName }: { appName: string }) {
         )}
       </div>
       <div className="flex gap-2 text-xs">
-        {["/bin/sh", "bash", "bundle exec rails console", "bin/rails dbconsole"].map((c) => (
-          <button key={c} onClick={() => { setCmd(c); start(c); }}
+        {TEMPLATES.map((c) => (
+          <button key={c} onClick={() => { setCmd(c); start(execSession(c)); }}
             className="rounded border border-hair px-2 py-0.5 text-ink-muted hover:text-ink">
             {c}
+          </button>
+        ))}
+        {databases.map((db) => (
+          <button key={db} onClick={() => start(psqlSession(db))}
+            title={`psql on ${db}, signed in as the app's own database role`}
+            className="rounded border border-hair px-2 py-0.5 text-ink-muted hover:text-ink">
+            {databases.length > 1 ? `psql ${db}` : "psql"}
           </button>
         ))}
       </div>

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -52,6 +53,7 @@ type Server struct {
 	udp       *dns.Server
 	tcp       *dns.Server
 	bindErr   string
+	applied   bool                  // Apply has run at least once
 	lists     map[string]ListStatus // by list id: last fetch outcome
 
 	applyMu sync.Mutex // one Apply at a time
@@ -187,6 +189,32 @@ func (s *Server) Run(ctx context.Context) {
 	}
 }
 
+// WaitServing waits, for at most max, until the server has applied its
+// config and is answering when switched on. It says whether this machine's
+// lookups can go ahead: true at once when the server is off or already up,
+// false when it never came up in time.
+func (s *Server) WaitServing(ctx context.Context, max time.Duration) bool {
+	deadline := time.NewTimer(max)
+	defer deadline.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s.mu.RLock()
+		applied, enabled, bound := s.applied, s.cfg.Enabled, s.bound
+		s.mu.RUnlock()
+		if applied && (!enabled || bound != "") {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
 // Kick asks Run to re-apply the config now.
 func (s *Server) Kick() {
 	select {
@@ -200,6 +228,13 @@ func (s *Server) Kick() {
 func (s *Server) Apply(ctx context.Context) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	// Whatever this pass ends in, the server is now what its config says
+	// (WaitServing).
+	defer func() {
+		s.mu.Lock()
+		s.applied = true
+		s.mu.Unlock()
+	}()
 	cfg := Load(s.Store)
 	// The address is remembered: LANIP asks the routing table, and a
 	// machine whose uplink has just gone may have no route to ask about —
@@ -315,15 +350,29 @@ func explainBind(addr string, err error) string {
 
 // listen binds UDP and TCP on addr and starts serving.
 func (s *Server) listen(addr string) error {
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return err
+	// With port 0 (tests) TCP must take the port UDP was given, and the
+	// kernel picks that port among free UDP ports only: something else may
+	// hold it in TCP. Then another port is as good, so try again.
+	tries := 1
+	if _, port, err := net.SplitHostPort(addr); err == nil && port == "0" {
+		tries = 10
 	}
-	// With port 0 (tests) TCP must take the port UDP was given.
-	ln, err := net.Listen("tcp", pc.LocalAddr().String())
-	if err != nil {
+	var pc net.PacketConn
+	var ln net.Listener
+	for i := 1; ; i++ {
+		var err error
+		pc, err = net.ListenPacket("udp", addr)
+		if err != nil {
+			return err
+		}
+		ln, err = net.Listen("tcp", pc.LocalAddr().String())
+		if err == nil {
+			break
+		}
 		pc.Close()
-		return err
+		if i >= tries || !errors.Is(err, syscall.EADDRINUSE) {
+			return err
+		}
 	}
 	h := dns.HandlerFunc(s.serve)
 	udp := &dns.Server{PacketConn: pc, Handler: h, UDPSize: 1232}

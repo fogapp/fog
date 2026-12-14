@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
@@ -68,25 +69,34 @@ type snapshot struct {
 	driveExcludesOK bool
 	// descriptors holds each delegated app's contract descriptor as fetched
 	// this sweep, so the checks that read it ask the app once between them.
-	descriptors map[int64]descriptorResult
+	// Checks run concurrently over one snapshot, so descMu guards the map:
+	// an unguarded write here was a fatal "concurrent map writes" that took
+	// fogd down mid-sweep.
+	descMu      sync.Mutex
+	descriptors map[int64]*descriptorResult
 }
 
 type descriptorResult struct {
-	d   *backup.Descriptor
-	err error
+	once sync.Once
+	d    *backup.Descriptor
+	err  error
 }
 
 // descriptor is the app's contract descriptor, fetched at most once a sweep.
+// Concurrent callers for the same app wait on the one fetch.
 func (sc *Scanner) descriptor(ctx context.Context, sn *snapshot, a *appInfo) (*backup.Descriptor, error) {
-	if r, ok := sn.descriptors[a.app.ID]; ok {
-		return r.d, r.err
-	}
-	d, err := sc.FetchDescriptor(ctx, &a.app, a.spec)
+	sn.descMu.Lock()
 	if sn.descriptors == nil {
-		sn.descriptors = map[int64]descriptorResult{}
+		sn.descriptors = map[int64]*descriptorResult{}
 	}
-	sn.descriptors[a.app.ID] = descriptorResult{d, err}
-	return d, err
+	r, ok := sn.descriptors[a.app.ID]
+	if !ok {
+		r = &descriptorResult{}
+		sn.descriptors[a.app.ID] = r
+	}
+	sn.descMu.Unlock()
+	r.once.Do(func() { r.d, r.err = sc.FetchDescriptor(ctx, &a.app, a.spec) })
+	return r.d, r.err
 }
 
 func (sc *Scanner) buildSnapshot(ctx context.Context) (*snapshot, error) {

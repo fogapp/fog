@@ -12,11 +12,13 @@ import type { AppContainer, AppDetail as AppDetailT, AppStatus, DeployStatusResp
 import Button from "../../components/Button";
 import { formatBytes, peerLabel } from "../../lib/format";
 import { paths } from "../../lib/paths";
+import { useApps } from "../../lib/useApps";
+import { StateDot } from "../../components/StateBadge";
 import { useAppOffsite, useCatalogEntry, type AppVolume } from "../../lib/useAppData";
 import { federationQuery } from "../../queries";
 import { placementLabel } from "../../lib/volumePlacement";
 import { toneClass } from "../../lib/updates";
-import type { AppActions, AppModal } from "./Actions";
+import type { AppActions } from "./Actions";
 import { AddressGroup } from "./Address";
 import { NeedsGroup, useNeeds } from "./Overview";
 import { SourceLine } from "./Source";
@@ -26,7 +28,7 @@ import { Bar, Dot, Group, Key, Pill, SlotLink, whenShort } from "./cockpit";
 // lines, and at the left column's 36px they read as one list.
 const GAP = "mt-14";
 
-export function StandingColumn({ name, detail, status, statusKnown, container, containerError, deployStatus, volumes, filesStatus, actions, onOpen, onGoDrive, onGoFed, onGoLogs, onCancelRestore, onSaved }: {
+export function StandingColumn({ name, detail, status, statusKnown, container, containerError, deployStatus, volumes, filesStatus, actions, onUpdate, onGoDrive, onGoFed, onGoLogs, onCancelRestore, onSaved }: {
   name: string;
   detail: AppDetailT;
   status?: AppStatus;
@@ -37,7 +39,9 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
   volumes: AppVolume[];
   filesStatus?: FilesStatus;
   actions: AppActions;
-  onOpen: (m: AppModal) => void;
+  // Opens the update dialog; true when Shift was held, which opens it with
+  // the snapshot already left out.
+  onUpdate: (skipSnapshot: boolean) => void;
   onGoDrive: () => void;
   onGoFed: () => void;
   onGoLogs: () => void;
@@ -50,13 +54,14 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
   });
   return (
     <aside className="border-t border-hair px-4 py-[26px] pb-10 sm:px-6 lg:border-l lg:border-t-0 lg:px-[26px]">
-      <Version name={name} detail={detail} status={status} statusKnown={statusKnown} container={container} actions={actions} onOpen={onOpen} />
+      <Version name={name} detail={detail} status={status} statusKnown={statusKnown} container={container} actions={actions} onUpdate={onUpdate} />
       <NeedsGroup needs={needs} gap={GAP} first={false} />
       <AddressGroup name={name} detail={detail} status={status} gap={GAP} onSaved={onSaved} />
       <ContainerGroup detail={detail} status={status} container={container} containerError={containerError} />
       <DriveGroup volumes={volumes} filesStatus={filesStatus} onGoDrive={onGoDrive} />
       <FederationGroup name={name} volumes={volumes} onGoFed={onGoFed} />
-      <DependsOn name={name} detail={detail} volumes={volumes} filesStatus={filesStatus} />
+      <DependsOn name={name} detail={detail} status={status} volumes={volumes} filesStatus={filesStatus} />
+      <UsedBy status={status} />
     </aside>
   );
 }
@@ -65,9 +70,9 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
 // running and what is newer. The last update check's verdict heads it —
 // it is about this app's version, and kept out of the subheader, whose
 // one row it used to wrap.
-function Version({ name, detail, status, statusKnown, container, actions, onOpen }: {
+function Version({ name, detail, status, statusKnown, container, actions, onUpdate }: {
   name: string; detail: AppDetailT; status?: AppStatus; statusKnown: boolean; container?: AppContainer;
-  actions: AppActions; onOpen: (m: AppModal) => void;
+  actions: AppActions; onUpdate: (skipSnapshot: boolean) => void;
 }) {
   const isGit = detail.spec.source.type === "git";
   const ref = isGit
@@ -91,7 +96,7 @@ function Version({ name, detail, status, statusKnown, container, actions, onOpen
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
         {available && (
-          <Button size="sm" variant="primary" onClick={() => onOpen("update")} disabled={actions.updating || !actions.ready}>
+          <Button size="sm" variant="primary" onClick={(e) => onUpdate(e.shiftKey)} disabled={actions.updating || !actions.ready}>
             Update <Key>U</Key>
           </Button>
         )}
@@ -281,11 +286,51 @@ function FederationGroup({ name, volumes, onGoFed }: { name: string; volumes: Ap
   );
 }
 
-function DependsOn({ name, detail, volumes, filesStatus }: {
-  name: string; detail: AppDetailT; volumes: AppVolume[]; filesStatus?: FilesStatus;
+// The apps that name this one as a dependency. It is why the sidebar and
+// Home leave it out, so the page that is still its own says so, and says
+// where that can be changed.
+function UsedBy({ status }: { status?: AppStatus }) {
+  const parents = status?.dependencyOf ?? [];
+  if (parents.length === 0) return null;
+  return (
+    <Group title="Used by" gap={GAP}>
+      <div className="text-hint leading-[1.8] text-ink-muted">
+        {parents.map((p) => (
+          <div key={p}>
+            <Link to={paths.app(p)} className="text-ink hover:underline">{p}</Link> depends on it
+          </div>
+        ))}
+        <div className="text-ink-faint">
+          So it is listed there, not in the sidebar, unless you add it.{" "}
+          <Link to={paths.settings("preferences/sidebar")} className="underline hover:text-ink">Arrange</Link>
+        </div>
+      </div>
+    </Group>
+  );
+}
+
+function DependsOn({ name, detail, status, volumes, filesStatus }: {
+  name: string; detail: AppDetailT; status?: AppStatus; volumes: AppVolume[]; filesStatus?: FilesStatus;
 }) {
   const { entry, known } = useCatalogEntry(name);
+  const apps = useApps({ staleTime: 15_000 });
   const lines: { key: string; node: React.ReactNode }[] = [];
+  // The apps it names as dependencies lead: they are found here and not
+  // in the app list, so each is a link with its state.
+  const deps = status?.dependencies ?? [];
+  for (const d of deps) {
+    const dep = apps.data?.find((a) => a.name === d);
+    lines.push({
+      key: `dep:${d}`,
+      node: (
+        <span className="inline-flex items-center gap-1.5">
+          {dep && <StateDot app={dep} />}
+          <Link to={paths.app(d)} className="text-ink hover:underline">{d}</Link>
+          {dep && <span>· {dep.deploying ? "deploying" : dep.state === "running" && dep.healthy === false ? "unhealthy" : dep.state}</span>}
+        </span>
+      ),
+    });
+  }
   const onDrive = volumes.some((v) => v.rel !== undefined);
   if (onDrive) {
     lines.push({
@@ -311,6 +356,7 @@ function DependsOn({ name, detail, volumes, filesStatus }: {
     lines.push({ key: `aux:${a.name}`, node: <>Sidecar <span className="font-mono text-ink">{a.name}</span> · {a.image}</> });
   }
   for (const c of entry?.companions ?? []) {
+    if (deps.includes(c.id)) continue;
     lines.push({ key: `comp:${c.id}`, node: <>Works with <Link to={paths.app(c.id)} className="text-ink hover:text-ink">{c.id}</Link></> });
   }
   // Nothing real to say — every app is on the fog network — means no group,

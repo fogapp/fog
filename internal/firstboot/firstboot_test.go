@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"gitea.lan/matthew/fog/internal/backup"
 	"gitea.lan/matthew/fog/internal/store"
 	"gitea.lan/matthew/fog/internal/store/storetest"
 )
@@ -64,6 +65,7 @@ func TestConsumeAppliesAndRemoves(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		store.SettingSetupDone:   "1",
+		store.SettingSetupGuide:  store.GuideOpen,
 		store.SettingServerName:  "fog",
 		store.SettingClaimDigest: "abc123",
 		store.SettingClaimUser:   "matthew",
@@ -71,6 +73,9 @@ func TestConsumeAppliesAndRemoves(t *testing.T) {
 		if got, _ := st.GetSetting(key); got != want {
 			t.Errorf("setting %s = %q, want %q", key, got, want)
 		}
+	}
+	if hour, _ := st.GetSetting(backup.SettingBackupHourUTC); hour == "" {
+		t.Error("a new server's nightly backups aren't scheduled")
 	}
 	raw, _ := st.GetSetting(store.SettingClaimExpires)
 	exp, err := time.Parse(time.RFC3339, raw)

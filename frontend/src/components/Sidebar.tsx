@@ -1,6 +1,9 @@
 // The sidebar is the map of fog, and it is the same map on every page:
-// Home, Inbox, and Drive, every app, every peer under the Connect heading,
-// and Maintenance. Where you are inside an app is the app page's business —
+// Home, Inbox, and Drive, the apps and their folders, every peer under the
+// Connect heading, and Maintenance — in that order until the person
+// arranges it otherwise (Settings › Preferences › Sidebar,
+// lib/arrangement.ts): anything below Home can be moved or taken out, and
+// Home stays where it is. Where you are inside an app is the app page's business —
 // its tabs — so entering an app never redraws this column into something
 // else. Settings is the cog in the dock at the foot, beside the inbox's bell
 // and your account menu (fog-ui SIDEBAR.md, fog's standard for every app's
@@ -10,16 +13,19 @@
 // Basic mode keeps the one thing a household navigates by: the app list.
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FolderClosed, House, Inbox, LayoutGrid, Network, Search, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, Folder, FolderClosed, FolderOpen, House, Inbox, LayoutGrid, Network, Search, Wrench, type LucideIcon } from "lucide-react";
 import { Link, NavLink, useLocation, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import type { AppStatus } from "../api";
+import type { AppStatus, ShellApp } from "../api";
 import { useApps } from "../lib/useApps";
 import { useInboxCounts } from "../lib/useInbox";
 import { filesRelFromPath, paths } from "../lib/paths";
+import { useSidebarTheme } from "../theme";
 import { useFilePins, usePinActions } from "../lib/useFilePins";
 import { useSidebarFold } from "../lib/useSidebarFold";
 import { useStarredApps } from "../lib/useStarredApps";
+import { APPS, entryHidden, filedUnder, folderOfKey, isPageKey, layoutApps, topEntries, useArrangement } from "../lib/arrangement";
+import { liveDeploysQuery, setClosedDeploys, useClosedDeploys } from "../lib/deployTray";
 import { shellIcon, useShell } from "../lib/shell";
 import { peerLabel } from "../lib/format";
 import { Dot } from "../pages/app/cockpit";
@@ -38,6 +44,7 @@ import {
   SidebarRail,
   useSidebar,
 } from "../fog-ui/ui/sidebar";
+import { Spinner } from "./Async";
 import Badge from "./Badge";
 import Dock from "./Dock";
 import Logo from "./Logo";
@@ -95,48 +102,128 @@ function FoldButton({ fold }: { fold: Fold }) {
 
 export default function Sidebar({ handle, basic }: { handle: string; basic?: boolean }) {
   const closeSheet = useCloseSheet();
+  const own = useSidebarTheme();
   return (
     <FogSidebar collapsible="icon">
-      <SidebarBrand mark={<Logo className="h-5" />} name="fog" link={<Link to={paths.home} onClick={closeSheet} />} />
+      {/* The sidebar's surface, drawn here rather than left to fog-ui's own
+          wrapper so that in contrast mode it can be dark beside a light
+          page: the attributes re-point every token inside it, on the desk
+          and in the phone's sheet alike. */}
+      <div {...own} className="flex h-full w-full flex-col bg-sidebar text-sidebar-foreground">
+        <SidebarBrand mark={<Logo className="h-5" />} name="fog" link={<Link to={paths.home} onClick={closeSheet} />} />
 
-      <SidebarContent className="gap-0">
-        <nav aria-label="fog" className="contents">
-          {!basic && (
-            <SidebarGroup>
-              <SidebarMenu>
-                <PageRow to={paths.home} end label="Home" icon={House} />
-                <InboxRow />
-                <ShellRows />
-                <DriveGroup />
-              </SidebarMenu>
-            </SidebarGroup>
-          )}
+        <SidebarContent className="gap-0">
+          <nav aria-label="fog" className="contents">
+            <Nav basic={basic} />
+          </nav>
+        </SidebarContent>
 
-          <SidebarGroup>
-            <SidebarMenu>
-              <AppList />
-            </SidebarMenu>
-          </SidebarGroup>
-
-          {!basic && (
-            <SidebarGroup>
-              <SidebarMenu>
-                <PeerList />
-                <MaintenanceRow />
-              </SidebarMenu>
-            </SidebarGroup>
-          )}
-        </nav>
-      </SidebarContent>
-
-      <Dock handle={handle} basic={basic} />
+        {!basic && <HiddenDeploys />}
+        <Dock handle={handle} basic={basic} />
+      </div>
       <SidebarRail />
     </FogSidebar>
   );
 }
 
+// Everything between the brand and the dock, in the person's order. Fog's
+// pages and the apps are kept visibly apart, as they always were: a run of
+// pages is one group and a run of the Apps list and folders another, with
+// the sidebar's own gap between, wherever the person put them. Home leads
+// the first run of pages, or stands alone above the apps if they lead.
+// Basic mode keeps only the apps and their folders.
+function Nav({ basic }: { basic?: boolean }) {
+  const apps = useApps({ refetchInterval: 15000 });
+  const arrangement = useArrangement();
+  const starred = useStarredApps();
+  const shell = useShell().filter((a) => a.nav);
+  const maintenance = useQuery(maintenanceSettingsQuery).data?.enabled ?? false;
+  // While the Apps list's filter is open its matches are all in that
+  // list, so the folders step aside rather than show an app twice.
+  const [filtering, setFiltering] = useState(false);
+
+  const layout = useMemo(() => layoutApps(apps.data ?? [], arrangement, starred), [apps.data, arrangement, starred]);
+  const keys = topEntries(apps.data ?? [], arrangement, { shell: shell.map((a) => a.app), maintenance })
+    .filter((k) => !entryHidden(k, arrangement))
+    .filter((k) => !basic || !isPageKey(k))
+    .filter((k) => !(filtering && folderOfKey(k) !== undefined));
+
+  const runs: { pages: boolean; keys: string[] }[] = [];
+  for (const k of keys) {
+    const pages = isPageKey(k);
+    const last = runs[runs.length - 1];
+    if (last && last.pages === pages) last.keys.push(k);
+    else runs.push({ pages, keys: [k] });
+  }
+  const homeLeads = !basic && runs[0]?.pages === true;
+
+  const entry = (k: string) => {
+    const folder = folderOfKey(k);
+    if (folder !== undefined) {
+      return <FolderSection key={k} folder={folder} apps={layout.sections.find((s) => s.folder === folder)?.apps ?? []} />;
+    }
+    if (k.startsWith("shell:")) {
+      const a = shell.find((x) => x.app === k.slice(6));
+      return a ? <ShellRow key={k} app={a} /> : null;
+    }
+    switch (k) {
+      case APPS: return <AppList key={k} onFiltering={setFiltering} />;
+      case "inbox": return <InboxRow key={k} />;
+      case "drive": return <DriveGroup key={k} />;
+      case "docs": return <SidebarMenuItem key={k}><PageRow to={paths.docs} label="Docs" icon={BookOpen} /></SidebarMenuItem>;
+      case "connect": return <PeerList key={k} />;
+      case "maintenance": return <MaintenanceRow key={k} />;
+      default: return null;
+    }
+  };
+
+  const home = <SidebarMenuItem><PageRow to={paths.home} end label="Home" icon={House} /></SidebarMenuItem>;
+  return (
+    <>
+      {!basic && !homeLeads && (
+        <SidebarGroup>
+          <SidebarMenu>{home}</SidebarMenu>
+        </SidebarGroup>
+      )}
+      {runs.map((run, i) => (
+        <SidebarGroup key={run.keys[0]}>
+          <SidebarMenu>
+            {i === 0 && homeLeads && home}
+            {run.keys.map(entry)}
+          </SidebarMenu>
+        </SidebarGroup>
+      ))}
+    </>
+  );
+}
+
 // A page of fog's own: an icon and a name, lit while you are on it (or
 // anywhere under it, unless `end`).
+// Deploys still running after the deploy tray was closed on them: the one
+// sign, once the tray is out of the way, that they are — and the way back to
+// it. Gone when they finish or the tray is showing them again.
+function HiddenDeploys() {
+  const closed = useClosedDeploys();
+  const { data } = useQuery(liveDeploysQuery);
+  const hidden = (data?.deploys ?? []).filter((d) => closed.has(d.app));
+  if (hidden.length === 0) return null;
+  const label = `Deploying ${hidden.length === 1 ? hidden[0].app : `${hidden.length} apps`}`;
+  return (
+    <SidebarGroup className="border-t border-sidebar-border">
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <SidebarMenuButton tooltip={`${label}: show progress`} onClick={() => setClosedDeploys(new Set())} className="text-ink-muted hover:text-ink">
+            <span className="flex size-4 shrink-0 items-center justify-center">
+              <Spinner />
+            </span>
+            <span className="truncate">{label}</span>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      </SidebarMenu>
+    </SidebarGroup>
+  );
+}
+
 function PageRow({ to, end, label, icon, fold, children }: {
   to: string;
   end?: boolean;
@@ -238,29 +325,22 @@ function DrivePins() {
   );
 }
 
-// The entries apps asked for beside fog's own pages (fog-shell/1): each
-// opens the app itself, on its own address, with the app's count for you.
-function ShellRows() {
-  const entries = useShell().filter((a) => a.nav);
+// An entry an app asked for beside fog's own pages (fog-shell/1): it opens
+// the app itself, on its own address, with the app's count for you.
+function ShellRow({ app: a }: { app: ShellApp }) {
+  const Icon = shellIcon(a.nav!.icon);
   return (
-    <>
-      {entries.map((a) => {
-        const Icon = shellIcon(a.nav!.icon);
-        return (
-          <SidebarMenuItem key={a.app}>
-            <SidebarMenuButton asChild tooltip={a.nav!.label} className={ROW}>
-              <a href={a.nav!.url} target="_blank" rel="noreferrer">
-                <NavIcon icon={Icon} />
-                <span>{a.nav!.label}</span>
-                <span className={END}>
-                  <Badge count={a.nav!.badge} label={`waiting in ${a.nav!.label}`} />
-                </span>
-              </a>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        );
-      })}
-    </>
+    <SidebarMenuItem>
+      <SidebarMenuButton asChild tooltip={a.nav!.label} className={ROW}>
+        <a href={a.nav!.url} target="_blank" rel="noreferrer">
+          <NavIcon icon={Icon} />
+          <span>{a.nav!.label}</span>
+          <span className={END}>
+            <Badge count={a.nav!.badge} label={`waiting in ${a.nav!.label}`} />
+          </span>
+        </a>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
   );
 }
 
@@ -285,8 +365,11 @@ function MaintenanceRowOn() {
   );
 }
 
-// Every app, straight in the sidebar, with the two facts worth a glyph: an
-// update waiting and open errors. Starred apps (the star beside an app's
+// The apps, straight in the sidebar, with the two facts worth a glyph: an
+// update waiting and open errors. Not quite every app (lib/arrangement.ts):
+// one another app depends on is on that app's page instead, one in a
+// folder is under the folder's own heading, and one the person took out
+// is out — all as arranged in Settings. The filter reads all of them. Starred apps (the star beside an app's
 // state pill) lead the list, and are all that stays when it is folded. The
 // heading opens Add app. Past a handful of apps a magnifier appears beside
 // it — typing is faster than scrolling, but a box standing open all day is
@@ -299,11 +382,16 @@ function MaintenanceRowOn() {
 // the filter closes.
 const FILTER_FROM = 8;
 
-function AppRows({ apps }: { apps: AppStatus[] }) {
+function AppRows({ apps, label = "Apps", note }: {
+  apps: AppStatus[];
+  label?: string;
+  /** A word after the name: where a filter's match is filed. */
+  note?: (a: AppStatus) => string;
+}) {
   const closeSheet = useCloseSheet();
   const { pathname } = useLocation();
   return (
-    <SidebarMenuSub aria-label="Apps">
+    <SidebarMenuSub aria-label={label}>
       {apps.map((a) => {
         const to = paths.app(a.name);
         const active = pathname === to || pathname.startsWith(`${to}/`);
@@ -311,7 +399,10 @@ function AppRows({ apps }: { apps: AppStatus[] }) {
           <SidebarMenuSubItem key={a.name}>
             <SidebarMenuSubButton asChild isActive={active} className={ROW}>
               <NavLink to={to} onClick={closeSheet}>
-                <span className="min-w-0 flex-1 truncate">{a.name}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {a.name}
+                  {note?.(a) && <span className="ml-1.5 text-[11px] font-normal text-ink-faint">{note(a)}</span>}
+                </span>
                 {a.updateAvailable && (
                   <span aria-label="update available" title="Update available" className="text-[10px] text-accent">
                     ▲
@@ -332,7 +423,7 @@ function SubNote({ tone = "text-ink-muted", children }: { tone?: string; childre
   return <p className={`py-1.5 pl-[34px] pr-2.5 text-cell group-data-[collapsible=icon]:hidden ${tone}`}>{children}</p>;
 }
 
-function AppList() {
+function AppList({ onFiltering }: { onFiltering: (on: boolean) => void }) {
   const apps = useApps({ refetchInterval: 15000 });
   const [q, setQ] = useState("");
   const [filtering, setFiltering] = useState(false);
@@ -370,15 +461,20 @@ function AppList() {
   };
 
   const starred = useStarredApps();
+  const prefs = useArrangement();
   const needle = filtering ? q.trim().toLowerCase() : "";
+  useEffect(() => onFiltering(needle !== ""), [needle, onFiltering]);
+  const layout = useMemo(() => layoutApps(apps.data ?? [], prefs, starred), [apps.data, prefs, starred]);
   // Starred apps lead, in the list's own order; the rest follow.
   const list = useMemo(() => {
-    const all = apps.data ?? [];
-    const ordered = [...all.filter((a) => starred.has(a.name)), ...all.filter((a) => !starred.has(a.name))];
-    if (needle) return ordered.filter((a) => a.name.toLowerCase().includes(needle));
+    const lead = (l: AppStatus[]) => [...l.filter((a) => starred.has(a.name)), ...l.filter((a) => !starred.has(a.name))];
+    // A filter finds any app, wherever it is filed and whether or not it
+    // is in the list.
+    if (needle) return lead(apps.data ?? []).filter((a) => a.name.toLowerCase().includes(needle));
+    const ordered = lead(layout.main);
     // Folded, only the starred apps stay in view.
     return folded ? ordered.filter((a) => starred.has(a.name)) : ordered;
-  }, [apps.data, starred, needle, folded]);
+  }, [apps.data, layout, starred, needle, folded]);
 
   const canFilter = (apps.data?.length ?? 0) >= FILTER_FROM;
   // A folded list shows its starred apps, or the matches once something is
@@ -387,82 +483,121 @@ function AppList() {
   const onAdd = location.pathname === paths.newApp;
 
   return (
-    <SidebarMenuItem ref={root} className="group/fold">
-      {/* The heading is the way in to Add app, with a + at its end. While
-          the filter is open it fades out of sight and out of reach, keeping
-          its place, and the box lies over it. */}
-      <SidebarMenuButton
-        asChild
-        isActive={onAdd}
-        tooltip="Apps: add an app"
-        className={`${ROW} transition-[opacity,visibility] duration-200 ${filtering ? "invisible opacity-0" : ""} ${canFilter ? "pr-9" : ""}`}
-      >
-        <Link to={paths.newApp} title="Add app" aria-hidden={filtering || undefined} onClick={closeSheet}>
-          <NavIcon icon={LayoutGrid} folds />
-          <span>Apps</span>
-          <span aria-hidden className={`${END} text-[15px] leading-none ${onAdd ? "text-accent" : "text-ink-faint"}`}>
-            +
-          </span>
-        </Link>
-      </SidebarMenuButton>
-      {!filtering && <FoldButton fold={{ folded, toggle: toggleFold, label: "apps" }} />}
-      {canFilter && (
-        <>
-          <input
-            id="app-filter"
-            ref={box}
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key !== "Escape") return;
-              close();
-              glass.current?.focus();
-            }}
-            onBlur={(e) => {
-              // Tabbing away closes it too; a press is the pointerdown's to judge.
-              const next = e.relatedTarget as Node | null;
-              if (next && !root.current?.contains(next)) close();
-            }}
-            placeholder="Filter apps…"
-            aria-label="Filter apps"
-            // Visibility transitions only on the way out. On the way in it must
-            // flip at once: a field still mid-transition from hidden refuses
-            // the focus() the glass hands it.
-            className={`field-bare absolute left-8 right-0 top-0 h-8 bg-transparent pr-2.5 text-sm text-ink placeholder-ink-faint outline-none duration-200 group-data-[collapsible=icon]:hidden ${
-              filtering ? "visible opacity-100 transition-opacity" : "invisible opacity-0 transition-[opacity,visibility]"
-            }`}
-          />
-          <Hint text="Filter apps">
-            <button
-              ref={glass}
-              type="button"
-              onClick={() => (filtering ? close() : setFiltering(true))}
+    <>
+      <SidebarMenuItem ref={root} className="group/fold">
+        {/* The heading is the way in to Add app, with a + at its end. While
+            the filter is open it fades out of sight and out of reach, keeping
+            its place, and the box lies over it. */}
+        <SidebarMenuButton
+          asChild
+          isActive={onAdd}
+          tooltip="Apps: add an app"
+          className={`${ROW} transition-[opacity,visibility] duration-200 ${filtering ? "invisible opacity-0" : ""} ${canFilter ? "pr-9" : ""}`}
+        >
+          <Link to={paths.newApp} title="Add app" aria-hidden={filtering || undefined} onClick={closeSheet}>
+            <NavIcon icon={LayoutGrid} folds />
+            <span>Apps</span>
+            <span aria-hidden className={`${END} text-[15px] leading-none ${onAdd ? "text-accent" : "text-ink-faint"}`}>
+              +
+            </span>
+          </Link>
+        </SidebarMenuButton>
+        {!filtering && <FoldButton fold={{ folded, toggle: toggleFold, label: "apps" }} />}
+        {canFilter && (
+          <>
+            <input
+              id="app-filter"
+              ref={box}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Escape") return;
+                close();
+                glass.current?.focus();
+              }}
+              onBlur={(e) => {
+                // Tabbing away closes it too; a press is the pointerdown's to judge.
+                const next = e.relatedTarget as Node | null;
+                if (next && !root.current?.contains(next)) close();
+              }}
+              placeholder="Filter apps…"
               aria-label="Filter apps"
-              aria-expanded={filtering}
-              aria-controls="app-filter"
-              style={{ left: filtering ? "0px" : "calc(100% - 2rem)" }}
-              className={`absolute top-0 flex h-8 w-8 items-center justify-center rounded-md leading-none transition-[left,color,background-color] duration-200 ease-out hover:bg-hover hover:text-ink motion-reduce:transition-none group-data-[collapsible=icon]:hidden ${
-                filtering ? "text-ink" : "text-ink-muted"
+              // Visibility transitions only on the way out. On the way in it must
+              // flip at once: a field still mid-transition from hidden refuses
+              // the focus() the glass hands it.
+              className={`field-bare absolute left-8 right-0 top-0 h-8 bg-transparent pr-2.5 text-sm text-ink placeholder-ink-faint outline-none duration-200 group-data-[collapsible=icon]:hidden ${
+                filtering ? "visible opacity-100 transition-opacity" : "invisible opacity-0 transition-[opacity,visibility]"
               }`}
-            >
-              <Search className={filtering ? "size-4" : "size-3.5"} aria-hidden />
-            </button>
-          </Hint>
-        </>
-      )}
-      {!open ? (
-        list.length > 0 && <AppRows apps={list} />
-      ) : apps.isLoading ? (
-        <SubNote>Loading apps…</SubNote>
-      ) : apps.isError ? (
-        <SubNote tone="text-warn">Couldn't load apps.</SubNote>
-      ) : (apps.data ?? []).length === 0 ? (
-        <SubNote>No apps yet.</SubNote>
-      ) : list.length === 0 ? (
-        <SubNote>Nothing matches “{q.trim()}”.</SubNote>
-      ) : (
-        <AppRows apps={list} />
-      )}
+            />
+            <Hint text="Filter apps">
+              <button
+                ref={glass}
+                type="button"
+                onClick={() => (filtering ? close() : setFiltering(true))}
+                aria-label="Filter apps"
+                aria-expanded={filtering}
+                aria-controls="app-filter"
+                style={{ left: filtering ? "0px" : "calc(100% - 2rem)" }}
+                className={`absolute top-0 flex h-8 w-8 items-center justify-center rounded-md leading-none transition-[left,color,background-color] duration-200 ease-out hover:bg-hover hover:text-ink motion-reduce:transition-none group-data-[collapsible=icon]:hidden ${
+                  filtering ? "text-ink" : "text-ink-muted"
+                }`}
+              >
+                <Search className={filtering ? "size-4" : "size-3.5"} aria-hidden />
+              </button>
+            </Hint>
+          </>
+        )}
+        {!open ? (
+          list.length > 0 && <AppRows apps={list} />
+        ) : apps.isLoading ? (
+          <SubNote>Loading apps…</SubNote>
+        ) : apps.isError ? (
+          <SubNote tone="text-warn">Couldn't load apps.</SubNote>
+        ) : (apps.data ?? []).length === 0 ? (
+          <SubNote>No apps yet.</SubNote>
+        ) : list.length === 0 ? (
+          // Every app filed under a heading of its own leaves this list
+          // empty, which is not worth a line.
+          needle !== "" && <SubNote>Nothing matches “{q.trim()}”.</SubNote>
+        ) : (
+          <AppRows apps={list} note={needle ? (a) => filedUnder(a, prefs) : undefined} />
+        )}
+      </SidebarMenuItem>
+    </>
+  );
+}
+
+// A folder: its name, and its apps under it. It starts
+// folded — a folder is where apps go to be out of the way — and is opened
+// by its heading, which is a fold and not a link: a folder has no page.
+// Folded, it still says what can't wait: its apps' open errors on the
+// heading, and the app you are on, so the sidebar never loses your place.
+// Folded to icons the sidebar has no room for a heading that only folds.
+function FolderSection({ folder, apps }: { folder: string; apps: AppStatus[] }) {
+  // The stored fact is "opened": useSidebarFold remembers the ids that
+  // differ from the default, and this group's default is folded.
+  const [open, toggle] = useSidebarFold(`folder-open:${folder}`);
+  const { pathname } = useLocation();
+  const here = apps.filter((a) => pathname === paths.app(a.name) || pathname.startsWith(`${paths.app(a.name)}/`));
+  const shown = open ? apps : here;
+  const errors = apps.reduce((n, a) => n + (a.openErrors ?? 0), 0);
+  const Icon = open ? FolderOpen : Folder;
+  return (
+    <SidebarMenuItem className="group-data-[collapsible=icon]:hidden">
+      <SidebarMenuButton
+        onClick={toggle}
+        aria-expanded={open}
+        aria-label={`${folder}: ${open ? "hide" : "show"} its ${apps.length === 1 ? "app" : `${apps.length} apps`}`}
+        className={ROW}
+      >
+        <Icon className="opacity-80" aria-hidden />
+        <span>{folder}</span>
+        <span className={END}>
+          <Badge count={errors} hot label={`open errors in ${folder}`} />
+          {!open && <span className="text-[11px] tabular-nums text-ink-faint">{apps.length}</span>}
+        </span>
+      </SidebarMenuButton>
+      {shown.length > 0 && <AppRows apps={shown} label={folder} />}
     </SidebarMenuItem>
   );
 }

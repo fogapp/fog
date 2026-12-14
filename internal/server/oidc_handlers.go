@@ -254,6 +254,9 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	_, client := s.lookupClient(q.Get("client_id"))
 	var req oidc.AuthorizeRequest
 	txn := ""
+	// chosenBy is the fog session whose person said, on the "Continue as"
+	// page, that this held request is theirs (handleSigninContinue).
+	var chosenBy int64
 	if raw := q.Get("request_uri"); raw != "" {
 		token, ok := strings.CutPrefix(raw, parURNPrefix)
 		if client == nil || !ok {
@@ -266,6 +269,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		txn = auth.DigestToken(token)
+		chosenBy = row.SessionID
 	} else {
 		var perr *oidc.Error
 		req, perr = oidc.ParseAuthorize(q, client, false)
@@ -351,10 +355,27 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	case stale:
 		interact("/confirm", nil)
 		return
+	case req.Prompt != "none" && !chose(req, pc.Session, chosenBy):
+		// Who is about to sign in, with a way to be someone else: the
+		// "Continue as" page (docs/signin-contract.md "Profile").
+		interact("/continue", nil)
+		return
 	}
 
 	grant := oidc.Grant{Request: req, Role: d.Role, SID: pc.Session.SID, AMR: pc.Session.AMR, ACR: d.ACR, AuthTime: pc.Session.AuthTime}
 	s.issueCode(w, r, iss, client, req, grant, pc.Session.ID, txn)
+}
+
+// chose says whether the person signed in here has said this interactive
+// request is theirs: by continuing on the "Continue as" page with this very
+// session, or by proving who they are after it began — signing in or
+// confirming on the way here is choosing.
+func chose(req oidc.AuthorizeRequest, sess *store.PersonSession, chosenBy int64) bool {
+	if chosenBy != 0 && chosenBy == sess.ID {
+		return true
+	}
+	// Began is milliseconds: a proof in the same millisecond is not after it.
+	return req.Began > 0 && !sess.AuthTime.IsZero() && sess.AuthTime.UnixMilli() > req.Began
 }
 
 // staleFor says whether a sign-in at authTime is too old for req:
@@ -590,6 +611,7 @@ func (s *Server) subjectFor(p *store.Person) (oidc.Subject, error) {
 		Home:              inst.InstanceID,
 		Handle:            p.Handle,
 		Name:              displayOr(p),
+		Picture:           s.avatarURL(p),
 		Email:             p.Email,
 		PreviousAddresses: previous,
 	}, nil

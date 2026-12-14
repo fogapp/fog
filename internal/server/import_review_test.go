@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"gitea.lan/matthew/fog/internal/apps"
+	"gitea.lan/matthew/fog/internal/vault"
 )
 
 // A manifest that binds the Docker socket is the whole server for whoever
@@ -137,4 +138,67 @@ spec:
 type httpResult struct {
 	code int
 	body string
+}
+
+// An operator can set what a held app needs before it first runs — a
+// variable, a secret — from its review. The save is a new revision: the app
+// stays held, the review now describes that revision, and a confirmation of
+// the one read before the edit is refused. Saving and deploying at once is
+// refused outright, before anything is saved.
+func TestHeldAppSettingsEditableBeforeConfirm(t *testing.T) {
+	t.Parallel()
+
+	s, h := newTestServer(t)
+	s.engine = &apps.Engine{Store: s.store, Vault: s.vault, Mat: &apps.Materializer{DataDir: s.cfg.DataDir}}
+	admin := setup(t, h)
+
+	body, _ := json.Marshal(map[string]string{"yaml": "name: tool\nspec:\n  source: {type: image, image: tool:1}\n  routes: [{port: 8080}]\n  env: {MODE: prod}\n  secrets: [SETUP_PASSWORD]\n"})
+	w := do(t, h, "POST", "/api/apps/import", string(body), withCookie(admin))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("import: %d %s", w.Code, w.Body)
+	}
+	var imported struct {
+		Rev int64 `json:"rev"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &imported)
+
+	spec := `{"source":{"type":"image","image":"tool:1"},"routes":[{"port":8080}],"env":{"MODE":"prod","INIT_USER":"admin"},"secrets":["SETUP_PASSWORD"]}`
+	put := func(deploy bool) *httpResult {
+		w := do(t, h, "PUT", "/api/apps/tool", `{"spec":`+spec+`,"secrets":{"SETUP_PASSWORD":"hunter2"},"deploy":`+strconv.FormatBool(deploy)+`}`, withCookie(admin))
+		return &httpResult{w.Code, w.Body.String()}
+	}
+	if r := put(true); r.code != http.StatusConflict || !strings.Contains(r.body, "review") {
+		t.Fatalf("save and deploy of a held app: %d %s", r.code, r.body)
+	}
+	app, _ := s.store.AppByName("tool")
+	if latest, _ := s.store.LatestRevision(app.ID); latest.Rev != imported.Rev {
+		t.Fatalf("a refused save and deploy wrote revision %d", latest.Rev)
+	}
+
+	if r := put(false); r.code != http.StatusOK {
+		t.Fatalf("save of a held app: %d %s", r.code, r.body)
+	}
+	if held, _ := s.engine.ReviewPending("tool"); !held {
+		t.Fatal("saving released the hold")
+	}
+	if s.engine.Deploying("tool") {
+		t.Fatal("saving started a deploy")
+	}
+	w = do(t, h, "GET", "/api/apps/tool/review", "", withCookie(admin))
+	var got struct {
+		Rev    int64       `json:"rev"`
+		Review apps.Review `json:"review"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &got)
+	if got.Rev <= imported.Rev || !strings.Contains(strings.Join(got.Review.Env, ","), "INIT_USER") {
+		t.Fatalf("review after the save: rev %d (imported %d), env %v", got.Rev, imported.Rev, got.Review.Env)
+	}
+	if v, err := (vault.Secrets{Store: s.store, Vault: s.vault}).Get(app.ID, "SETUP_PASSWORD"); err != nil || v != "hunter2" {
+		t.Errorf("secret after the save: %q, %v", v, err)
+	}
+	// What was read before the edit is not what would deploy.
+	w = do(t, h, "POST", "/api/apps/tool/review/confirm", `{"rev":`+strconv.FormatInt(imported.Rev, 10)+`}`, withCookie(admin))
+	if w.Code != http.StatusConflict {
+		t.Errorf("confirmation of the revision before the edit: %d %s", w.Code, w.Body)
+	}
 }

@@ -526,9 +526,15 @@ func TestLegacyBackupPausesRunningApp(t *testing.T) {
 	dockerLog := fakeDockerRunning(t)
 	m, st := legacyBackupManager(t)
 
+	// The night before failed; this one, made by hand, answers it.
+	m.Store.CreateNotice(NoticeBackupFailed, "demo", "demo's scheduled backup failed", "")
+	m.Store.CreateNotice(NoticeBackupFailed, "other", "other's scheduled backup failed", "")
 	id, err := m.BackupApp(context.Background(), "demo", "manual")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if ns, _ := m.Store.ActiveNotices(); len(ns) != 1 || ns[0].App != "other" {
+		t.Errorf("after a backup that worked, notices = %+v, want only the other app's", ns)
 	}
 	b, err := st.BackupByID(id)
 	if err != nil {

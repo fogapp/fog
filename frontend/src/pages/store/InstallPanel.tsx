@@ -14,6 +14,8 @@ import AddressField from "../../components/AddressField";
 import AppIcon from "../../components/AppIcon";
 import Field from "../../components/Field";
 import MountPlan from "../../components/MountPlan";
+import { FolderField } from "../../components/SpecEditor";
+import { prescribedFolders } from "../../lib/arrangement";
 import { errorText } from "../../components/Async";
 import { validateGitRepo } from "../../lib/gitUrl";
 import { reservedSubdomain, validateSubdomain } from "../../lib/hostname";
@@ -38,6 +40,9 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
   // typed, so renaming the app carries its folder along.
   const [placements, setPlacements] = useState<Record<string, string>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+  // Where the app is filed in the sidebar and on Home: the entry's own
+  // prescription until the operator says otherwise.
+  const [folder, setFolder] = useState(entry.spec.folder ?? "");
   // Companions the entry marks default start ticked (Hook's downloader).
   const [checked, setChecked] = useState<Record<string, boolean>>(() =>
     Object.fromEntries((entry.companions ?? []).filter((c) => c.default).map((c) => [c.id, true])));
@@ -222,9 +227,9 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
     setBusy(true);
     setError("");
     try {
-      const { spec, secrets } = buildInstallPayload(entry, values, placements, name.trim(), subdomain);
+      const { spec, secrets } = buildInstallPayload(entry, values, placements, name.trim(), subdomain, folder);
       await post("/api/apps", {
-        name: name.trim(), spec, secrets, catalog: entry.catalog,
+        name: name.trim(), spec, secrets, catalog: entry.catalog, catalogEntry: entry.id,
         ...(held ? { review: true } : {}),
         ...(artifact && !held ? { restoreFrom: { path: artifactPath, confirmIdentity } } : {}),
       });
@@ -240,7 +245,7 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
       try {
         const { spec, secrets } = buildInstallPayload(c.target, defaultValues(c.target, browserTZ), {}, c.target.id);
         await post("/api/apps", {
-          name: c.target.id, spec, secrets, catalog: c.target.catalog,
+          name: c.target.id, spec, secrets, catalog: c.target.catalog, catalogEntry: c.target.id,
           ...(c.target.trusted ? {} : { review: true }),
         });
       } catch (err) {
@@ -301,6 +306,7 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
             <AddressField
               value={subdomain} onChange={setSubdomain} placeholder={name.trim() || entry.id}
               baseDomain={baseDomain} loaded={!!settings.data} error={subdomainError} />
+            <FolderField value={folder} onChange={setFolder} folders={prescribedFolders(apps.data ?? [])} />
             {advanced.map((o) => (
               <div key={o.key}>
                 {/* Generated secrets stay legible — they're meant to be copied

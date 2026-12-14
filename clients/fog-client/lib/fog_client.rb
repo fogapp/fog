@@ -72,6 +72,31 @@ module FogClient
     def usable? = problem.to_s.empty? && !url.to_s.empty?
   end
 
+  # One app on the other end of a want with this one
+  # (fog:docs/integrations-contract.md, "From an app's own pages"). `title`
+  # is its name as people know it, nil when no catalog lists it. `role`
+  # is the other app's part: "provider" when this app wants it, "consumer"
+  # when it wants this app. `state` is "available", "pending" or
+  # "connected". `connect_url` is the page in fog where an operator
+  # connects the two, present only when they could now; `problem` says why
+  # not. `restarts` warns that connecting stops the consumer for a moment.
+  Integration = Struct.new(:app, :title, :role, :installed, :state, :incomplete, :consent, :restarts,
+                           :problem, :connect_url, keyword_init: true) do
+    def installed? = !!installed
+    def connected? = state == "connected"
+    def connectable? = !connect_url.to_s.empty?
+    def restarts? = !!restarts
+
+    # connect_url with the page to send the person back to afterwards: an
+    # https page of this app (or of the other one). nil when not connectable.
+    def connect_url_returning_to(page)
+      return nil unless connectable?
+      return connect_url if page.to_s.empty?
+
+      "#{connect_url}&#{URI.encode_www_form(return_to: page)}"
+    end
+  end
+
   # Default timeouts (seconds). These calls run on the caller's thread —
   # often a web request — so every phase of the HTTP exchange is bounded:
   # without an explicit write_timeout, Net::HTTP would wait 60s on a stalled
@@ -105,6 +130,26 @@ module FogClient
           app: c["app"].to_s, url: c["url"], credential: c["credential"], problem: c["problem"],
           paths: Array(c["paths"]).grep(Hash).map { |r| { "remote" => r["remote"].to_s, "local" => r["local"].to_s } },
           unseen: Array(c["unseen"]).map(&:to_s)
+        )
+      end
+    end
+
+    # The apps on the other end of a want with this one, each an
+    # Integration: those it wants, then those that want it. Pass the
+    # address of the person looking (person:<instance>/<id>) and fog leaves
+    # connect_url out for anyone who couldn't use it. nil when fog could
+    # not be asked, [] when it answered with nothing.
+    def integrations(person: nil, open_timeout: nil, read_timeout: nil)
+      path = "/app/v1/integrations"
+      path += "?#{URI.encode_www_form(person: person)}" unless person.nil?
+      data = get_json(path, open_timeout: open_timeout, read_timeout: read_timeout)
+      return nil unless data.is_a?(Hash)
+
+      Array(data["integrations"]).grep(Hash).map do |i|
+        Integration.new(
+          app: i["app"].to_s, title: i["title"], role: i["role"].to_s, installed: i["installed"] == true, state: i["state"].to_s,
+          incomplete: i["incomplete"] == true, consent: i["consent"] == true, restarts: i["restarts"] == true,
+          problem: i["problem"], connect_url: i["connectUrl"]
         )
       end
     end
