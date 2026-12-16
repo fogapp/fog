@@ -45,13 +45,47 @@ for a library that already exists elsewhere. The Drive page badges each
 folder with the app that sees it and the container path, and refuses to
 move or trash it while an app depends on it — an app's own folder moves
 through the app's Drive tab (*Move…*), which stops the app, carries the
-files, rewrites the spec and starts it again as one operation.
+files, rewrites the spec and starts it again as one operation. It offers
+three answers for the files: *move* them (the destination must be empty),
+*merge* them into a folder that already has files, or *adopt* what is
+already there. A merge combines folders that both sides have and is refused
+whole, naming each clash, when any file name is on both sides; nothing is
+ever overwritten. Other systems' bookkeeping is the exception: a
+`.DS_Store`, or anything in a Synology's `@eaDir`, on both sides is no
+clash, and the destination's copy is kept. The clashes are checked before the app stops, and again
+before anything moves.
+
+### Volume classes
+
+A volume says what it holds with `class`, and fog decides from that where it
+may live and what backs it up. The class is the app's to declare, in its
+catalog entry or its spec, because only the app knows whether a folder is its
+settings or forty gigabytes of attachments.
+
+| `class` | What it holds | Where it lives | Backed up by |
+|---|---|---|---|
+| `state` | Settings, small databases, a Rails `storage` | `Apps/<App>/<volume>`, on Apps' disk | The app's backups, and Drive's snapshot |
+| `blobs` | Large files the app keeps for itself: attachments, archives, uploads | `Apps/<App>/<volume>` in Drive, on the **Large app files** disk | Drive's snapshot (declare it `external` in a delegated app's descriptor) |
+| `library` | The household's media and documents, read by several apps | `Content/<Library>`, on Content's disk, or a host path | Drive's snapshot |
+| `cache` | Anything the app can make again | `Apps/<App>/<volume>`, or fog-managed | Nothing: Drive's snapshot leaves it out |
+
+- A volume that says nothing is a `library` when its folder is in Content and
+  `state` otherwise (`Volume.EffectiveClass`), so every spec written before
+  classes means what it meant.
+- A class and a place that disagree are refused: a `library` outside Content,
+  anything else inside it.
+- Settings › Issues says when a `state` volume passes 5 GB
+  (`volume-state-large`), and when a delegated app keeps a folder `external`
+  on a volume that is not `blobs` (`volume-external-unclassed`). Either
+  usually means a volume that should be `blobs` or `cache`.
+- The spec editor sets it per volume (*holds: …*). An update from the
+  catalog that doesn't state a class keeps the one the operator chose.
 
 ### Apps and Content on disks of their own
 
 Either folder can live somewhere other than the Drive root: Apps on a small
-fast disk, Content on a big NAS (Settings › Storage › Drive › *Apps, Content
-and Backups*, settings `files_apps_location` / `files_content_location`). Fog
+fast disk, Content on a big NAS (Settings › Storage › Drive › *Where Drive's
+data is kept*, settings `files_apps_location` / `files_content_location`). Fog
 bind-mounts the location over `<root>/Apps` or `<root>/Content` at every
 start, after a NAS share mounts late, and before any app that uses the
 folder deploys. Nothing that names a path changes: specs still say
@@ -77,6 +111,28 @@ and backups, the index and shares are unaware of the move.
 - Settings › Storage › Disks & shares charges each folder's bytes to the disk
   they are on.
 - Linux only (it needs `mount --bind` in the host's namespace).
+
+### The Large app files
+
+Most of an app's bytes are usually its `blobs` volumes, and those can live on
+a disk of their own too, without a third folder in Drive: the setting
+`files_app_files_location` (*Large app files* in the same section) names a
+place, and each `blobs` volume in an app's own folder is bound from
+`<location>/<App>/<volume>` over `<root>/Apps/<App>/<volume>`, one bind per
+volume. People still find an app's files under the app; the Drive page
+badges the folder *large app files* and says where they are kept. The rest
+of Apps stays on its own disk.
+
+- The same move-or-adopt job changes the location, stopping only the apps
+  whose large files move.
+- A volume that becomes `blobs` while a location is set already has its
+  files on Apps' disk. Fog doesn't bind over them (the app would lose
+  sight of them): the volume is **waiting**, the app goes on using its
+  files where they are, and *Move the waiting files* carries them over.
+- The binds come down before Apps itself, or the root, moves, and go back
+  up after it.
+- A `blobs` volume outside its app's folder (fog-managed, a host path) has
+  no folder in Drive to bind over and stays where it is.
 
 ### The backup directory, beside them
 

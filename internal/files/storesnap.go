@@ -158,8 +158,9 @@ func (m *Manager) runStoreSnapshot(ctx context.Context, p *jobs.Progress) (store
 	}
 	// Left out of the snapshot: what is excluded, and what fog says is not
 	// Drive's to back up.
+	caches := m.cacheFolders()
 	skipped := func(rel string) bool {
-		return es.prunes(rel) || (m.BackupSkip != nil && rel != "" && m.BackupSkip(rel))
+		return es.prunes(rel) || (m.BackupSkip != nil && rel != "" && m.BackupSkip(rel)) || caches.covers(rel)
 	}
 	// Before anything is written: will it fit? A run that cannot is
 	// refused here, having written nothing, and says where the bytes are —
@@ -185,6 +186,10 @@ func (m *Manager) runStoreSnapshot(ctx context.Context, p *jobs.Progress) (store
 	meta := driveMeta{Kind: "drive", Root: m.Root(), Excluded: es.sorted}
 	var tooDeep []string
 	var bytes int64
+	// churn is what each folder added that no earlier snapshot held: the
+	// part of tonight's store growth, and of the next offsite upload, it
+	// accounts for.
+	churn := map[string]int64{}
 	walkErr := m.snapWalk(ctx, root, "", func(p string) { tooDeep = append(tooDeep, p) }, func(rel string, info fs.FileInfo) error {
 		if skipped(rel) {
 			if info.IsDir() {
@@ -218,7 +223,11 @@ func (m *Manager) runStoreSnapshot(ctx context.Context, p *jobs.Progress) (store
 				err.Error()+". Exclude large folders from Drive backups, free space there, or move the backup directory to a bigger disk.")
 			return err
 		}
+		before := w.Fresh()
 		e, torn, err := storeFile(ctx, w, root, rel, info)
+		if n := w.Fresh() - before; n > 0 {
+			churn[churnFolder(rel)] += n
+		}
 		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			return nil // deleted between the listing and the read
 		}
@@ -244,6 +253,9 @@ func (m *Manager) runStoreSnapshot(ctx context.Context, p *jobs.Progress) (store
 	if err != nil {
 		cs.Delete(snap.ID)
 		return store.FileSnapshot{}, err
+	}
+	if err := m.Store.SetFileSnapshotChurn(id, churn); err != nil {
+		m.Log.Warn("files snapshot: recording churn", "err", err)
 	}
 	m.Store.DismissNoticeByKind(NoticeFilesBackupStale, "")
 	m.Store.DismissNoticeByKind(NoticeFilesBackupNoSpace, "")
@@ -298,6 +310,23 @@ func folderOf(rel string) string {
 		return rel
 	}
 	return parts[0] + "/" + parts[1]
+}
+
+// churnFolder is the folder a file's new bytes are counted under in the
+// churn report: an app's volume (Apps/Stream/cache), a library
+// (Content/Movies), or the top-level folder — the units a person would
+// exclude, or an app would mark a cache.
+func churnFolder(rel string) string {
+	parts := strings.SplitN(rel, "/", 4)
+	switch {
+	case len(parts) >= 4 && strings.EqualFold(parts[0], AppsDir):
+		return strings.Join(parts[:3], "/")
+	case len(parts) >= 3:
+		return parts[0] + "/" + parts[1]
+	case len(parts) == 2:
+		return parts[0]
+	}
+	return rel
 }
 
 // tooBigDetail is the notice for a snapshot refused before it started: how

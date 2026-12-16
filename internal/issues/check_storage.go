@@ -4,7 +4,10 @@ package issues
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 
 	"gitea.lan/matthew/fog/internal/files"
 	"gitea.lan/matthew/fog/internal/fsx"
@@ -15,6 +18,12 @@ import (
 // canWriteAs is the test seam for the owner probe: the real one forks a
 // child as another uid, which needs root and a real filesystem.
 var canWriteAs = fsx.CanWriteAs
+
+// folderThere is the test seam for whether an app's folder has been made.
+var folderThere = func(dir string) bool {
+	_, err := os.Stat(dir)
+	return !errors.Is(err, fs.ErrNotExist)
+}
 
 // checkVolumeOffShare: an app's host-path volume sits under a NAS share's
 // mountpoint while the share is not mounted — the container binds the bare
@@ -150,6 +159,11 @@ func (sc *Scanner) checkFilesOwnerCannotWrite(ctx context.Context, sn *snapshot)
 			// An unmounted share is already its own issue, and the folder
 			// under a dead mountpoint is not the one the app would use.
 			if unmountedShareFor(p, sn.shares) != nil {
+				continue
+			}
+			// Fog makes the folder at the first deploy: an app still waiting
+			// for it, or whose first one failed, has none to be refused by.
+			if !folderThere(p) {
 				continue
 			}
 			t.paths = append(t.paths, p)

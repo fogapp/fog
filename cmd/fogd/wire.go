@@ -336,6 +336,7 @@ func (d *daemon) wireIssues() {
 		BackupDir:       d.bk.Root,
 		FilesRoot:       d.fm.Root,
 		FilesOwner:      d.fm.Owner,
+		FolderBytes:     d.fm.FolderBytes,
 		SecretValue:     vault.Secrets{Store: st, Vault: d.vlt}.Get,
 		FogdPort:        d.engine.FogdPort,
 		RulesRefused:    d.engine.RulesRefused,

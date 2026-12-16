@@ -64,15 +64,17 @@ func TestAppMounts(t *testing.T) {
 			}
 		}
 	}
-	mk("jellyfin", `{"volumes":[{"name":"config","mount":"/config"},{"files":"Content/Movies","mount":"/movies","readOnly":true}],
+	mk("jellyfin", `{"volumes":[{"name":"config","mount":"/config"},{"files":"Content/Movies","mount":"/movies","readOnly":true},
+		{"name":"art","files":"Apps/Jellyfin/art","mount":"/art","class":"blobs"}],
 		"aux":[{"name":"side","volumes":[{"host":"/srv/pool","mount":"/pool"}]}]}`)
 	mk("bare", "")
 	mk("corrupt", `{not-json`)
 
 	got := m.AppMounts()
 	want := []MountedPath{
-		{Path: filepath.Join(m.Root(), "Content", "Movies"), App: "jellyfin", Mount: "/movies", ReadOnly: true},
-		{Path: "/srv/pool", App: "jellyfin", Mount: "/pool"},
+		{Path: filepath.Join(m.Root(), "Content", "Movies"), App: "jellyfin", Mount: "/movies", ReadOnly: true, Class: "library"},
+		{Path: filepath.Join(m.Root(), "Apps", "Jellyfin", "art"), App: "jellyfin", Mount: "/art", Volume: "art", Class: "blobs"},
+		{Path: "/srv/pool", App: "jellyfin", Mount: "/pool", Class: "state"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("AppMounts = %+v, want %+v", got, want)

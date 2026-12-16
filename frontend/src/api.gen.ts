@@ -2046,6 +2046,11 @@ export interface OffsiteTarget {
   gradeLabel: string;
   lockerRoot: string;
   totals: OffsiteTotals;
+  // LifecycleDays is how long the bucket keeps a hidden object before
+  // the provider deletes it, as the nightly sync last read it: 0 means
+  // forever. Absent when it hasn't been read (not Backblaze, or the
+  // read failed).
+  lifecycleDays?: number;
   // MonthlyCost is stored + hidden bytes at the target's price, USD.
   monthlyCost: number;
   // Job is the running sync, when one is.
@@ -2477,6 +2482,10 @@ export interface FederationInfo {
 // offsiteTargetsResponse is every locker, and whether the recovery-kit
 // passphrase that seals what goes into them is set yet.
 export interface OffsiteTargetsResponse {
+  // Churn is what this week's backups added that no earlier one held,
+  // by source, largest first: what the next uploads carry, and what
+  // becomes hidden-but-billed once superseded.
+  churn: ChurnSource[];
   passphraseSet: boolean;
   targets: OffsiteTarget[];
 }
@@ -2814,6 +2823,15 @@ export interface Volume {
   // ReadOnly mounts the path :ro. A copy of a peer's share is always
   // read-only (the materializer's MountPolicy says so), whatever the spec.
   readOnly?: boolean;
+  // Class says what the volume holds, which decides where fog lets it
+  // live and what backs it up: "state" (the app's own settings and small
+  // databases, under Apps on the system disk), "blobs" (large files the
+  // app keeps for itself — attachments, archives — under Apps but
+  // placeable on another disk as "Large app files"), "library" (the
+  // household's own media and documents, in Content) or "cache" (what the
+  // app can make again; never backed up). Empty is EffectiveClass's
+  // guess. See docs/files-contract.md › Volume classes.
+  class?: "" | "state" | "blobs" | "library" | "cache";
   // Follows names another app's volume, "sabnzbd/media": this volume is
   // whatever folder that one is. Fog copies the target's Files folder (or
   // host path) into this volume when the app is wired and again whenever
@@ -3187,6 +3205,12 @@ export interface FolderMount {
   app: string;
   mount: string;
   readOnly?: boolean;
+  // Class is the volume's class (apps.Volume.EffectiveClass), for the
+  // badge that says what the folder holds.
+  class?: "" | "state" | "blobs" | "library" | "cache";
+  // Location is where a Large app files volume's bytes are, when they
+  // live with the Large app files and are mounted over the folder.
+  location?: string;
 }
 
 // PeerMark says an entry is (or lies inside) a copy of a peer's share, or
@@ -3228,7 +3252,7 @@ export interface FilesStats {
 // shows it — or the backup directory, which the page lists beside them
 // (backupmove.go).
 export interface Placement {
-  folder: "Apps" | "Content" | "Backups";
+  folder: "Apps" | "Content" | "App files" | "Backups";
   // Location is the host path the folder is bound from; empty when it is
   // an ordinary folder inside the Drive root. For Backups it is always
   // the directory in effect.
@@ -3245,6 +3269,9 @@ export interface Placement {
   fsMount: string;
   totalBytes?: number;
   freeBytes?: number;
+  // Volumes (App files only): each app volume that holds large files of
+  // its own, and where it is.
+  volumes?: AppFilesVolume[];
 }
 
 // ProbeResult is the probe's verdict, stored on the target row as JSON.
@@ -3537,6 +3564,19 @@ export interface Person {
   // Avatar is where the person's picture is served, relative to fog's
   // own origin — /avatar/<key>?v=<version> — or "" when they have none.
   avatar?: string;
+}
+
+// ChurnSource is one place backups' new bytes came from over a window: a
+// Drive folder ("Apps/Stream/cache") or an app's own backups ("app:hub").
+export interface ChurnSource {
+  // Name is the Drive folder, or the app's name for its own backups.
+  name: string;
+  // Kind is "drive" (a folder in Drive's snapshots) or "app" (the
+  // app's own backups).
+  kind: "drive" | "app";
+  bytes: number;
+  // Nights is how many of the window's backups it added to.
+  nights: number;
 }
 
 // DeploySnapshot is what the UI polls while a deploy runs.
@@ -3834,6 +3874,22 @@ export interface Signal {
   title: string;
   blurb?: string;
   urgency?: string;
+}
+
+// AppFilesVolume is one app volume that holds large files of its own.
+export interface AppFilesVolume {
+  app: string;
+  volume: string;
+  // Path is the volume's folder in Drive, "Apps/Clerk/files".
+  path: string;
+  // Bound: its bytes are at Location and mounted over Path.
+  bound: boolean;
+  location?: string;
+  // Waiting: its files are still on the disk under Apps, and move with
+  // the next "Move waiting files".
+  waiting?: boolean;
+  error?: string;
+  bytes?: number;
 }
 
 // ProbeStep is one thing the probe tried.

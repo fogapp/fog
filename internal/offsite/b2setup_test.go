@@ -52,7 +52,8 @@ func (f *fakeB2) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	op := strings.TrimPrefix(r.URL.Path, "/b2api/v3/")
 	if op == "b2_authorize_account" {
 		id, secret, _ := r.BasicAuth()
-		if id != "master-id" || secret != "master-secret" {
+		minted := f.keys[id] != nil && secret == "secret-"+id
+		if (id != "master-id" || secret != "master-secret") && !minted {
 			fail(401, "unauthorized")
 			return
 		}

@@ -153,7 +153,7 @@ func TestPlacementRefusals(t *testing.T) {
 	for _, c := range []struct {
 		folder, to, mode, want string
 	}{
-		{"Photos", "/x", "move", "only Apps and Content"},
+		{"Photos", "/x", "move", "only Apps, Content and the Large app files"},
 		{ContentDir, filepath.Join(m.Root(), "inside"), "move", "outside the Drive location"},
 		{ContentDir, "relative/path", "move", "absolute"},
 		{ContentDir, t.TempDir(), "sideways", "move or adopt"},

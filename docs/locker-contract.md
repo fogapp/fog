@@ -381,7 +381,18 @@ id, every file against its digest, and a delegated artifact against the row's
 
 **Retention** works on rows as before. After it, a pack no stored row names
 is hidden — except one uploaded after the newest row, which most likely
-belongs to a backup whose upload has not finished. **Locks** are extended on
+belongs to a backup whose upload has not finished.
+
+A hidden pack is still billed until the bucket's lifecycle rule deletes it,
+so what a locker costs follows what changes each night as much as what it
+keeps. Fog records what every backup added that no earlier one held — a
+Drive snapshot's by folder (`Apps/<App>/<volume>`, `Content/<Library>`), an
+app backup's as one figure — and the offsite page lists the week's largest
+(*What changed this week*). The nightly sync reads a Backblaze bucket's
+lifecycle rule back with the key fog keeps; the Inbox says when a bucket
+keeps hidden files forever (`offsite-lifecycle`), and when a target bills
+for more than twice as much hidden as it stores, naming the week's top
+sources (`offsite-hidden-high`). **Locks** are extended on
 packs like any other object; every stored pack is one a retained row names.
 
 **Repair**: when the store's nightly scrub finds a damaged chunk, fog fetches

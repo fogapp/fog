@@ -35,6 +35,12 @@ type MountedPath struct {
 	// says the spec mounts it :ro. Both are for the Drive page's badge.
 	Mount    string
 	ReadOnly bool
+	// Volume is the volume's name in the spec, and Class its effective
+	// class (apps.Volume.EffectiveClass): a "blobs" volume in the app's own
+	// folder can live with the Large app files, and a "cache" one is left
+	// out of Drive's nightly snapshot.
+	Volume string
+	Class  string
 }
 
 // AppsDir is the folder at the root that fog keeps for apps: one named
@@ -158,6 +164,9 @@ type Manager struct {
 	placeMu sync.Mutex
 	pmu     sync.Mutex
 	offline map[string]string
+	// appWaiting (under pmu) is each Large app files volume whose files
+	// are still on the fast disk, waiting for the move job (appfiles.go).
+	appWaiting map[string]bool
 
 	walkMu sync.Mutex
 	// frozen are the Drive folders a move between disks is copying: fog
@@ -171,7 +180,7 @@ type Manager struct {
 
 func New(dataDir string, st *store.Store, log *slog.Logger) *Manager {
 	m := &Manager{DataDir: dataDir, Store: st, Log: log, Jobs: jobs.New(), hashKick: make(chan struct{}, 1)}
-	m.Guards = append(m.Guards, m.placementGuard)
+	m.Guards = append(m.Guards, m.placementGuard, m.appFilesGuard)
 	return m
 }
 
@@ -708,7 +717,7 @@ func (m *Manager) stampMounted(nodes []Node) {
 			// The exact folder: the app sees it at this path. A mount
 			// deeper inside counts for the badge, not the sentence.
 			if mp.Path == abs {
-				mountsHere = append(mountsHere, Mount{App: mp.App, Mount: mp.Mount, ReadOnly: mp.ReadOnly})
+				mountsHere = append(mountsHere, Mount{App: mp.App, Mount: mp.Mount, ReadOnly: mp.ReadOnly, Class: mp.Class, Location: m.appFilesLocationOf(nodes[i].Path, mp)})
 			}
 		}
 		nodes[i].MountedBy = by

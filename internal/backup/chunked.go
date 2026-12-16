@@ -180,6 +180,11 @@ func (m *Manager) writeToStore(ctx context.Context, appName string, b *store.Bac
 	if err != nil {
 		return "", err
 	}
+	// What it added that no earlier backup held: the app's share of the
+	// churn report (and of the next offsite upload).
+	if err := m.Store.SetBackupStoreNew(b.ID, snap.New); err != nil {
+		m.Log.Warn("backup store: recording new bytes", "app", appName, "err", err)
+	}
 	vctx, verified := step(ctx, "store-verify")
 	err = m.verifyInStore(vctx, cs, snap, b)
 	verified(err)

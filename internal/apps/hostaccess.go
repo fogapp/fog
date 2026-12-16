@@ -969,3 +969,27 @@ func (e *Engine) Leftovers(name string) []string {
 	}
 	return out
 }
+
+// PruneHostAcks drops each acknowledgement that no volume binds any more —
+// what repointing the volume that needed it leaves behind (a volume moved
+// out of another app's folder). Validate refuses a spec that keeps one, so
+// a move that left it would be refused after its files had travelled.
+func (s *AppSpec) PruneHostAcks() {
+	if len(s.AcknowledgeHostAccess) == 0 {
+		return
+	}
+	bound := map[string]bool{}
+	for _, hv := range s.hostVolumes() {
+		bound[cleanHostPath(hv.Host)] = true
+	}
+	for _, dv := range s.driveVolumes() {
+		bound[cleanDriveRel(dv.Files)] = true
+	}
+	var keep []string
+	for _, a := range s.AcknowledgeHostAccess {
+		if bound[ackKey(a)] {
+			keep = append(keep, a)
+		}
+	}
+	s.AcknowledgeHostAccess = keep
+}

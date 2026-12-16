@@ -266,6 +266,12 @@ type Mount struct {
 	App      string `json:"app"`
 	Mount    string `json:"mount"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+	// Class is the volume's class (apps.Volume.EffectiveClass), for the
+	// badge that says what the folder holds.
+	Class string `json:"class,omitempty" ts:"\"\" | \"state\" | \"blobs\" | \"library\" | \"cache\""`
+	// Location is where a Large app files volume's bytes are, when they
+	// live with the Large app files and are mounted over the folder.
+	Location string `json:"location,omitempty"`
 }
 
 // Folder roles (Node.Role).

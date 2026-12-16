@@ -444,8 +444,17 @@ func (m *Manager) backupApp(ctx context.Context, appName, kind string) (int64, e
 	// (or a directory above it) for a link to another app's volume, and
 	// tarring through it would hand that app's data to this one in its own
 	// backup. A missing volume is skipped; a linked one fails the backup.
+	//
+	// Two classes stay out even of what the app owns: a cache, which the
+	// app makes again, and its large files (blobs) in Drive, which Drive's
+	// nightly snapshot already covers file by file — tarred here, they
+	// would be read and stored whole every night. A blobs volume outside
+	// Drive has no other backup, so it is tarred like any other.
 	var tarVols []apps.Volume
 	for _, v := range spec.AllVolumes() {
+		if skipVolumeInSnapshot(appName, v) {
+			continue
+		}
 		loc, ok := m.volumeLoc(appName, v)
 		if !ok {
 			continue
@@ -1087,4 +1096,16 @@ func (m *Manager) startApp(ctx context.Context, name string) error {
 	uctx, cancel := context.WithTimeout(ctx, composeTimeout)
 	defer cancel()
 	return m.Engine.BringUpLocked(uctx, name)
+}
+
+// skipVolumeInSnapshot says a volume the app owns is left out of its own
+// snapshot because of its class: a cache, or large files in Drive.
+func skipVolumeInSnapshot(appName string, v apps.Volume) bool {
+	switch v.EffectiveClass() {
+	case apps.ClassCache:
+		return true
+	case apps.ClassBlobs:
+		return v.IsAppData(appName)
+	}
+	return false
 }

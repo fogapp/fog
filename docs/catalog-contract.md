@@ -132,6 +132,12 @@ The parts most catalogs use:
   `Apps/<App>/<volume>` in Drive and backs them up. A volume that reads the
   household's media names a library: `files: Content` or
   `files: Content/<Library>` (Movies, Music…). Any other folder is refused.
+  Give every volume a **`class`** — `state`, `blobs`, `library` or `cache`
+  ([volume classes](files-contract.md#volume-classes)): a volume of
+  attachments or archives is `blobs`, so a household can keep it on a NAS,
+  and one the app can rebuild is `cache`, so nothing backs it up. Name the
+  narrowest library a volume needs (`Content/Movies`, not `Content`).
+  Since fog v0.15.32.
 - **`routes`**: at least one. The store installs apps people open.
 - **`aux`** sidecars for a database or broker the app brings with it, or
   **`needs.postgres`** for a database in fog's shared Postgres. Sidecars

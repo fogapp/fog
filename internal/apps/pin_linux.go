@@ -130,6 +130,9 @@ func pinBind(binds, root, rel, target, owner string) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
+	if err := clearStalePin(target); err != nil {
+		return err
+	}
 	isDir := src.Mode&unix.S_IFMT == unix.S_IFDIR
 	// The mount point is the pin's kind: a folder for a folder, an empty
 	// file for anything else.
@@ -261,6 +264,9 @@ func unpinBind(binds, target string, keep ...string) error {
 }
 
 func unpinOne(p string) error {
+	if err := clearStalePin(p); err != nil {
+		return err
+	}
 	if mounted, _ := isMountPoint(p); mounted {
 		if err := unix.Unmount(p, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
 			return fmt.Errorf("unpinning %s: %w", p, err)
@@ -286,6 +292,22 @@ func removePoint(p string) error {
 	}
 	if err := rm(p); err != nil && !errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("removing %s: %w", p, err)
+	}
+	return nil
+}
+
+// clearStalePin detaches a pin whose source is gone from under it: a folder
+// on a NAS that was moved or deleted (a volume merged elsewhere) leaves its
+// pin answering ESTALE to everything, lstat included, so neither replacing
+// it nor removing it could tell it was a mount. Detached, the empty mount
+// point underneath is there again for the pin to be made afresh.
+func clearStalePin(p string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); !errors.Is(err, unix.ESTALE) {
+		return nil
+	}
+	if err := unix.Unmount(p, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("removing the stale pin at %s: %w", p, err)
 	}
 	return nil
 }

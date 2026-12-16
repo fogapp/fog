@@ -373,8 +373,15 @@ func TestFilesOwnerCannotWrite(t *testing.T) {
 		return false, "Permission denied", nil
 	}
 
-	swap := canWriteAs
-	t.Cleanup(func() { canWriteAs = swap })
+	swap, there := canWriteAs, folderThere
+	t.Cleanup(func() { canWriteAs, folderThere = swap, there })
+
+	// Not deployed yet: there is no folder, and nothing to say about it.
+	canWriteAs = denied
+	if rep := sc.checkFilesOwnerCannotWrite(context.Background(), base(onFiles)); len(rep.findings) != 0 || asked != nil {
+		t.Errorf("an app whose folder isn't made yet: %+v, probed %v", rep.findings, asked)
+	}
+	folderThere = func(string) bool { return true }
 
 	// Two apps sharing one library: one probe, a finding each, both scopes
 	// evaluated so a fixed share resolves both.

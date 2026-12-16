@@ -7,7 +7,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ApiError, del, get, post, put,
+  ApiError, del, get, post, put, type ChurnSource,
   type B2SetupReport, type OffsiteJob, type OffsiteJobStarted, type OffsitePresetsResponse, type OffsiteProbe,
   type OffsiteSaved, type OffsiteTarget, type OffsiteTargetsResponse, type RecoverResult,
 } from "../../api";
@@ -280,6 +280,7 @@ export default function Offsite() {
         <p className="text-xs text-ink-muted">No offsite target yet — backups stay in the house.</p>
       )}
       {list.length > 0 && <RetentionForm />}
+      {list.length > 0 && <ChurnReport churn={targets.data?.churn ?? []} />}
 
       {result && !adding && !editing && (
         <ProbeReport name={result.name} probe={result.probe} setup={result.setup} onClose={() => setResult(null)} />
@@ -462,6 +463,42 @@ function GradePill({ grade, label }: { grade: string; label: string }) {
 
 // The locker's retention tiers: counted in backups, so the same numbers
 // scale with the schedule's cadence.
+// What this week's backups added that no earlier backup held, by where it
+// came from. It is what the next uploads carry and, once retention lets it
+// go, what sits hidden but billed until the bucket's rule deletes it: the
+// list that says which folder to mark a cache or leave out.
+function ChurnReport({ churn }: { churn: ChurnSource[] }) {
+  const total = churn.reduce((n, c) => n + c.bytes, 0);
+  const top = churn.slice(0, 8);
+  return (
+    <section className="space-y-2">
+      <h3 className="text-sm font-medium text-ink">What changed this week</h3>
+      {top.length === 0 ? (
+        <p className="text-xs text-ink-muted">No backup this week added anything new.</p>
+      ) : (
+        <>
+          <p className="text-xs text-ink-muted">
+            {formatBytes(total)} new in the last 7 days. Each night's new data is uploaded, and once a later backup
+            replaces it, kept hidden and billed until the bucket deletes it. A folder an app can rebuild belongs in a
+            cache volume or out of Drive's backups.
+          </p>
+          <ul className="divide-y divide-hair rounded-lg border border-hair text-sm">
+            {top.map((c) => (
+              <li key={c.kind + c.name} className="flex items-baseline gap-3 px-3 py-1.5">
+                <span className="min-w-0 flex-1 truncate text-ink">
+                  {c.kind === "app" ? <>{c.name}<span className="text-ink-muted"> · its own backups</span></> : <span className="font-mono text-xs">{c.name}</span>}
+                </span>
+                <span className="shrink-0 text-xs text-ink-muted">{c.nights} night{c.nights === 1 ? "" : "s"}</span>
+                <span className="w-20 shrink-0 text-right tabular-nums text-ink">{formatBytes(c.bytes)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
 function RetentionForm() {
   const { value, set, SaveButton, loading } = useSettingsForm(["offsite_keep_recent", "offsite_keep_monthly", "offsite_keep_yearly"]);
   return (
@@ -568,6 +605,9 @@ function TargetCard({ t, onProbe, probing, onSync, syncing, onRecover, onEdit, o
       <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-ink-muted">
         <span>{t.totals.stored.toLocaleString()} objects · {formatBytes(held)} held</span>
         {t.totals.hiddenBytes > 0 && <span>{formatBytes(t.totals.hiddenBytes)} hidden, awaiting expiry</span>}
+        {t.lifecycleDays !== undefined && (t.lifecycleDays > 0
+          ? <span>hidden files deleted after {t.lifecycleDays} days</span>
+          : <span className="text-warn">⚠ the bucket keeps hidden files forever: set a lifecycle rule</span>)}
         <span>about ${t.monthlyCost < 0.005 && held > 0 ? "<0.01" : t.monthlyCost.toFixed(2)} a month</span>
         {t.lastSyncAt ? <span>last synced {timeAgo(t.lastSyncAt)}</span> : <span>never synced</span>}
         {t.probedAt && <span>checked {timeAgo(t.probedAt)}</span>}

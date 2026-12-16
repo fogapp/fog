@@ -90,7 +90,7 @@ func (s *Server) handleFilesRootMove(w http.ResponseWriter, r *http.Request) {
 }
 
 type filesPlacementReq struct {
-	Folder string `json:"folder" ts:"\"Apps\" | \"Content\" | \"Backups\""`
+	Folder string `json:"folder" ts:"\"Apps\" | \"Content\" | \"App files\" | \"Backups\""`
 	// To is a host path; empty puts the folder back inside the Drive root,
 	// or the backup directory back at fog's default.
 	To   string `json:"to"`

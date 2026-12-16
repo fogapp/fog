@@ -43,11 +43,18 @@ var placeable = []string{AppsDir, ContentDir}
 func isPlaceable(folder string) bool { return folder == AppsDir || folder == ContentDir }
 
 func placementSetting(folder string) string {
-	if folder == AppsDir {
+	switch folder {
+	case AppsDir:
 		return SettingAppsLocation
+	case AppFilesFolder:
+		return SettingAppFilesLocation
 	}
 	return SettingContentLocation
 }
+
+// placedLocations are the folders whose locations may not overlap: the
+// two placed folders and the Large app files.
+var placedLocations = []string{AppsDir, ContentDir, AppFilesFolder}
 
 // Test seams: a bind mount needs root and a Linux mount namespace.
 var (
@@ -79,7 +86,7 @@ func hostMount(ctx context.Context, name string, args ...string) error {
 // shows it — or the backup directory, which the page lists beside them
 // (backupmove.go).
 type Placement struct {
-	Folder string `json:"folder" ts:"\"Apps\" | \"Content\" | \"Backups\""`
+	Folder string `json:"folder" ts:"\"Apps\" | \"Content\" | \"App files\" | \"Backups\""`
 	// Location is the host path the folder is bound from; empty when it is
 	// an ordinary folder inside the Drive root. For Backups it is always
 	// the directory in effect.
@@ -96,6 +103,9 @@ type Placement struct {
 	FsMount    string `json:"fsMount"`
 	TotalBytes uint64 `json:"totalBytes,omitempty"`
 	FreeBytes  uint64 `json:"freeBytes,omitempty"`
+	// Volumes (App files only): each app volume that holds large files of
+	// its own, and where it is.
+	Volumes []AppFilesVolume `json:"volumes,omitempty"`
 }
 
 // Location is folder's configured location, or "" for inside the root.
@@ -215,7 +225,7 @@ func (m *Manager) Placements() []Placement {
 		}
 		out = append(out, p)
 	}
-	return out
+	return append(out, m.appFilesPlacement(mounts))
 }
 
 // EnsurePlacements binds every placed folder that is not bound yet and
@@ -247,7 +257,8 @@ func (m *Manager) EnsurePlacements(ctx context.Context) []string {
 			fresh = append(fresh, mp)
 		}
 	}
-	return fresh
+	// The Large app files go over folders inside Apps, so after it.
+	return append(fresh, m.ensureAppFiles(ctx, root)...)
 }
 
 // EnsurePlacementsFor is the deploy-time check: every placed folder one of
@@ -267,10 +278,16 @@ func (m *Manager) EnsurePlacementsFor(ctx context.Context, hostPaths []string) e
 			}
 		}
 	}
-	if !need {
+	vols := m.appFilesNeeded(root, hostPaths)
+	if !need && len(vols) == 0 {
 		return nil
 	}
 	m.EnsurePlacements(ctx)
+	for _, rel := range vols {
+		if reason := m.placementOffline(rel); reason != "" {
+			return fmt.Errorf("%s lives with the Large app files at %s, which is not available: %s", rel, m.Location(AppFilesFolder), reason)
+		}
+	}
 	for _, folder := range placeable {
 		mp := filepath.Join(root, folder)
 		for _, p := range hostPaths {
@@ -341,6 +358,11 @@ func (m *Manager) unbind(ctx context.Context, mp string) error {
 func (m *Manager) unbindAll(ctx context.Context, root string) error {
 	m.placeMu.Lock()
 	defer m.placeMu.Unlock()
+	// The Large app files are mounted inside Apps: down first, or Apps'
+	// own unmount finds it busy.
+	if err := m.unbindAppFiles(ctx, root); err != nil {
+		return err
+	}
 	for _, folder := range placeable {
 		if m.Location(folder) == "" {
 			continue
@@ -414,12 +436,12 @@ func (m *Manager) validatePlacement(folder, loc string) error {
 	if IsUnder(loc, root) || IsUnder(root, loc) {
 		return errors.New("the location must be outside the Drive location, and not contain it")
 	}
-	for _, other := range placeable {
+	for _, other := range placedLocations {
 		if other == folder {
 			continue
 		}
 		if o := m.Location(other); o != "" && (IsUnder(loc, o) || IsUnder(o, loc)) {
-			return fmt.Errorf("that overlaps where %s lives (%s)", other, o)
+			return fmt.Errorf("that overlaps where %s lives (%s)", placedName(other), o)
 		}
 	}
 	if !bindSupported {
@@ -437,8 +459,11 @@ func (m *Manager) validatePlacement(folder, loc string) error {
 // after it: a container keeps the mount it was created with, so one left
 // running would go on writing to the old place.
 func (m *Manager) MovePlacement(folder, to, mode string) (jobs.Job, error) {
+	if folder == AppFilesFolder {
+		return m.moveAppFiles(to, mode)
+	}
 	if !isPlaceable(folder) {
-		return jobs.Job{}, fmt.Errorf("only %s and %s can live elsewhere", AppsDir, ContentDir)
+		return jobs.Job{}, fmt.Errorf("only %s, %s and the Large app files can live elsewhere", AppsDir, ContentDir)
 	}
 	if mode != "move" && mode != "adopt" {
 		return jobs.Job{}, errors.New("mode must be move or adopt")
@@ -480,7 +505,9 @@ func (m *Manager) MovePlacement(folder, to, mode string) (jobs.Job, error) {
 		src = cur
 	}
 	if mode == "move" {
-		if under := mountsUnder(src); len(under) > 0 {
+		// The Large app files' own mounts inside Apps are fog's: the job
+		// takes them down and puts them back.
+		if under := m.foreignMountsUnder(src, mp); len(under) > 0 {
 			return jobs.Job{}, fmt.Errorf("%s has another disk mounted inside it (%s); unmount it first", src, under[0])
 		}
 	}
@@ -545,6 +572,11 @@ func (m *Manager) MovePlacement(folder, to, mode string) (jobs.Job, error) {
 // caller's, so a failure here can be answered with a bind of whatever the
 // setting still says.
 func (m *Manager) relocate(ctx context.Context, folder, cur, to, mode, mp string, p *jobs.Progress) error {
+	if folder == AppsDir {
+		if err := m.unbindAppFiles(ctx, filepath.Dir(mp)); err != nil {
+			return err
+		}
+	}
 	if cur != "" {
 		if err := m.unbind(ctx, mp); err != nil {
 			return fmt.Errorf("unmounting %s: %w", cur, err)

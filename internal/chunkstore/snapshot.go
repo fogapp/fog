@@ -80,7 +80,11 @@ type Writer struct {
 	files   int
 	bytes   int64
 	newSize int64
-	done    bool
+	// fresh is the plain size of the chunks this snapshot is the first to
+	// store, counted as each is added: what a caller measures around one
+	// file to say how much of the night's new data it was (Fresh).
+	fresh int64
+	done  bool
 	// unpin lets go of the store's resources, held from Begin to the end.
 	unpin func()
 }
@@ -174,6 +178,7 @@ func (w *Writer) storeChunk(b []byte) (ChunkID, error) {
 	if err := w.pack.add(id, b); err != nil {
 		return id, err
 	}
+	w.fresh += int64(len(b))
 	if w.pack.full() {
 		if err := w.flush(); err != nil {
 			return id, err
@@ -181,6 +186,12 @@ func (w *Writer) storeChunk(b []byte) (ChunkID, error) {
 	}
 	return id, nil
 }
+
+// Fresh is how many bytes, uncompressed, this snapshot has added to the
+// store so far: chunks no earlier snapshot held. Read before and after
+// adding a file, the difference is how much of that file was new — the
+// measure of what changed (churn), as opposed to what the store saved.
+func (w *Writer) Fresh() int64 { return w.fresh }
 
 func (w *Writer) flush() error {
 	name, entries, size, err := w.pack.flush()

@@ -31,6 +31,11 @@ type offsiteTargetView struct {
 	GradeLabel  string                  `json:"gradeLabel"`
 	LockerRoot  string                  `json:"lockerRoot"`
 	Totals      store.OffsiteCopyTotals `json:"totals"`
+	// LifecycleDays is how long the bucket keeps a hidden object before
+	// the provider deletes it, as the nightly sync last read it: 0 means
+	// forever. Absent when it hasn't been read (not Backblaze, or the
+	// read failed).
+	LifecycleDays *int `json:"lifecycleDays,omitempty"`
 	// MonthlyCost is stored + hidden bytes at the target's price, USD.
 	MonthlyCost float64 `json:"monthlyCost"`
 	// Job is the running sync, when one is.
@@ -47,6 +52,9 @@ func (s *Server) offsiteView(t *store.OffsiteTarget) offsiteTargetView {
 	v := offsiteTargetView{OffsiteTarget: *t, ProbeResult: offsite.ParseProbe(t.Probe), GradeLabel: offsite.GradeLabel(t.Grade),
 		LockerRoot: offsite.LayoutOf(t).Root()}
 	v.Probe = "" // the parsed form travels; the raw JSON is noise
+	if days, ok := offsite.Lifecycle(s.store, t.Name); ok {
+		v.LifecycleDays = &days
+	}
 	if totals, err := s.store.OffsiteCopyTotals(t.ID); err == nil {
 		v.Totals = totals
 		v.MonthlyCost = float64(totals.StoredBytes+totals.HiddenBytes) / 1e12 * t.PricePerTB
@@ -453,12 +461,20 @@ func (s *Server) handleOffsiteTargets(w http.ResponseWriter, r *http.Request) {
 		views = append(views, s.offsiteView(&list[i]))
 	}
 	pass := backup.KitPassphrase(s.store, s.vault)
-	writeJSON(w, http.StatusOK, offsiteTargetsResponse{PassphraseSet: pass != "", Targets: views})
+	churn, err := s.store.ChurnSince(time.Now().Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339))
+	if err != nil || churn == nil {
+		churn = []store.ChurnSource{}
+	}
+	writeJSON(w, http.StatusOK, offsiteTargetsResponse{PassphraseSet: pass != "", Targets: views, Churn: churn})
 }
 
 // offsiteTargetsResponse is every locker, and whether the recovery-kit
 // passphrase that seals what goes into them is set yet.
 type offsiteTargetsResponse struct {
+	// Churn is what this week's backups added that no earlier one held,
+	// by source, largest first: what the next uploads carry, and what
+	// becomes hidden-but-billed once superseded.
+	Churn         []store.ChurnSource `json:"churn"`
 	PassphraseSet bool                `json:"passphraseSet"`
 	Targets       []offsiteTargetView `json:"targets"`
 }

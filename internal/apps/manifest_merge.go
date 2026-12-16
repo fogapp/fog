@@ -173,8 +173,14 @@ func mergeVolumes(manifest, current []Volume) []Volume {
 	named := map[string]bool{}
 	for _, v := range manifest {
 		named[v.Name] = true
-		if cur, ok := byName[v.Name]; ok && v.Files == "" && v.Host == "" && v.Follows == "" {
+		cur, ok := byName[v.Name]
+		if ok && v.Files == "" && v.Host == "" && v.Follows == "" {
 			v.Files, v.Host, v.Follows = cur.Files, cur.Host, cur.Follows
+		}
+		// A class the manifest doesn't state is the operator's to keep: a
+		// volume marked as large app files by hand stays one.
+		if ok && v.Class == "" {
+			v.Class = cur.Class
 		}
 		out = append(out, v)
 	}

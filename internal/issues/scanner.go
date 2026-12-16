@@ -62,7 +62,11 @@ type Scanner struct {
 	// FilesOwner is the uid:gid fog gives what it creates in Files — the
 	// identity an app's container writes as. ok is false when fog leaves
 	// ownership alone, and there is then nothing to verify.
-	FilesOwner  func() (uid, gid int, ok bool)
+	FilesOwner func() (uid, gid int, ok bool)
+	// FolderBytes is how much a Drive folder holds, from Drive's index; ok
+	// is false when it is not indexed. Optional: without it the volume size
+	// check says nothing.
+	FolderBytes func(rel string) (bytes int64, ok bool)
 	SecretValue func(appID int64, key string) (string, error)
 	// FogdPort is the port fogd listens on (0 = unknown), which no app may
 	// publish (check_fogports.go).

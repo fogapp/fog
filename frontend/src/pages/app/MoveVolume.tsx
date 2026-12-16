@@ -33,7 +33,7 @@ import { control } from "../../components/Field";
 
 const input = control;
 
-type Mode = "move" | "adopt";
+type Mode = "move" | "merge" | "adopt";
 
 export default function MoveVolume({ app, v, filesRoot, onClose }: {
   app: string;
@@ -88,8 +88,8 @@ export default function MoveVolume({ app, v, filesRoot, onClose }: {
             </p>
           ) : job.state === "done" ? (
             <p className="text-sm text-ink">
-              {v.volume.name} now lives at <span className="font-mono text-ink">Drive/{target}</span>, and {app} is
-              pointed at it.
+              {v.volume.name} now lives at <span className="font-mono text-ink">Drive/{target}</span>
+              {mode === "merge" ? ", merged with what was there," : ""} and {app} is pointed at it.
             </p>
           ) : (
             <p className="text-sm text-warn">{job.error || `The move ${job.state}.`}</p>
@@ -173,6 +173,11 @@ export default function MoveVolume({ app, v, filesRoot, onClose }: {
                 Fog stops {app}, moves everything to the new folder, and starts it again. The new folder has
                 to be empty.
               </Radio>
+              <Radio on={mode === "merge"} onClick={() => setMode("merge")} label="Merge them into what's there">
+                For a folder that already has files. Everything joins it, and folders with the same name are
+                combined. If a file has the same name on both sides, nothing moves and fog lists the clashes;
+                nothing is ever overwritten.
+              </Radio>
               <Radio on={mode === "adopt"} onClick={() => setMode("adopt")} label="Leave them and use what's already there">
                 For a library that is already in the new folder. Nothing moves — {app} simply reads the new
                 folder from now on, and what is in the old one stays where it is.
@@ -186,7 +191,7 @@ export default function MoveVolume({ app, v, filesRoot, onClose }: {
         <div className="flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
           <Button size="sm" onClick={start} disabled={busy || !filesRoot || !target || unchanged}>
-            {busy ? "Starting…" : mode === "move" ? "Move the files" : "Point it there"}
+            {busy ? "Starting…" : mode === "move" ? "Move the files" : mode === "merge" ? "Merge the files" : "Point it there"}
           </Button>
         </div>
       </div>

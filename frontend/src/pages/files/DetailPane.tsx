@@ -19,6 +19,7 @@ import { rawUrl, thumbUrl, useFileDetail, zipUrl } from "../../lib/useFiles";
 import { filesSharesKey, useFilesActions } from "../../lib/useFilesActions";
 import { timeAgo } from "../../lib/format";
 import { displayName, FileName } from "../../lib/displayName";
+import { largeAppFiles } from "../../lib/largeAppFiles";
 
 export default function DetailPane({
   folder,
@@ -184,6 +185,16 @@ function SingleDetail({ n, isFolderItself, hidden, at, onOpen, onQuickLook, onTo
           Your own libraries — Photos, Movies, TV, Music, Books, Documents. Drop files into one and any
           app pointed at it sees them, so several apps can read the same folder. These are covered by
           Drive's nightly snapshot rather than by any one app's backups.
+        </p>
+      )}
+      {largeAppFiles(d) && (
+        <p className="border-t border-hair pt-3 text-xs text-ink-muted">
+          Large files {largeAppFiles(d)!.app} keeps for itself — attachments, archives, uploads. They're read by{" "}
+          {largeAppFiles(d)!.app}, often encrypted, so there is nothing here to open by hand.{" "}
+          {largeAppFiles(d)!.location
+            ? <>They are stored at <span className="font-mono">{largeAppFiles(d)!.location}</span>, with the other large app files.</>
+            : <>Settings › Storage › Drive can keep them on another disk, such as a NAS.</>}{" "}
+          Drive's nightly snapshot backs them up.
         </p>
       )}
       {d.role !== "apps" && ((d.mounts && d.mounts.length > 0) || (d.mountedBy && d.mountedBy.length > 0)) && (

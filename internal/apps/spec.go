@@ -591,12 +591,79 @@ type Volume struct {
 	// ReadOnly mounts the path :ro. A copy of a peer's share is always
 	// read-only (the materializer's MountPolicy says so), whatever the spec.
 	ReadOnly bool `json:"readOnly,omitempty"`
+	// Class says what the volume holds, which decides where fog lets it
+	// live and what backs it up: "state" (the app's own settings and small
+	// databases, under Apps on the system disk), "blobs" (large files the
+	// app keeps for itself — attachments, archives — under Apps but
+	// placeable on another disk as "Large app files"), "library" (the
+	// household's own media and documents, in Content) or "cache" (what the
+	// app can make again; never backed up). Empty is EffectiveClass's
+	// guess. See docs/files-contract.md › Volume classes.
+	Class string `json:"class,omitempty" ts:"\"\" | \"state\" | \"blobs\" | \"library\" | \"cache\""`
 	// Follows names another app's volume, "sabnzbd/media": this volume is
 	// whatever folder that one is. Fog copies the target's Files folder (or
 	// host path) into this volume when the app is wired and again whenever
 	// the target's folder changes, so the two never drift apart — the
 	// volume itself stays an ordinary Files or host volume everywhere else.
 	Follows string `json:"follows,omitempty"`
+}
+
+// The volume classes (Volume.Class).
+const (
+	ClassState   = "state"
+	ClassBlobs   = "blobs"
+	ClassLibrary = "library"
+	ClassCache   = "cache"
+)
+
+// validClass: the classes a spec may name; "" is undeclared.
+func validClass(c string) bool {
+	switch c {
+	case "", ClassState, ClassBlobs, ClassLibrary, ClassCache:
+		return true
+	}
+	return false
+}
+
+// EffectiveClass is the volume's class: what it declares, or, for a
+// volume that declares none, what its place says — a folder in Content is
+// a library, anything else the app's state. A host path that declares
+// nothing is state too; the issues sweep asks for it to say.
+func (v Volume) EffectiveClass() string {
+	if v.Class != "" {
+		return v.Class
+	}
+	if underTop(v.Files, FilesContentDir) {
+		return ClassLibrary
+	}
+	return ClassState
+}
+
+// underTop reports whether a Drive-relative path is top or inside it,
+// case-insensitively as Drive compares names.
+func underTop(rel, top string) bool {
+	return strings.EqualFold(rel, top) || strings.HasPrefix(strings.ToLower(rel), strings.ToLower(top)+"/")
+}
+
+// validateClass checks that a volume's class and its place agree: a
+// library lives in Content (or on a host path), and nothing else does —
+// Content is the household's, and an app's own data put there is lost
+// from the app's backups and shown to every app that reads libraries.
+func (v Volume) validateClass() error {
+	if !validClass(v.Class) {
+		return fmt.Errorf("volume %q: class %q is not one of state, blobs, library, cache", v.Name, v.Class)
+	}
+	if v.Class == "" || v.Files == "" {
+		return nil
+	}
+	inContent := underTop(v.Files, FilesContentDir)
+	switch {
+	case v.Class == ClassLibrary && !inContent:
+		return fmt.Errorf("volume %q is a library, so its Drive folder belongs in %s, not %s", v.Name, FilesContentDir, v.Files)
+	case v.Class != ClassLibrary && inContent:
+		return fmt.Errorf("volume %q holds the app's %s, which doesn't belong in %s (%s): give it a folder under %s", v.Name, v.Class, FilesContentDir, v.Files, FilesAppsDir)
+	}
+	return nil
 }
 
 // Managed reports whether the volume lives in fog's private data dir for
@@ -1135,6 +1202,9 @@ func (s *AppSpec) Validate() error {
 			if strings.Contains(v.Files, "$") {
 				return fmt.Errorf("volume %q: Drive folder %q may not contain $", v.Name, v.Files)
 			}
+		}
+		if err := v.validateClass(); err != nil {
+			return err
 		}
 		if v.Follows != "" {
 			if _, _, err := parseFollows(v.Follows); err != nil {

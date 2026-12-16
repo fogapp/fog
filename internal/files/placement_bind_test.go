@@ -117,3 +117,70 @@ func TestPlacementRealBind(t *testing.T) {
 		t.Errorf("Apps back in the root: %q", b)
 	}
 }
+
+// The Large app files for real: Apps on one disk, one app's large files
+// moved to another and bound inside Apps; then Apps itself moves (the
+// nested bind comes down and goes back up), and the large files return.
+func TestAppFilesRealBind(t *testing.T) {
+	if os.Getenv("FOG_TEST_BIND") == "" {
+		t.Skip("set FOG_TEST_BIND=1 (root, Linux, /mnt/fast and /mnt/big on their own filesystems)")
+	}
+	m := newManager(t)
+	m.MountedPaths = clerkMounts(m)
+	ctx := context.Background()
+	write(t, m, "Apps/Clerk/storage/clerk.db", "db")
+	write(t, m, "Apps/Clerk/files/ab/cd.bin", "photo")
+	m.List("", ListOpts{})
+
+	fast := filepath.Join("/mnt/fast", filepath.Base(t.TempDir()))
+	big := filepath.Join("/mnt/big", filepath.Base(t.TempDir()))
+	appsMP := filepath.Join(m.Root(), AppsDir)
+	filesMP := filepath.Join(appsMP, "Clerk", "files")
+	t.Cleanup(func() {
+		unbindMount(ctx, filesMP)
+		unbindMount(ctx, appsMP)
+	})
+
+	run := func(folder, to, mode string) {
+		t.Helper()
+		job, err := m.MovePlacement(folder, to, mode)
+		if err != nil {
+			t.Fatalf("%s → %q: %v", folder, to, err)
+		}
+		if j := waitJob(t, m, job.ID); j.State != "done" {
+			t.Fatalf("%s → %q: %+v", folder, to, j)
+		}
+	}
+	run(AppsDir, fast, "move")
+	run(AppFilesFolder, big, "move")
+	if !sameDir(filepath.Join(big, "Clerk", "files"), filesMP) {
+		t.Fatal("the large files are not bound inside Apps")
+	}
+	if b, _ := os.ReadFile(filepath.Join(filesMP, "ab", "cd.bin")); string(b) != "photo" {
+		t.Errorf("read through Drive: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(big, "Clerk", "files", "ab", "cd.bin")); string(b) != "photo" {
+		t.Errorf("on the big disk: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(fast, "Clerk", "files", "ab")); err == nil {
+		t.Error("the large files are still on the fast disk")
+	}
+
+	// Apps moves back into the root: the nested bind comes down first and
+	// goes back up over the new Apps.
+	run(AppsDir, "", "move")
+	if !sameDir(filepath.Join(big, "Clerk", "files"), filesMP) {
+		t.Error("the large files were not bound again after Apps moved")
+	}
+	if b, _ := os.ReadFile(filepath.Join(appsMP, "Clerk", "storage", "clerk.db")); string(b) != "db" {
+		t.Errorf("state after Apps moved: %q", b)
+	}
+
+	run(AppFilesFolder, "", "move")
+	if mountedPoints()[filesMP] {
+		t.Error("still mounted")
+	}
+	if b, _ := os.ReadFile(filepath.Join(filesMP, "ab", "cd.bin")); string(b) != "photo" {
+		t.Errorf("back in Apps: %q", b)
+	}
+}

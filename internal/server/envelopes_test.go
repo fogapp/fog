@@ -73,7 +73,7 @@ func TestEnvelopeBodies(t *testing.T) {
 	}
 	for path, want := range map[string]string{
 		"/api/auth/me":         `{"displayName":"admin","handle":"admin","operator":true,"role":"operator"}`,
-		"/api/offsite/targets": `{"passphraseSet":false,"targets":[]}`,
+		"/api/offsite/targets": `{"churn":[],"passphraseSet":false,"targets":[]}`,
 		// No deploy yet: last is absent, not null.
 		"/api/apps/web/deploy-status": `{"current":{"running":false}}`,
 	} {

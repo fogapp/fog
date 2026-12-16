@@ -54,7 +54,7 @@ func (s *server) addReadTools(srv *mcp.Server) {
 		Description: "Recent entries from Fog's audit log: who did what, when."},
 		s.auditRecent)
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_offsite_status",
-		Description: "Offsite backup targets: each bucket's immutability grade, what it holds and costs, when it last synced, and any offsite alarms (stale copies, failed syncs or verifies)."},
+		Description: "Offsite backup targets: each bucket's immutability grade, what it holds and costs, its lifecycle rule, when it last synced, and any offsite alarms (stale copies, failed syncs or verifies); and churnThisWeek, what the week's backups added by Drive folder or app, which is what the next uploads carry and later becomes hidden but billed."},
 		s.offsiteStatus)
 	mcp.AddTool(srv, &mcp.Tool{Name: "fog_postgres_outages",
 		Description: "The latest stretches the shared Postgres (fog-postgres) could not be reached, newest first: when each began and ended (no end while it lasts), whether fog brought it about itself (planned, and why), and how many of each app's lost-connection errors were counted against it instead of filed."},
@@ -105,8 +105,11 @@ type offsiteTargetView struct {
 	StoredBytes int64   `json:"storedBytes"`
 	HiddenBytes int64   `json:"hiddenBytes"`
 	MonthlyCost float64 `json:"monthlyCostUSD"`
-	LastSyncAt  string  `json:"lastSyncAt,omitempty"`
-	LastError   string  `json:"lastError,omitempty"`
+	// LifecycleDays is how long the bucket keeps a hidden object before
+	// deleting it, as last read: 0 is forever. Absent when unread.
+	LifecycleDays *int   `json:"lifecycleDays,omitempty"`
+	LastSyncAt    string `json:"lastSyncAt,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
 }
 
 type offsiteStatusOut struct {
@@ -114,6 +117,10 @@ type offsiteStatusOut struct {
 	// Alarms are the active offsite notices: stale copies, failed syncs,
 	// failed verifies.
 	Alarms []string `json:"alarms"`
+	// Churn is what this week's backups added that no earlier one held,
+	// by Drive folder or app, largest first (ten at most): what the next
+	// uploads carry, and what becomes hidden-but-billed once superseded.
+	Churn []store.ChurnSource `json:"churnThisWeek,omitempty"`
 }
 
 func (s *server) offsiteStatus(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, offsiteStatusOut, error) {
@@ -136,6 +143,9 @@ func (s *server) offsiteStatus(_ context.Context, _ *mcp.CallToolRequest, _ stru
 			v.Objects, v.StoredBytes, v.HiddenBytes = totals.Stored, totals.StoredBytes, totals.HiddenBytes
 			v.MonthlyCost = float64(totals.StoredBytes+totals.HiddenBytes) / 1e12 * t.PricePerTB
 		}
+		if days, ok := offsite.Lifecycle(s.Store, t.Name); ok {
+			v.LifecycleDays = &days
+		}
 		out.Targets = append(out.Targets, v)
 	}
 	if notices, err := s.Store.ActiveNotices(); err == nil {
@@ -144,6 +154,9 @@ func (s *server) offsiteStatus(_ context.Context, _ *mcp.CallToolRequest, _ stru
 				out.Alarms = append(out.Alarms, n.Title)
 			}
 		}
+	}
+	if churn, err := s.Store.ChurnSince(time.Now().Add(-7 * 24 * time.Hour).UTC().Format(time.RFC3339)); err == nil {
+		out.Churn = churn[:min(10, len(churn))]
 	}
 	return nil, out, nil
 }

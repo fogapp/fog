@@ -70,3 +70,26 @@ func visibilityFilter(o ListOpts, col string) (string, []any) {
 	}
 	return sql.String(), args
 }
+
+// isSystemName reports whether a single name is one of systemNames.
+func isSystemName(name string) bool {
+	n := strings.ToLower(name)
+	for _, s := range systemNames {
+		if n == s {
+			return true
+		}
+	}
+	return false
+}
+
+// inSystemPath reports whether a slash path is, or lies inside, another
+// system's bookkeeping: a system name anywhere along it (a Synology's
+// @eaDir/<file>/SYNOINDEX…, a .DS_Store at any depth).
+func inSystemPath(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if isSystemName(seg) {
+			return true
+		}
+	}
+	return false
+}

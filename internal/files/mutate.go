@@ -85,7 +85,7 @@ func (m *Manager) AppMounts() []MountedPath {
 		}
 		for _, v := range a.Spec.AllVolumes() {
 			if p := v.HostPath(root); p != "" {
-				out = append(out, MountedPath{Path: p, App: a.Name, Mount: v.Mount, ReadOnly: v.ReadOnly})
+				out = append(out, MountedPath{Path: p, App: a.Name, Mount: v.Mount, ReadOnly: v.ReadOnly, Volume: v.Name, Class: v.EffectiveClass()})
 			}
 		}
 	}

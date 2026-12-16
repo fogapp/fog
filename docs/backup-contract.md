@@ -237,7 +237,11 @@ Rules:
   volume is fog-managed outside Drive — is an Inbox issue
   (`backup-external-uncovered`), since the app's own backups go on
   succeeding without it. A root on a host path outside Drive (a NAS
-  folder) is the operator's to cover. Take the database dump first and let
+  folder) is the operator's to cover. Give the volume holding an
+  external section `class: blobs`
+  ([volume classes](files-contract.md#volume-classes)), so a household
+  can keep it with the Large app files on a NAS; fog suggests it when it
+  isn't (`volume-external-unclassed`). Take the database dump first and let
   the files follow: with content-addressed files that only accumulate,
   every file the dump names is in any later snapshot.
 

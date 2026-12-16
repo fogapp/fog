@@ -17,6 +17,7 @@ import { useScrollBox, windowRows } from "./useVirtualRows";
 import type { Selection } from "./useSelection";
 import type { FilesView } from "./viewPrefs";
 import { displayName, FileName } from "../../lib/displayName";
+import { largeAppFiles } from "../../lib/largeAppFiles";
 
 const ROW = 34;
 const CELL_W = 136;
@@ -428,6 +429,14 @@ function ListRow({ n, i, p }: { n: FileNode; i: number; p: EntryListProps }) {
             your libraries
           </span>
         )}
+        {!p.at && largeAppFiles(n) && (
+          <span
+            title={largeAppFilesTitle(n)}
+            className="shrink-0 rounded px-1 text-[10px] font-medium bg-ink/5 text-ink-muted"
+          >
+            {largeAppFiles(n)!.location ? "large app files · NAS" : "large app files"}
+          </span>
+        )}
         {n.role !== "apps" && n.mountedBy && n.mountedBy.length > 0 && !p.at && (
           <span
             title={mountsTitle(n)}
@@ -530,4 +539,12 @@ function peerBadgeTitle(m: NonNullable<FileNode["peer"]>): string {
   if (m.mine) return m.rejected ? `${m.peer} did not keep this; it is still yours here` : `Your file in ${m.peer}'s folder — edit or remove it here and ${m.peer} follows`;
   if (m.author) return m.stub ? `Added by ${m.author}; the bytes reach you only through your own peering with them` : `Added by ${m.author}, fetched from them`;
   return m.readOnly ? `A copy of ${m.peer}'s share — read-only` : `A copy of ${m.peer}'s share — you may add files of your own`;
+}
+
+
+function largeAppFilesTitle(n: { mounts?: { class?: string; app: string; location?: string }[] }) {
+  const m = largeAppFiles(n)!;
+  return m.location
+    ? `Large files ${m.app} keeps for itself. They are stored at ${m.location} (Settings › Storage › Drive) and managed by ${m.app}.`
+    : `Large files ${m.app} keeps for itself, managed by ${m.app}. Settings › Storage › Drive can keep them on another disk.`;
 }

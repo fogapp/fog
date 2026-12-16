@@ -14,6 +14,9 @@ import { buttonClass } from "./Button";
 import { ackKey, cleanDriveRel, cleanHostPath, driveVerdict, hostAccessVerdict } from "../lib/hostAccess";
 import { Hint as ControlHint } from "@/fog-ui/fog/hint";
 
+// What a volume holds (apps.Volume.Class).
+type VolumeClass = NonNullable<NonNullable<AppSpec["volumes"]>[number]["class"]>;
+
 // Editable working copy: secrets are edited as key/value here; values are
 // sent separately from the spec (the spec only carries secret names).
 export interface SpecDraft {
@@ -35,7 +38,7 @@ export interface SpecDraft {
   secrets: { k: string; v: string; existing: boolean; declared?: boolean }[];
   // follows rides along untouched: wiring sets it, and a save from this form
   // must not quietly drop it.
-  volumes: { name: string; mount: string; files: string; host: string; owner: string; readOnly: boolean; follows?: string }[];
+  volumes: { name: string; mount: string; files: string; host: string; owner: string; readOnly: boolean; follows?: string; class?: VolumeClass }[];
   files: { name: string; mount: string; content: string }[];
   routes: { host: string; port: string; noBuffer: boolean; auth: boolean; lanOnly: boolean }[];
   ports: { port: string; hostPort: string; protocol: "tcp" | "udp" }[];
@@ -118,7 +121,7 @@ export function draftFromSpec(spec: AppSpec, secretKeys: string[]): SpecDraft {
       ...secretKeys.map((k) => ({ k, v: "", existing: true })),
       ...(spec.secrets ?? []).filter((k) => !secretKeys.includes(k)).map((k) => ({ k, v: "", existing: false, declared: true })),
     ],
-    volumes: (spec.volumes ?? []).map((v) => ({ name: v.name, mount: v.mount, files: v.files ?? "", host: v.host ?? "", owner: v.owner ?? "", readOnly: !!v.readOnly, follows: v.follows })),
+    volumes: (spec.volumes ?? []).map((v) => ({ name: v.name, mount: v.mount, files: v.files ?? "", host: v.host ?? "", owner: v.owner ?? "", readOnly: !!v.readOnly, follows: v.follows, class: v.class || undefined })),
     files: (spec.files ?? []).map((f) => ({ ...f })),
     routes: (spec.routes ?? []).map((r) => ({ host: r.host ?? "", port: String(r.port), noBuffer: !!r.noBuffer, auth: !!r.auth, lanOnly: !!r.lanOnly })),
     ports: (spec.ports ?? []).map((p) => ({ port: String(p.port), hostPort: p.hostPort ? String(p.hostPort) : "", protocol: p.protocol ?? "tcp" })),
@@ -183,6 +186,7 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
         files: v.files.trim().replace(/^\/+|\/+$/g, "") || undefined,
         host: v.host.trim() || undefined, owner: v.owner.trim() || undefined, readOnly: v.readOnly || undefined,
         follows: v.follows || undefined,
+        class: v.class || undefined,
       })),
     files: d.files.filter((f) => f.name.trim() && f.mount.trim()),
     routes: d.routes
@@ -593,6 +597,15 @@ function VolumeRow({ v, shares, app, acknowledged, onAcknowledge, onChange, onRe
         {mode === "managed" && (
           <span className="text-xs text-ink-muted">stored under Fog's data dir · included in this app's backups</span>
         )}
+        <select className={`${rowInput} shrink-0 text-xs`} value={v.class ?? ""} aria-label="What the volume holds"
+          title="What the volume holds decides where it may live and what backs it up"
+          onChange={(ev) => onChange({ ...v, class: (ev.target.value || undefined) as VolumeClass | undefined })}>
+          <option value="">holds: not said</option>
+          <option value="state">holds: settings &amp; data</option>
+          <option value="blobs">holds: large app files</option>
+          <option value="library">holds: a library</option>
+          <option value="cache">holds: a cache</option>
+        </select>
         {mode !== "managed" && !peerSub && (
           <label className="flex shrink-0 items-center gap-1 text-xs text-ink-muted" title="Mount it :ro — the app reads, never writes">
             <input type="checkbox" checked={v.readOnly} onChange={(ev) => onChange({ ...v, readOnly: ev.target.checked })} /> read-only

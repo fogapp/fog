@@ -207,6 +207,7 @@ func (m *Manager) syncTarget(ctx context.Context, t *store.OffsiteTarget, p *job
 		return err
 	}
 	policy := ReadPolicy(m.Store)
+	m.readLifecycle(ctx, t)
 	lock := m.lockOptions(t, policy)
 	up := &Uploader{Client: r.Client, Keys: r.Keys, Spool: m.spool(), Limit: NewRateLimiter(t.MaxMbps), Lock: lock,
 		Progress: func(n int64) { p.Add(n, 0) }}

@@ -252,14 +252,20 @@ function JobLine({ job, onDismiss }: { job: FilesJob; onDismiss: () => void }) {
 
 // Apps and Content can each live on a disk of their own — the apps' data on
 // something small and fast, the libraries on something big — and still be
-// the same two folders in Drive. Backups sit beside them: not in Drive, but
-// the same question of which disk, and the same move-or-adopt answer. Each
-// row says where its folder is now; Change opens the choice.
+// the same two folders in Drive. The Large app files are the part of Apps
+// that is big: they stay in each app's folder in Drive, and only the disk
+// under them changes. Backups sit beside them: not in Drive, but the same
+// question of which disk, and the same move-or-adopt answer. Each row says
+// where its folder is now; Change opens the choice.
 const placementHints: Record<Placement["folder"], string> = {
   Apps: "Each app's own data — settings and databases. Small, and quicker on a fast disk.",
+  "App files": "The attachments, archives and uploads apps keep for themselves — usually the largest part of an app's data. They stay in each app's folder in Drive; only the disk under them changes. Safe on a NAS.",
   Content: "The household's libraries — films, photos, music. Large; room matters more than speed.",
   Backups: "Every app snapshot, Drive snapshot and recovery kit. On a NAS, they outlive this machine.",
 };
+
+// What a row is called: the Large app files are not a folder of their own.
+const placementLabel = (folder: Placement["folder"]) => (folder === "App files" ? "Large app files" : folder);
 
 function PlacementSection() {
   const qc = useQueryClient();
@@ -297,12 +303,14 @@ function PlacementSection() {
     err.clear();
   };
   const backups = editing === "Backups";
+  const appFiles = editing === "App files";
+  const waiting = (current?.volumes ?? []).filter((v) => v.waiting).length;
   const go = (mode: "move" | "adopt", dest = to.trim()) => {
     if (editing) start.mutate({ folder: editing, to: dest, mode });
   };
 
   return (
-    <Section id="placement" title="Apps, Content and Backups">
+    <Section id="placement" title="Where Drive's data is kept">
       <div className="max-w-lg space-y-4">
         {status.isPending ? (
           <Loading label="Reading where Apps, Content and Backups live…" />
@@ -311,7 +319,7 @@ function PlacementSection() {
         ) : (
           <SettingRows>
             {placements.map((p) => (
-              <SettingRow key={p.folder} label={p.folder} hint={<>{placementHints[p.folder]}<PlacementWhere p={p} /></>}>
+              <SettingRow key={p.folder} label={placementLabel(p.folder)} hint={<>{placementHints[p.folder]}<PlacementWhere p={p} /></>}>
                 <Button size="sm" onClick={() => open(p)} disabled={running || editing === p.folder}>Change…</Button>
               </SettingRow>
             ))}
@@ -323,23 +331,30 @@ function PlacementSection() {
             <div className="flex items-end gap-2">
               <div className="flex-1">
                 <Field
-                  label={backups ? "Where backups are kept" : `Where ${editing} lives`}
+                  label={backups ? "Where backups are kept" : appFiles ? "Where the large app files are kept" : `Where ${editing} lives`}
                   value={to}
                   onChange={(e) => setTo(e.target.value)}
                   placeholder="/mnt/nas/…"
                   hint={backups
                     ? "A folder on this server, outside the Drive location — usually on a NAS share, so backups leave the box."
-                    : "A folder on this server, outside the Drive location — usually on a NAS share."}
+                    : appFiles
+                      ? "A folder on this server, outside the Drive location — usually on a NAS share. Each app gets a folder of its own inside it."
+                      : "A folder on this server, outside the Drive location — usually on a NAS share."}
                 />
               </div>
               <Button className="mb-5 shrink-0" onClick={() => setBrowsing(true)}>Browse…</Button>
             </div>
             {browsing && (
-              <PathBrowser title={backups ? "Choose where backups are kept" : `Choose where ${editing} lives`} initial={to || undefined}
+              <PathBrowser title={backups ? "Choose where backups are kept" : appFiles ? "Choose where the large app files are kept" : `Choose where ${editing} lives`} initial={to || undefined}
                 onSelect={(p) => { setTo(p); setBrowsing(false); }}
                 onClose={() => setBrowsing(false)} />
             )}
-            {backups ? (
+            {appFiles ? (
+              <p className="text-ink-muted">
+                <strong className="font-medium text-ink">Move</strong> copies each app's large files there, then removes the old copy; the rest of Apps stays where it is.{" "}
+                <strong className="font-medium text-ink">Adopt</strong> uses the files already there. In Drive they stay where they are, in each app's folder. The apps that use them stop until it's done.
+              </p>
+            ) : backups ? (
               <p className="text-ink-muted">
                 <strong className="font-medium text-ink">Move</strong> copies every backup there, then removes the old copy.{" "}
                 <strong className="font-medium text-ink">Adopt</strong> uses the backups already there — copied by hand, or kept from before a rebuild — and leaves the old place alone. New backups wait until it's done.
@@ -353,8 +368,15 @@ function PlacementSection() {
             <div className="flex flex-wrap gap-2">
               <Button variant="primary" size="sm" onClick={() => go("move")} disabled={running || !to.trim() || to.trim() === current.location}>Move files there</Button>
               <Button size="sm" onClick={() => go("adopt")} disabled={running || !to.trim() || to.trim() === current.location}>Adopt that folder</Button>
+              {appFiles && waiting > 0 && current.location && (
+                <Button size="sm" onClick={() => go("move", current.location)} disabled={running}>
+                  Move the waiting files ({waiting})
+                </Button>
+              )}
               {backups ? (
                 !current.default && <Button size="sm" onClick={() => go("move", "")} disabled={running}>Move back to the default</Button>
+              ) : appFiles ? (
+                current.location && <Button size="sm" onClick={() => go("move", "")} disabled={running}>Keep them with Apps again</Button>
               ) : current.location && (
                 <Button size="sm" onClick={() => go("move", "")} disabled={running}>Move back into Drive</Button>
               )}
@@ -374,6 +396,7 @@ function PlacementSection() {
 // is bound from with that disk's room — or why it is not there right now.
 // Backups always name their directory, and say when it is fog's default.
 function PlacementWhere({ p }: { p: Placement }) {
+  if (p.folder === "App files") return <AppFilesWhere p={p} />;
   const disk = p.fsMount === "/" ? "the system disk" : p.fsMount;
   const free = p.freeBytes !== undefined ? ` · ${formatBytes(p.freeBytes)} free` : "";
   const closed = p.folder === "Backups" ? "Backups, restores and verifies wait for it." : `Drive keeps ${p.folder} closed until it is back.`;
@@ -392,6 +415,43 @@ function PlacementWhere({ p }: { p: Placement }) {
       ) : (
         <span className="text-warn">
           ⚠ <code className="font-mono">{p.location}</code> is not available{p.error ? `: ${p.error}` : ""}. {closed}
+        </span>
+      )}
+    </span>
+  );
+}
+
+// Where the Large app files are, and each app's share of them: which
+// apps keep large files of their own, how much, and whether each is where
+// the setting says — or still on the fast disk, waiting for a move.
+function AppFilesWhere({ p }: { p: Placement }) {
+  const disk = p.fsMount === "/" ? "the system disk" : p.fsMount;
+  const free = p.freeBytes !== undefined ? ` · ${formatBytes(p.freeBytes)} free` : "";
+  const vols = p.volumes ?? [];
+  return (
+    <span className="mt-1 block space-y-1 text-xs">
+      <span className="block text-ink-muted">
+        {p.location ? (
+          <><code className="font-mono text-ink-muted">{p.location}</code>, on {disk}{free}.</>
+        ) : (
+          <>With the rest of Apps, on {disk}{free}.</>
+        )}
+      </span>
+      {vols.length === 0 ? (
+        <span className="block text-ink-muted">No app keeps large files of its own yet.</span>
+      ) : (
+        <span className="block">
+          {vols.map((v) => (
+            <span key={v.path} className="block">
+              <span className="text-ink">{v.app}</span>
+              <span className="text-ink-muted"> · {v.volume}{v.bytes !== undefined ? ` · ${formatBytes(v.bytes)}` : ""}</span>
+              {p.location && (v.waiting ? (
+                <span className="text-warn"> · still with the rest of Apps, waiting to move</span>
+              ) : v.error ? (
+                <span className="text-warn"> · ⚠ not available: {v.error}</span>
+              ) : null)}
+            </span>
+          ))}
         </span>
       )}
     </span>
