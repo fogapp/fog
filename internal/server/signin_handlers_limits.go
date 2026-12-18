@@ -350,7 +350,7 @@ func (s *Server) refuseSignInHere(w http.ResponseWriter, r *http.Request) bool {
 	msg := "sign-in isn't available from an app's network"
 	if r.Header.Get("Cf-Connecting-Ip") != "" {
 		msg = "this Cloudflare Tunnel reaches fog's proxy on port 443, where fog can't tell its visitors apart; " +
-			"set the tunnel's service to " + s.tunnelService() + " (Settings › Tunnel)"
+			"set the tunnel's service to " + s.tunnelService() + " (Settings › Network › Away access)"
 	}
 	writeJSON(w, http.StatusForbidden, map[string]string{"error": msg, "code": "signin_unavailable_here"})
 	return true

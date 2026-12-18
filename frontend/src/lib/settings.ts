@@ -25,11 +25,10 @@ export const SETTINGS_AREAS = [
     id: "network",
     label: "Network",
     pages: [
-      { id: "domain", label: "Domain & HTTPS", blurb: "One domain gives every app a clean address with real HTTPS.", terms: "dns cloudflare certificate reachability port forwarding" },
+      { id: "domain", label: "Domain & HTTPS", blurb: "One domain gives every app a clean address with real HTTPS.", terms: "dns cloudflare certificate" },
       { id: "dns", label: "DNS", blurb: "Fog as the house's DNS server: app names that work offline, and ad blocking.", terms: "adguard pihole blocklist rewrite resolver upstream ads queries" },
       { id: "proxy", label: "Proxy", blurb: "Caddy, the reverse proxy in front of every app.", terms: "caddy acme certificates" },
-      { id: "tunnel", label: "Cloudflare Tunnel", blurb: "Reach chosen apps from the internet without opening ports.", terms: "cloudflared remote" },
-      { id: "away", label: "Away access", blurb: "Reach this box from anywhere over your own tailnet.", terms: "tailscale vpn tailnet remote" },
+      { id: "away", label: "Away access", blurb: "Reach fog and your apps when you're not at home.", terms: "tailscale vpn tailnet remote cloudflare tunnel cloudflared port forwarding outside internet travel" },
     ],
   },
   {
@@ -109,7 +108,7 @@ const SYSTEM_MOVES: Record<string, { page: Dest; sections?: Record<string, Dest>
     page: [""],
     sections: {
       docker: ["server/docker"], postgres: ["storage/database"], proxy: ["network/proxy"],
-      tunnel: ["network/tunnel"], vpn: ["network/away"], ntfy: ["preferences/notifications", "ntfy"],
+      tunnel: ["network/away"], vpn: ["network/away"], ntfy: ["preferences/notifications", "ntfy"],
     },
   },
   network: { page: ["network/domain"] },

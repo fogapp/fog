@@ -582,6 +582,7 @@ func (s *Server) adminCreate(w http.ResponseWriter, r *http.Request, name string
 	}
 	// Mount what it needs of the apps it uses before the first revision
 	// (handleCreateApp).
+	spec.GrantRequired()
 	s.wireSpec(name, &spec)
 	if err := s.engine.Create(r.Context(), name, &spec, req.Secrets, actor); err != nil {
 		badRequest(w, err.Error())

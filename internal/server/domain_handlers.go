@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"slices"
@@ -332,21 +333,34 @@ func (s *Server) handleReachBeacon(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	seen := k.RecordBeacon(s.clientIP(r))
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Which road the visit came by decides whose proof it is: only a visit
+	// straight to :443 says anything about the forwarded port.
+	road, ip := s.beaconRoad(r)
+	if road == roadInternet || road == roadLAN {
+		k.RecordBeacon(ip)
+	} else {
+		s.recordRoad(road, ip)
+	}
+	ok, where := beaconWords(road)
 	w.Header().Set("Cache-Control", "no-store")
-	where := "from outside your home network"
-	if !seen.Public {
-		where = "from inside your home network — turn Wi-Fi off and open this link again to test from outside"
+	// fogd's own test of the tunnel reads the road, not the page.
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeJSON(w, http.StatusOK, map[string]any{"road": road, "ip": ip, "ok": ok})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	mark, title := "✓", "Fog is reachable"
+	if !ok {
+		mark, title = "⚠", "Fog answered, but can't sign you in this way"
 	}
 	fmt.Fprintf(w, `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Fog reached</title>
 <body style="font-family:system-ui,sans-serif;background:#0f1216;color:#e6e9ee;display:grid;place-items:center;min-height:100vh;margin:0">
 <main style="max-width:28rem;padding:2rem;text-align:center">
-<p style="font-size:3rem;margin:0">✓</p>
-<h1 style="font-size:1.25rem;font-weight:600;margin:.5rem 0">Fog is reachable</h1>
-<p style="color:#9aa3ad;margin:0">This request arrived %s (seen as %s). The Network page on your server has been told.</p>
-</main></body>`, where, seen.IP)
+<p style="font-size:3rem;margin:0">%s</p>
+<h1 style="font-size:1.25rem;font-weight:600;margin:.5rem 0">%s</h1>
+<p style="color:#9aa3ad;margin:0">This request arrived %s (seen as %s). The Away access page on your server has been told.</p>
+</main></body>`, mark, title, where, html.EscapeString(ip))
 }
 
 // domainVerifyClient is the HTTPS check's client, one for every poll: a

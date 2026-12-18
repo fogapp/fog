@@ -136,6 +136,8 @@ type Server struct {
 	scim *signin.Provisioner
 	// gateHosts maps a gated hostname to its app (gate_handlers.go).
 	gateHosts ttlCache[map[string]int64]
+	// pages keeps what apps said their pages say (pages_handlers.go).
+	pages pagesCache
 	// gateSchemeCache is the scheme the gate signs with (gate_handlers.go).
 	gateSchemeCache ttlCache[string]
 	// askLimiter bounds each person's questions of fog's sign-in pages.
@@ -498,6 +500,7 @@ func (s *Server) Handler() http.Handler {
 	// An app notifying a person, where they asked to be reached
 	// (app_notify_handlers.go, docs/notify-contract.md).
 	mux.HandleFunc("POST /app/v1/notify", s.handleAppNotify)
+	mux.HandleFunc("POST /app/v1/pages", s.handleAppPages)
 	// The home view: what a start page shows of this server, for an app
 	// granted "home" in its uses (app_home_handlers.go, docs/home-view.md).
 	mux.HandleFunc("GET /app/v1/home", s.handleAppHome)
@@ -944,6 +947,8 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/tunnel", s.handleTunnelStatus)
 	admin("POST /api/tunnel/start", s.handleTunnelStart)
 	admin("POST /api/tunnel/stop", s.handleTunnelStop)
+	admin("POST /api/tunnel/test", s.handleTunnelTest)
+	admin("GET /api/away", s.handleAwayStatus)
 	admin("GET /api/vpn", s.handleVPNStatus)
 	admin("POST /api/vpn/start", s.handleVPNStart)
 	admin("POST /api/vpn/stop", s.handleVPNStop)

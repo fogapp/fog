@@ -85,6 +85,7 @@ func (sc *Scanner) checks() []check {
 		{kind: "share-unavailable", category: "storage", run: checkShareUnavailable},
 		{kind: "files-not-app-writable", category: "storage", run: sc.checkFilesOwnerCannotWrite},
 		{kind: "files-sync-failing", also: []string{"files-offer-changed"}, category: "storage", run: checkFilesSync},
+		{kind: "requirement-down", category: "runtime", run: checkRequirementDown},
 		{kind: "app-unwired", category: "storage", run: checkAppUnwired},
 		{kind: "app-mount-stale", category: "storage", run: sc.checkMountStale},
 		{kind: "container-drift", category: "runtime", run: sc.checkContainerDrift},

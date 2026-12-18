@@ -10,8 +10,8 @@ import (
 // of fog's own entries, trimmed, for tests of what fog does with an entry:
 // they always run. fog's own catalogs are where the real entries live —
 // separate repositories — so tests of what those entries say run against
-// checkouts of them beside fog (or under $FOG_CATALOGS), and skip when
-// there are none.
+// checkouts of them beside fog (or under $FOG_CATALOGS), each read as its
+// origin has it now (see checkout), and skip when there are none.
 
 func loadMerged(t testing.TB, root string, extra ...string) []Entry {
 	t.Helper()
@@ -27,9 +27,22 @@ func loadStore(t testing.TB, root string, extra ...string) ([]Entry, []Pack) {
 		names = append(names, rm.Name)
 	}
 	names = append(names, extra...)
+	dirs := make([]string, len(names))
+	for i, name := range names {
+		dirs[i] = filepath.Join(root, name)
+	}
+	openCheckouts(dirs)
 	var cats []*Catalog
-	for _, name := range names {
-		c, err := Load(os.DirFS(filepath.Join(root, name)), name)
+	for i, name := range names {
+		repo := openCheckout(dirs[i])
+		if repo.note != "" {
+			t.Log(repo.note)
+		}
+		files, err := repo.files()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		c, err := Load(files, name)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}

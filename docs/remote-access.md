@@ -4,9 +4,15 @@ The domain wizard (Settings → Network → Domain & HTTPS) gives every app a
 real hostname with a real certificate. By default those names only work
 at home: `*.<domain>` is an unproxied Cloudflare A record holding the
 server's **LAN** address, so nothing is exposed and there is nothing to
-forward. Step 4 of the wizard is the switch that makes the same names work
-from anywhere. This page is what that switch does, what it needs from the
-router, and how fog tells you whether it worked.
+forward.
+
+Settings → Network → Away access is where that changes. It sets fog's three
+ways in side by side — this page's forwarded port, [Tailscale](vpn.md), and
+a Cloudflare Tunnel — and gives each a tab built the same way: how it
+stands, what it needs from the operator, how to prove it (see "The Away
+access page" below). The Port forwarding tab holds the switch that makes
+the same names work from anywhere. This page is what that switch does, what
+it needs from the router, and how fog tells you whether it worked.
 
 ## The two targets
 
@@ -65,8 +71,8 @@ manual recipe with the real numbers in it: forward TCP 443 (and 80) to
 If the router's own WAN address (as reported by NAT-PMP/UPnP) is not the
 address the internet sees — typically it's in 100.64.0.0/10 — the ISP is
 NATing too, and no port forward can reach the house. Fog reports `cgnat`
-and points at the Cloudflare Tunnel (Settings → Network → Cloudflare Tunnel),
-which needs no open ports.
+and points at the other two tabs of Away access, Tailscale and the
+Cloudflare Tunnel, which need no open ports.
 
 ## When the router won't cooperate at all
 
@@ -124,17 +130,56 @@ failing and on the daily patrol once passing.
 ## Proof from outside: the beacon
 
 Only the outside can prove the outside: a router without NAT loopback
-makes a working forward look broken from inside. So step 4 shows a link:
+makes a working forward look broken from inside. So the tab shows a link:
 
     https://fog.<domain>/api/reach/beacon/<token>
 
 Open it on a phone with Wi-Fi off. The page says whether the request
-arrived from outside, and Domain & HTTPS records the visit (time and
+arrived from outside, and the keeper records the visit (time and
 address). A visit from a public address is the fact that clears the
 port-forwarding notice; a visit from the LAN is recorded but proves
-nothing. The token is minted once per server and the endpoint answers
+nothing. A visit that came by another road — through the tunnel, over the
+tailnet — is that road's proof and not this one's (below). The token is minted once per server and the endpoint answers
 only to it (404 otherwise). Switching targets forgets past proof, and a
 changed public address makes old proof stale.
+
+## The Away access page
+
+One beacon serves all three ways in, because fogd can tell which road a
+visit came by (`beaconRoad`, `internal/server/away_handlers.go`):
+
+| Road | How fogd knows | Counts as |
+|---|---|---|
+| `internet` | a public client address on `:443` | proof of the forwarded port |
+| `lan` | a private client address | nothing |
+| `tailnet` | a client in Tailscale's ranges (100.64.0.0/10, fd7a:115c:a1e0::/48) | proof of away access over Tailscale |
+| `tunnel` | Caddy's tunnel socket named the visitor | proof of the tunnel |
+| `tunnel-443` | `Cf-Connecting-Ip` from one of the host's own addresses | a tunnel pointed at port 443: fog signs nobody in |
+| `host` | one of the host's own addresses, nothing else | a visitor fog can't tell from an app, and won't sign in |
+
+The last sighting on each of the last four is kept (`away_seen`) and served
+with the beacon URL at `GET /api/away`. The page the visitor sees says which
+road they came by and whether fog will sign them in on it.
+
+What each tab checks without asking anyone:
+
+- **Tailscale** reads `tailscale status --json`: signed in, online, route
+  approved, when the node key expires (it lapses 180 days after joining
+  unless expiry is disabled for the machine, and nobody can sign it in
+  again from away), and how many other devices are in the tailnet. No auth
+  key is needed: `POST /api/vpn/start` with none saved leaves the daemon
+  waiting, and the page shows the sign-in link it gives.
+- **Cloudflare Tunnel** asks the connector itself. fogd starts cloudflared
+  with its metrics listener on a loopback port fogd picks, and reads
+  `/ready` (connections to Cloudflare's edge) and `/config` (the ingress
+  rules: every public hostname and the service it names). So the page lists
+  the tunnel's hostnames and says which point at fog's socket, which at
+  port 443, and which around the proxy, though fog holds no token that can
+  read Cloudflare's dashboard. `POST /api/tunnel/test` then asks for each
+  hostname the way a phone would — the address public DNS gives (1.1.1.1,
+  not this machine's resolver), Cloudflare's edge, the tunnel — and for
+  `fog.<domain>` lands on the beacon, which answers with the road.
+- **Port forwarding** is the keeper's snapshot, as before.
 
 ## Settings and API
 
@@ -150,7 +195,10 @@ changed public address makes old proof stale.
 | `GET /api/domain/reach` | the keeper's snapshot + beacon URL (no network calls) |
 | `PUT /api/domain/reach {target, portMap?}` | save and reconcile now; returns the result |
 | `POST /api/domain/refresh` | force a reconcile; returns the result |
-| `GET /api/reach/beacon/{token}` | unauthenticated; records the visit, answers a page |
+| `GET /api/reach/beacon/{token}` | unauthenticated; records the visit by its road, answers a page (JSON `{road, ip, ok}` when asked for JSON) |
+| `GET /api/away` | the beacon URL and the last sighting on each road |
+| `GET /api/tunnel` | the connector's state, its own account of connections and hostnames (`live`), and when a tunnel visitor last arrived |
+| `POST /api/tunnel/test` | asks for every tunnel hostname from the internet's side; returns what came back for each |
 | `GET /api/domain/status` | now carries `dnsTarget` and `desiredIp`; `wildcardRecord` is judged against the desired address |
 
 ## Not done

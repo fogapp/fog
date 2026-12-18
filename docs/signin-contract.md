@@ -701,7 +701,7 @@ Guarantees:
   of fogd, and reaches Caddy's tunnel listener: a unix socket,
   `<data dir>/caddy/tunnel/caddy.sock`, in a directory only fog's own user can
   open, mounted into Caddy's container alone. A tunnel's public hostnames name
-  it as their service (`unix:` and the path; Settings › Tunnel shows it). No
+  it as their service (`unix:` and the path; Settings › Network › Away access shows it). No
   network reaches it, so no app container — whatever address it forges, raw
   sockets and all — can speak as cloudflared; on every TCP port it can reach,
   Caddy names it as itself. Caddy serves only while a tunnel is set up. On the

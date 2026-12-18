@@ -224,6 +224,43 @@ end
 `rbi/fog_client_database_outage.rbi` is its typed surface; copy it to
 `sorbet/rbi/shims/` with the sign-in one.
 
+## Saying what a page says
+
+An app that declares `pages: { contract: fog-pages/1 }` in its `fog.yaml`
+answers `POST /fog/pages` with what one of its pages says, for another app
+that was given a link to it (fog:docs/pages-contract.md).
+`require "fog_client/pages"` gives the router, so the app writes only the
+readers:
+
+```ruby
+PAGES = FogClient::Pages.draw do
+  page %r{\A/issues/(?<id>[0-9a-f-]{36})/?\z}, kind: "issue" do |found, asked|
+    issue = Issue.find_by(id: found[:id]) or refuse("There is no such issue.", status: 404)
+    readers = asked.readers.select { |one| User.by_sub(one.sub)&.can_see?(issue) }
+    refuse("You can't open that issue.") unless readers.include?(asked.poster)
+    { title: issue.title, text: issue.as_text, seen_by: readers }
+  end
+  otherwise "Of Devop, an issue can be read from its link."
+end
+
+# in the controller, behind the FOG_API_TOKEN check every /fog/* has
+status, body = PAGES.answer(request.raw_post)
+render json: body, status: status
+```
+
+- **What a reader is given:** the path's match, and `asked`: the `poster`
+  (who gave the link) and the `others`, each a `Reader` with their `address`,
+  their `sub` at this app and their `roles` in it, as fog vouches for them.
+- **What it answers:** what the poster sees, `title` and `text`, and
+  `seen_by`, those of the readers who may see it too. The poster is always
+  among them, and anybody fog didn't ask about is dropped. Text past 64 KiB
+  is cut.
+- **Saying no:** `refuse` with a sentence fog passes on as it is: 403 when
+  the poster may not see it, never saying what it holds; 404 for no such
+  page. A path no page matches is answered with `otherwise`.
+
+`rbi/fog_client_pages.rbi` is its typed surface, copied as the sign-in's is.
+
 ## Tests
 
 `cd clients/fog-client && rake test` — stdlib only, no gems to install (the database outage tests use Active Record and Active Job when they're installed, and skip otherwise).

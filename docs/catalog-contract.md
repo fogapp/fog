@@ -165,6 +165,34 @@ The parts most catalogs use:
   or reach is still `uses`, and offering to install one is still
   `companions`. An app nothing depends on any more is listed again. Since
   fog v0.15.23.
+- **`requires`**: the apps this one cannot work without, by id:
+  `requires: [searxng]`. It is a hard dependency, and fog holds to it:
+  - fog refuses to install the app while one it requires is missing, and
+    says which. The store installs each one first, so every app named
+    here must also be one of the entry's `companions`; it is shown ticked
+    and can't be unticked.
+  - the app is connected to each one from its first deploy, with nothing
+    for the operator to press: fog adds it to `uses` and `reach`, so the
+    two are wired on the network and `GET /app/v1/connections` says where
+    it is ([events contract](events-contract.md)). It can't be
+    disconnected while it is required.
+  - a required app that is already installed is prepared: if it has no
+    `connection` and its own catalog entry declares one (it was installed
+    before the entry did), fog gives it that `connection` as a revision of
+    its own, when the app that requires it is installed, confirmed after
+    review, or saved. Only the `connection`: anything else the entry has
+    come to say is the operator's to bring in under Config › Manifest.
+    Nothing is deployed, since a connection is read from the newest spec.
+    The install pane says so beside the app: "already installed · will be
+    prepared for …" (`prepares` on the entry in `GET /api/catalog`).
+  - fog refuses to delete a required app while an app that requires it is
+    installed, and says to delete that one first.
+  - a required app that is stopped, not running or no longer installed is
+    a critical issue on the app that requires it.
+
+  This is not the entry's own top-level `requires`, which is about the
+  machine (`cpu`, `fog`). An app that only works better with another uses
+  a [want](integrations-contract.md#wants), which the operator connects.
 
 ### `options`
 
@@ -189,6 +217,9 @@ fog reads. It is offered only when every one of its options can be answered
 without asking (a default, a generator, or the timezone), or is `advanced`
 and not `required`, so it may stay blank. Otherwise fog drops it from the
 offer and reports why.
+
+A companion the spec also names in `requires` is not a choice: the store
+installs it before the app.
 
 ### Artwork
 
@@ -305,8 +336,12 @@ doesn't know, and would refuse a `catalog.yaml` with a key it doesn't.
 Point a fog at it (a path on its disk is fine while you work) and open
 the app store's settings (Add app › App store › the cog): every problem is
 listed by app. fog's own catalogs are checked by fog's tests. With
-checkouts beside fog's (or under `$FOG_CATALOGS`), `go test
-./internal/catalog` loads both and fails on any problem.
+checkouts beside fog's (or under `$FOG_CATALOGS`), `go test -count=1
+./internal/catalog` loads both and fails on any problem. It fetches each
+checkout and reads its origin's default branch, so they needn't be pulled;
+a file you have changed is read from your checkout, so an entry can be
+checked before it is pushed. `-count=1` matters: Go doesn't see changes
+outside fog's own repository, and would repeat an earlier result.
 
 ## Versioning
 

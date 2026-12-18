@@ -30,6 +30,7 @@ func ApplyManifest(current, previous, manifest AppSpec) (AppSpec, []ManifestChan
 	out.Uses = dropItems(out.Uses, previous.Uses, manifest.Uses)
 	out.Reach = dropItems(out.Reach, previous.Reach, manifest.Reach)
 	out.Dependencies = dropItems(out.Dependencies, previous.Dependencies, manifest.Dependencies)
+	out.Requires = dropItems(out.Requires, previous.Requires, manifest.Requires)
 	// A declaration applied from outside is the whole truth about the app
 	// (docs/admin-contract.md): its folder is the declaration's, and one it
 	// stops naming goes.
@@ -209,6 +210,7 @@ func removedChanges(current, merged AppSpec) []ManifestChange {
 	listed("uses", current.Uses, merged.Uses)
 	listed("reach", current.Reach, merged.Reach)
 	listed("dependencies", current.Dependencies, merged.Dependencies)
+	listed("requires", current.Requires, merged.Requires)
 	for _, v := range current.Volumes {
 		if !slices.ContainsFunc(merged.Volumes, func(m Volume) bool { return m.Name == v.Name }) {
 			out = append(out, ManifestChange{"volumes", v.Name, "removed"})

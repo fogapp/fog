@@ -118,6 +118,11 @@ type Entry struct {
 	// per host from Preflight, so the store, the install pane, and the
 	// server's refusal all say the same thing.
 	Blocker string `json:"blocker,omitempty"`
+	// Prepares names the installed apps this entry requires that installing
+	// it would prepare: each is given the `connection` its own catalog entry
+	// declares and it, installed earlier, lacks. Like Blocker, the API's to
+	// fill in, per fog.
+	Prepares []string `json:"prepares,omitempty"`
 	// NeedsDomain is whether nobody could sign in to the app on a fog without
 	// a domain. A catalog says it in packs.yaml, not here, where an older fog
 	// would refuse the entry for a key it doesn't know.

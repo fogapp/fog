@@ -376,7 +376,7 @@ func readLimited(fsys fs.FS, name string, max int64) ([]byte, error) {
 // Merge makes one store from catalogs in priority order. An id two
 // catalogs both use belongs to the first; companions resolve across every
 // catalog, and one that can't install with a click is dropped from its
-// parent. Problems found here are added to the catalog they belong to.
+// parent. An app its spec requires must be one of its companions. Problems found here are added to the catalog they belong to.
 func Merge(cats []*Catalog) []Entry {
 	var out []Entry
 	owner := map[string]string{}
@@ -411,6 +411,17 @@ func Merge(cats []*Catalog) []Entry {
 			}
 		}
 		out[i].Companions = kept
+		// What an app requires (spec.requires) the store installs ahead of
+		// it, which it can only do for a companion.
+		for _, r := range e.Spec.Requires {
+			if slices.ContainsFunc(kept, func(c Companion) bool { return c.ID == r }) {
+				continue
+			}
+			if c := byName[e.Catalog]; c != nil {
+				c.Problems = append(c.Problems, Problem{App: e.ID,
+					Error: fmt.Sprintf("requires %q, which is not among its companions, so the store can't install it first", r)})
+			}
+		}
 	}
 	return out
 }

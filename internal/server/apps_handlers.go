@@ -71,6 +71,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		e.Blocker = e.Preflight(host, domain)
+		e.Prepares = s.prepares(&e.Spec)
 		entries = append(entries, e)
 	}
 	writeJSON(w, http.StatusOK, catalogResponse{
@@ -210,6 +211,13 @@ type createRefused struct{ error }
 func (s *Server) createApp(ctx context.Context, req *createAppReq, actor string) error {
 	// Mount what it needs of the apps it uses before the first revision,
 	// so the install is wired from its very first deploy.
+	req.Spec.GrantRequired()
+	// An app it requires that was installed before its catalog entry said
+	// where it answers is told now, ahead of the wiring that reads it. Not
+	// for an app held for review: confirming it does this.
+	if !req.Review {
+		s.prepareRequired(ctx, req.Name, &req.Spec, actor)
+	}
 	s.wireSpec(req.Name, &req.Spec)
 	create := s.engine.Create
 	if req.Review {
@@ -675,6 +683,10 @@ func (s *Server) handleDeleteApp(w http.ResponseWriter, r *http.Request) {
 	// No credential is minted for it from here on, and every peer it ever
 	// minted for — paired now or not — is owed a revocation, kept until the
 	// app holding this name answers it (connect_ledger.go).
+	if by := s.engine.RequiredBy(name); len(by) > 0 {
+		conflict(w, (&apps.RequiredError{App: name, By: by}).Error())
+		return
+	}
 	unfreeze := s.freezeMinting(name)
 	defer unfreeze()
 	if a, err := s.store.AppByName(name); err == nil {

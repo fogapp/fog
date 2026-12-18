@@ -614,7 +614,7 @@ func (k *Keeper) checkHairpin(ctx context.Context, domain, publicIP string, agai
 		"Apps work from outside but not from home on this router",
 		"*."+domain+" now points at your public address, and this router doesn't loop traffic to that address back inside (\"NAT loopback\" / \"hairpin NAT\"), so devices at home can't reach the names. "+
 			"Either enable NAT loopback in the router, or give "+domain+" a local DNS override to "+st.LanIP+" in the router or Pi-hole. "+
-			"Switching DNS back to the LAN address in Settings → Network → Domain & HTTPS also fixes home, at the cost of outside access.") {
+			"Turning port forwarding off in Settings → Network → Away access also fixes home, at the cost of outside access.") {
 		return
 	}
 	k.Log.Warn("router has no NAT loopback: names fail from inside", "domain", domain, "err", err)
@@ -785,10 +785,10 @@ func (k *Keeper) notePortMapping(ok bool) {
 	if st.Gateway != "" {
 		body += " — usually at http://" + st.Gateway
 	}
-	body += ". Settings → Network → Domain & HTTPS has the details and a link to confirm from outside."
+	body += ". Settings → Network → Away access has the details and a link to confirm from outside."
 	if st.NAT == "cgnat" {
 		body = "DNS points at your public address, but your ISP puts this house behind its own NAT (carrier-grade NAT), so no port forward can reach it. " +
-			"Use Settings → Network → Cloudflare Tunnel instead — it needs no open ports."
+			"Tailscale or a Cloudflare Tunnel, both under Settings → Network → Away access, need no open ports."
 	}
 	if !k.portNotice.Raise("Port forwarding needed for outside access", body) {
 		return

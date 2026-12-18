@@ -116,6 +116,15 @@ func TestMerge(t *testing.T) {
 	if p := find(t, entries, "parent"); len(p.Companions) != 1 || p.Companions[0].ID != "web" {
 		t.Errorf("companions = %+v, want only web", p.Companions)
 	}
+	// An app the spec requires must be a companion: the store installs it first.
+	needy := strings.Replace(goodApp, "id: web", "id: needy", 1)
+	needy = strings.Replace(needy, "\nspec:\n", "\nspec:\n  requires: [web, ghost]\n", 1)
+	needy = strings.Replace(needy, "id: needy", "id: needy\ncompanions:\n  - id: web\n    blurb: Serves it.", 1)
+	c, _ := Load(catalogFS(map[string]string{"web": goodApp, "needy": needy}), "c")
+	Merge([]*Catalog{c})
+	if len(c.Problems) != 1 || !strings.Contains(c.Problems[0].Error, `requires "ghost"`) {
+		t.Errorf("problems: c %+v", c.Problems)
+	}
 	if len(a.Problems) != 2 || len(b.Problems) != 1 {
 		t.Errorf("problems: a %+v, b %+v", a.Problems, b.Problems)
 	}

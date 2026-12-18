@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,13 +105,21 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func TestStartRefusesWithoutAKey(t *testing.T) {
+// With no auth key, fog still starts: the daemon waits to be signed in, and
+// the join presents no key.
+func TestStartWithoutAKeyWaitsForSignIn(t *testing.T) {
 	m := lifecycleManager(t)
-	if err := m.Start(false); err == nil {
-		t.Fatal("started with no auth key and no prior login")
+	if err := m.Start(false); err != nil {
+		t.Fatalf("start with no auth key: %v", err)
 	}
-	if m.Enabled() {
-		t.Error("a refused start still turned autostart on")
+	if !m.Enabled() {
+		t.Error("autostart not turned on")
+	}
+	log := filepath.Join(m.binDir(), "up.log")
+	waitFor(t, "the join", func() bool { _, err := os.Stat(log); return err == nil })
+	b, _ := os.ReadFile(log)
+	if strings.Contains(string(b), "authkey") {
+		t.Fatalf("a key was presented with none saved: %s", b)
 	}
 }
 

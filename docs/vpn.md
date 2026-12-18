@@ -39,7 +39,7 @@ It has a second benefit: a host route to fog's own address is delivered
 locally rather than forwarded, so it needs no `net.ipv4.ip_forward`.
 
 Someone who wants the whole LAN can still have it — "Advertise a different
-route" under Settings → Network → Away access takes any set of CIDRs. Fog then
+route" on the Tailscale tab of Settings → Network → Away access takes any set of CIDRs. Fog then
 checks IP forwarding and says so if it's off, because a wider route genuinely
 is routed through this box.
 
@@ -97,6 +97,10 @@ ladder shared with it (`internal/supervise`).
   --reset`. Refusing the tailnet's routes and DNS is deliberate: fog is a
   door into the house, not the way out of wherever the laptop is, and
   joining must not change how the server itself reaches the internet.
+- **Signing in.** With no auth key saved, `tailscale up` holds until someone
+  opens the daemon's sign-in link, which `status --json` carries as
+  `AuthURL` and the page shows as a button. That wait is not an error; the
+  link outlives it. An auth key is the unattended way to do the same thing.
 - **The auth key** lives in the vault, and reaches `tailscale up` as
   `--authkey=file:<path>` — a key on a command line is readable by every
   process on the box. It's spent only when the node has no key of its own,
@@ -162,7 +166,7 @@ The alternatives are worth knowing but were not built:
 | Call | Does |
 |---|---|
 | `GET /api/vpn` | install/run state, the advertised route, and the daemon's own reading when one was taken |
-| `POST /api/vpn/start {reauth?}` | install if needed, supervise, join; `reauth` logs out first to move tailnets |
+| `POST /api/vpn/start {reauth?}` | install if needed, supervise, join (with the saved key, or waiting to be signed in); `reauth` logs out first to move tailnets |
 | `POST /api/vpn/stop` | stop the daemon and don't restart it; the node stays in the tailnet |
 | `PUT /api/vpn/routes {routes}` | validate and save a route override, then re-advertise |
 

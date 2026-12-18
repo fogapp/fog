@@ -98,6 +98,9 @@ func (e *Engine) Delete(ctx context.Context, name string, deleteData bool, actor
 	if err != nil {
 		return err
 	}
+	if by := e.RequiredBy(name); len(by) > 0 {
+		return &RequiredError{App: name, By: by}
+	}
 	// The latest spec drives teardown of everything living outside the
 	// store — read it before the row (and its revisions) cascade away.
 	//

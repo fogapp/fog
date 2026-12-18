@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,6 +93,14 @@ type AppSpec struct {
 	// name no installed app has means nothing. It grants nothing — what the
 	// app may read or reach is still uses and reach.
 	Dependencies []string `json:"dependencies,omitempty"`
+	// Requires names the apps this one cannot work without: Spot's search
+	// engine. fog refuses to install an app while one it requires is
+	// missing, hands it each one's Connection and a route to it as if the
+	// operator had connected them (a requirement is in uses and reach from
+	// the first revision), and refuses to delete a required app while an
+	// app that requires it is installed. Installing the app is the
+	// operator's grant, as a uses list is.
+	Requires []string `json:"requires,omitempty"`
 	// Reach names the other apps this app may call on the network
 	// (netwire.go): the operator's approval, one provider at a time.
 	// Connecting an integration adds its provider; an app in uses is
@@ -137,6 +146,11 @@ type AppSpec struct {
 	// speaking as it to fog's proxy). Ping needs none — ICMP datagram
 	// sockets don't. A DHCP server or a network scanner does.
 	AcknowledgeRawSockets bool `json:"acknowledgeRawSockets,omitempty"`
+	// PagesLeaveHouse lets what this app's pages say, as another app reads
+	// them (docs/pages-contract.md), go to models outside the house. Off,
+	// every page it answers is house-only. The operator's alone: no manifest
+	// sets it.
+	PagesLeaveHouse bool `json:"pagesLeaveHouse,omitempty"`
 	// AcknowledgeLanAccess names, one by one, the household-LAN addresses
 	// this app's processes and sidecars take (lanaccess.go). A service on
 	// the LAN sees and can talk to every device on the network, so each
@@ -198,10 +212,16 @@ const UsesDrive = "drive"
 // pages, sent where each person asked to be reached.
 const UsesNotify = "notify"
 
+// UsesPages is the uses entry that grants reading what another app's page
+// says, for a person signed in to this app who gave its link
+// (/app/v1/pages, docs/pages-contract.md): only what that person may open,
+// and shown by this app only to those the page's own app says may see it.
+const UsesPages = "pages"
+
 // SurfaceGrant reports whether a uses entry grants part of fog's own
 // surface rather than naming another app.
 func SurfaceGrant(u string) bool {
-	return u == UsesEvents || u == UsesHome || u == UsesDrive || u == UsesNotify
+	return u == UsesEvents || u == UsesHome || u == UsesDrive || u == UsesNotify || u == UsesPages
 }
 
 // Connection is what /app/v1/connections hands a consumer: the URL is
@@ -411,6 +431,21 @@ func (c *Connection) Offer(id string) *Offer {
 		}
 	}
 	return nil
+}
+
+// GrantRequired puts every app the spec requires in its uses and reach, so
+// a requirement is connected wherever a connection is read. Saving a spec
+// does it (Engine.create, UpdateSpecRev): a requirement can't be
+// disconnected while it is one.
+func (s *AppSpec) GrantRequired() {
+	for _, r := range s.Requires {
+		if !slices.Contains(s.Uses, r) {
+			s.Uses = append(s.Uses, r)
+		}
+		if !slices.Contains(s.Reach, r) {
+			s.Reach = append(s.Reach, r)
+		}
+	}
 }
 
 // UsesGrant reports whether the spec grants want ("events", "home", or an
@@ -1019,6 +1054,16 @@ func (s *AppSpec) Validate() error {
 			return fmt.Errorf("dependency %q is listed twice", d)
 		}
 		seenDep[d] = true
+	}
+	seenReq := map[string]bool{}
+	for _, r := range s.Requires {
+		if !nameRe.MatchString(r) || SurfaceGrant(r) {
+			return fmt.Errorf("requires %q is not an app's name", r)
+		}
+		if seenReq[r] {
+			return fmt.Errorf("requires lists %q twice", r)
+		}
+		seenReq[r] = true
 	}
 	switch s.UpdatePolicy {
 	case "", "manual", "notify", "auto":

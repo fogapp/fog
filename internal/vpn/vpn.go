@@ -288,19 +288,17 @@ func ipForwarding() bool {
 
 // Start begins supervision, installing tailscale first when needed.
 // Returns immediately; progress is visible via Status. Pass reauth to log
-// out first and join again with the saved key — the way to move fog to a
-// different tailnet, which `tailscale up` will not do on its own.
+// out first and join again — the way to move fog to a different tailnet,
+// which `tailscale up` will not do on its own.
+//
+// No auth key is needed: a node with neither a key of its own nor a saved
+// auth key waits to be signed in, and Status carries the link the daemon
+// gives for that (Snapshot.AuthURL). A saved auth key is the unattended
+// way to do the same thing.
 func (m *Manager) Start(reauth bool) error {
 	route, err := m.DesiredRoute()
 	if err != nil {
 		return err
-	}
-	_, hasKey := m.authKey()
-	if !hasKey && !m.loggedIn() {
-		return fmt.Errorf("no auth key saved — generate one in the Tailscale admin console and paste it first")
-	}
-	if reauth && !hasKey {
-		return fmt.Errorf("switching tailnets needs a new auth key")
 	}
 	if err := os.MkdirAll(m.stateDir(), 0o700); err != nil {
 		return err
@@ -560,7 +558,7 @@ func (m *Manager) bringUp(ctx context.Context, route string, reauth bool) error 
 		return err
 	}
 	key, hasKey := m.authKey()
-	if reauth && hasKey {
+	if reauth {
 		c, cancel := context.WithTimeout(ctx, time.Minute)
 		if _, err := m.cli(c, "logout"); err != nil {
 			m.Log.Warn("tailscale logout before rejoin", "err", err)
@@ -604,6 +602,13 @@ func (m *Manager) bringUp(ctx context.Context, route string, reauth bool) error 
 	c, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	_, err := m.cli(c, args...)
+	if err != nil && needKey && !hasKey && c.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		// Waiting on a person, not failing: with no key to present, `up`
+		// holds until someone opens the daemon's sign-in link. The link
+		// outlives this wait, and the preferences above are already the
+		// daemon's, so the node comes up whenever they do.
+		return nil
+	}
 	return err
 }
 

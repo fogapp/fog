@@ -27,6 +27,7 @@ import {
   type PeopleDirectory,
   type PersonMe,
   type Shell,
+  type AwayStatus,
   type ReachResponse,
   type SelfUpdateStatus,
   type Settings,
@@ -126,6 +127,12 @@ export const connectivityQuery = queryOptions({
 export const dnsQuery = queryOptions({
   queryKey: ["dns"],
   queryFn: () => get<DnsView>("/api/dns"),
+});
+
+// What has arrived by each way in, and the link to open from outside.
+export const awayQuery = queryOptions({
+  queryKey: ["away"],
+  queryFn: () => get<AwayStatus>("/api/away"),
 });
 
 export const tunnelQuery = queryOptions({

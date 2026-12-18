@@ -10,6 +10,7 @@ import { paths } from "../lib/paths";
 import {
   fromOldSettingsTab, fromSystemPath, settingsArea, settingsPage, type SettingsAreaId, type SettingsTo,
 } from "../lib/settings";
+import { awayTab } from "./settings/away/state";
 import { SettingsFrame } from "./settings/Frame";
 
 type PageTo = Exclude<SettingsTo, SettingsAreaId>;
@@ -27,7 +28,6 @@ const PAGES: Record<PageTo, LazyExoticComponent<ComponentType>> = {
   "network/domain": lazy(() => import("./settings/Domain")),
   "network/dns": lazy(() => import("./settings/Dns")),
   "network/proxy": lazy(() => import("./settings/Proxy")),
-  "network/tunnel": lazy(() => import("./settings/Tunnel")),
   "network/away": lazy(() => import("./settings/Away")),
   "storage/disks": lazy(() => import("./settings/Disks")),
   "storage/drive": lazy(() => import("./settings/Drive")),
@@ -63,6 +63,8 @@ export default function Settings() {
   if (!area) return <Navigate to={fromOldSettingsTab(areaId) ?? paths.settings()} replace />;
   // The app store's settings moved to the store itself, behind its cog.
   if (areaId === "preferences" && pageId === "app-store") return <Navigate to={paths.storeSettings} replace />;
+  // The Cloudflare Tunnel page is a tab of Away access now.
+  if (areaId === "network" && pageId === "tunnel") return <Navigate to={awayTab("tunnel")} replace />;
   // v0.15.23's App list page is the Sidebar page now.
   if (areaId === "preferences" && pageId === "apps") return <Navigate to={paths.settings("preferences/sidebar")} replace />;
   const page = settingsPage(areaId, pageId);

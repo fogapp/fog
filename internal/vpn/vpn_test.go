@@ -134,6 +134,24 @@ func TestRoutesApproved(t *testing.T) {
 
 // A pre-login daemon reports no Self at all; reading it must not panic and
 // must not invent an approval.
+// What the page warns about before it bites: a key that will run out, and a
+// tailnet with nothing in it to reach fog from.
+func TestParseStatusKeyExpiryAndDevices(t *testing.T) {
+	s, err := parseStatus([]byte(`{"BackendState":"Running","HaveNodeKey":true,
+		"Self":{"Online":true,"KeyExpiry":"2027-06-01T00:00:00Z"},
+		"Peer":{"a":{"Online":true},"b":{"Online":false},"c":{"Online":true,"ShareeNode":true}}}`), "192.168.1.200/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.KeyExpiry == nil || s.KeyExpiry.Year() != 2027 || s.Devices != 2 || s.DevicesOnline != 1 {
+		t.Fatalf("snapshot = %+v", s)
+	}
+	s, _ = parseStatus([]byte(`{"BackendState":"Running","Self":{"Online":true}}`), "192.168.1.200/32")
+	if s.KeyExpiry != nil || s.Devices != 0 {
+		t.Fatalf("no expiry, no peers: %+v", s)
+	}
+}
+
 func TestParseStatusBeforeLogin(t *testing.T) {
 	s, err := parseStatus([]byte(`{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/abc","HaveNodeKey":false,"Self":null}`), "192.168.1.200/32")
 	if err != nil {

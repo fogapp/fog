@@ -11,7 +11,8 @@ import { ErrorLine, Loading } from "../../components/Async";
 import Button from "../../components/Button";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
-import ReachStep, { useReach } from "./Reach";
+import { useReach } from "./away/state";
+import SettingsLink from "../../components/SettingsLink";
 import { paths } from "../../lib/paths";
 import { domainStatusKey, personMeQuery, reachQuery, settingsQuery } from "../../queries";
 import { useErrorLine } from "../../lib/useErrorLine";
@@ -186,7 +187,7 @@ export default function Domain() {
       description={
         <>
           One domain gives every app a clean address — <code>fin.your-domain.com</code> — with real
-          HTTPS. At home only by default; from anywhere, if you choose, in step 4.
+          HTTPS. At home only by default; from anywhere, if you choose, under Away access.
         </>
       }
       status={<DomainSummary loading={loadingSetup} domain={current} httpsOk={verify?.httpsOk || st?.httpsOk} verifying={verifying} reach={reach.data?.status} />}
@@ -313,7 +314,10 @@ export default function Domain() {
           </Step>
 
           <Step n={4} title="Reach it from outside (optional)">
-            <ReachStep ready={dnsReady} domain={effectiveDomain} />
+            <p className="text-sm text-ink-muted">
+              These names work at home as soon as step 3 is done. To use them when you're away, pick a way in under{" "}
+              <SettingsLink to="network/away" />: Tailscale, a Cloudflare Tunnel, or a forwarded port.
+            </p>
           </Step>
 
           <ErrorLine error={err.error} />

@@ -40,6 +40,14 @@ type Manager struct {
 
 	once sync.Once
 	sup  *supervise.Process
+
+	// What the running connector says of itself (live.go): where its
+	// metrics listener is, and the last reading taken from it.
+	liveMu      sync.Mutex
+	metricsAddr string
+	live        *Live
+	liveAt      time.Time
+	liveFor     string
 }
 
 type Status struct {
@@ -52,6 +60,14 @@ type Status struct {
 	// Internet is down, so the tunnel carries nothing. "Running" would be
 	// a healthy-looking word for a dead link.
 	WaitingForInternet bool `json:"waitingForInternet,omitempty"`
+	// Live is the connector's own account — its connections to Cloudflare
+	// and the hostnames it carries — when it is running and answered.
+	Live *Live `json:"live,omitempty"`
+	// SeenListener and SeenEdge are when fogd last saw a tunnel visitor
+	// arrive through Caddy's tunnel socket, and on :443 (a tunnel whose
+	// service still names the port).
+	SeenListener string `json:"seenListener,omitempty"`
+	SeenEdge     string `json:"seenEdge,omitempty"`
 }
 
 func (m *Manager) bin() string {
@@ -118,7 +134,17 @@ func (m *Manager) command() (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(m.bin(), "tunnel", "--no-autoupdate", "run")
+	args := []string{"tunnel", "--no-autoupdate"}
+	// A loopback metrics listener fogd knows the address of: what Live
+	// reads the connector's connections and hostnames from.
+	addr := pickMetricsAddr()
+	if addr != "" {
+		args = append(args, "--metrics", addr)
+	}
+	m.liveMu.Lock()
+	m.metricsAddr, m.live = addr, nil
+	m.liveMu.Unlock()
+	cmd := exec.Command(m.bin(), append(args, "run")...)
 	// Token via env, not argv — keeps it out of process listings.
 	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+tok)
 	return cmd, nil

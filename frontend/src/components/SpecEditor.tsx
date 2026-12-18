@@ -78,6 +78,9 @@ export interface SpecDraft {
   dependencies: string;
   // Keep CAP_NET_RAW (AppSpec.acknowledgeRawSockets), which fog drops.
   acknowledgeRawSockets?: boolean;
+  // What this app's pages say may go to models outside the house, when another
+  // app reads a link to one (AppSpec.pagesLeaveHouse).
+  pagesLeaveHouse?: boolean;
   connection?: Connection;
   // The app's network passes through the form too: it is what seals an app,
   // and a save from this form must not quietly unseal it.
@@ -145,6 +148,7 @@ export function draftFromSpec(spec: AppSpec, secretKeys: string[]): SpecDraft {
     folder: spec.folder ?? "",
     dependencies: (spec.dependencies ?? []).join(", "),
     acknowledgeRawSockets: spec.acknowledgeRawSockets,
+    pagesLeaveHouse: spec.pagesLeaveHouse,
     connection: spec.connection,
     network: spec.network,
     sealedPeer: spec.sealedPeer,
@@ -241,6 +245,7 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
     folder: d.folder.trim() || undefined,
     dependencies: splitList(d.dependencies).length ? [...new Set(splitList(d.dependencies))] : undefined,
     acknowledgeRawSockets: d.acknowledgeRawSockets || undefined,
+    pagesLeaveHouse: d.pagesLeaveHouse || undefined,
     connection: d.connection,
     network: d.network,
     sealedPeer: d.sealedPeer,
@@ -800,6 +805,7 @@ export function AccessEditor({ draft, set }: EditorProps) {
     { id: "home", label: "Read the home view", title: "Every app, its state, the Inbox summary and the server's vitals: what a start page shows" },
     { id: "drive", label: "Search Drive for you", title: "File and folder names, paths, sizes and dates in Drive, while you are using the app: what a start page's search box finds. Never file contents, other apps' folders or peers' files" },
     { id: "notify", label: "Notify people", title: "Send the household's people notifications, each where they asked to be reached, linking only to this app's own pages" },
+    { id: "pages", label: "Read other apps' pages", title: "What a page of another app says, when somebody signed in here gives its link: only what they may open, and shown here only to those that app says may see it" },
   ];
   const connectedApps = uses.filter((u) => !grants.some((g) => g.id === u));
   const toggle = (id: string, on: boolean) =>
@@ -821,6 +827,12 @@ export function AccessEditor({ draft, set }: EditorProps) {
         <input type="checkbox" checked={!!draft.acknowledgeRawSockets}
           onChange={(ev) => set({ acknowledgeRawSockets: ev.target.checked })} />
         Allow raw sockets (a DHCP server, a network scanner)
+      </label>
+      <label className="flex items-center gap-2 text-sm text-ink-muted"
+        title="When another app reads a link to one of this app's pages, what the page says stays in the house unless this is on: that app sends it only to the household's own models.">
+        <input type="checkbox" checked={!!draft.pagesLeaveHouse}
+          onChange={(ev) => set({ pagesLeaveHouse: ev.target.checked })} />
+        What its pages say may leave the house, when another app reads them
       </label>
       <LanDevicesEditor draft={draft} set={set} />
       <label className="block text-sm text-ink-muted"

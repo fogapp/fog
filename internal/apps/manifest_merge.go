@@ -28,7 +28,7 @@ type ManifestChange struct {
 // connecting an integration added, where a volume was placed in Drive, the
 // apps it may reach, a route's hostname, the backup hour. So:
 //
-//   - env, build args, secrets, uses, reach and dependencies are unions,
+//   - env, build args, secrets, uses, reach, dependencies and requires are unions,
 //     the manifest's values first;
 //   - the folder the app is filed in stays once it has one;
 //   - a volume or a route the manifest names keeps its placement (Drive
@@ -65,6 +65,7 @@ func MergeManifest(current, manifest AppSpec) (AppSpec, []ManifestChange, error)
 	out.Uses = unionList(manifest.Uses, current.Uses)
 	out.Reach = unionList(manifest.Reach, current.Reach)
 	out.Dependencies = unionList(manifest.Dependencies, current.Dependencies)
+	out.Requires = unionList(manifest.Requires, current.Requires)
 	// A folder is prescribed, not imposed: one chosen here stays.
 	out.Folder = pick(current.Folder, manifest.Folder)
 
@@ -115,6 +116,7 @@ func MergeManifest(current, manifest AppSpec) (AppSpec, []ManifestChange, error)
 	out.AcknowledgeRawSockets = current.AcknowledgeRawSockets
 	out.AcknowledgeLanAccess = current.AcknowledgeLanAccess
 	out.AcknowledgeDevices = current.AcknowledgeDevices
+	out.PagesLeaveHouse = current.PagesLeaveHouse
 
 	return out, manifestChanges(current, manifest, out), nil
 }
@@ -251,6 +253,7 @@ func manifestChanges(current, manifest, merged AppSpec) []ManifestChange {
 	listed("uses", current.Uses, manifest.Uses, merged.Uses)
 	listed("reach", current.Reach, manifest.Reach, merged.Reach)
 	listed("dependencies", current.Dependencies, manifest.Dependencies, merged.Dependencies)
+	listed("requires", current.Requires, manifest.Requires, merged.Requires)
 
 	curVolumes := map[string]Volume{}
 	for _, v := range current.Volumes {

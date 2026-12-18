@@ -718,6 +718,14 @@ export interface AppSpec {
   // name no installed app has means nothing. It grants nothing — what the
   // app may read or reach is still uses and reach.
   dependencies?: string[];
+  // Requires names the apps this one cannot work without: Spot's search
+  // engine. fog refuses to install an app while one it requires is
+  // missing, hands it each one's Connection and a route to it as if the
+  // operator had connected them (a requirement is in uses and reach from
+  // the first revision), and refuses to delete a required app while an
+  // app that requires it is installed. Installing the app is the
+  // operator's grant, as a uses list is.
+  requires?: string[];
   // Reach names the other apps this app may call on the network
   // (netwire.go): the operator's approval, one provider at a time.
   // Connecting an integration adds its provider; an app in uses is
@@ -763,6 +771,11 @@ export interface AppSpec {
   // speaking as it to fog's proxy). Ping needs none — ICMP datagram
   // sockets don't. A DHCP server or a network scanner does.
   acknowledgeRawSockets?: boolean;
+  // PagesLeaveHouse lets what this app's pages say, as another app reads
+  // them (docs/pages-contract.md), go to models outside the house. Off,
+  // every page it answers is house-only. The operator's alone: no manifest
+  // sets it.
+  pagesLeaveHouse?: boolean;
   // AcknowledgeLanAccess names, one by one, the household-LAN addresses
   // this app's processes and sidecars take (lanaccess.go). A service on
   // the LAN sees and can talk to every device on the network, so each
@@ -1238,6 +1251,11 @@ export interface CatalogEntry {
   // per host from Preflight, so the store, the install pane, and the
   // server's refusal all say the same thing.
   blocker?: string;
+  // Prepares names the installed apps this entry requires that installing
+  // it would prepare: each is given the `connection` its own catalog entry
+  // declares and it, installed earlier, lacks. Like Blocker, the API's to
+  // fill in, per fog.
+  prepares?: string[];
   // NeedsDomain is whether nobody could sign in to the app on a fog without
   // a domain. A catalog says it in packs.yaml, not here, where an older fog
   // would refuse the entry for a key it doesn't know.
@@ -2268,6 +2286,14 @@ export interface TunnelStatus {
   // Internet is down, so the tunnel carries nothing. "Running" would be
   // a healthy-looking word for a dead link.
   waitingForInternet?: boolean;
+  // Live is the connector's own account — its connections to Cloudflare
+  // and the hostnames it carries — when it is running and answered.
+  live?: TunnelLive;
+  // SeenListener and SeenEdge are when fogd last saw a tunnel visitor
+  // arrive through Caddy's tunnel socket, and on :443 (a tunnel whose
+  // service still names the port).
+  seenListener?: string;
+  seenEdge?: string;
 }
 
 export interface VpnStatus {
@@ -2292,6 +2318,22 @@ export interface VpnStatus {
   // already be fine.
   statusKnown: boolean;
   snapshot?: VpnSnapshot;
+}
+
+// awayStatus is what the Away access page needs beyond each method's own
+// status: the link to open from outside, and what has arrived by it.
+export interface AwayStatus {
+  // BeaconURL is empty until fog has a domain.
+  beaconUrl?: string;
+  tailnet?: AwaySighting;
+  tunnel?: AwaySighting;
+  tunnel443?: AwaySighting;
+  host?: AwaySighting;
+}
+
+export interface TunnelTest {
+  at: string;
+  results: TunnelTestResult[];
 }
 
 export interface SshAccessStatus {
@@ -3409,6 +3451,17 @@ export interface TunnelReach {
   running: boolean;
 }
 
+// Live is cloudflared's own account of the tunnel, read just now.
+export interface TunnelLive {
+  // Connections is how many connections to Cloudflare's edge are up. A
+  // running process with none carries nothing.
+  connections: number;
+  // ConfigKnown says Hostnames is a reading: an empty list then means the
+  // tunnel has no public hostnames, not that fogd couldn't ask.
+  configKnown: boolean;
+  hostnames?: TunnelHostname[];
+}
+
 // Snapshot is what fogd learned from the daemon on its last look. Every
 // field is a fact read from tailscaled; nothing here is inferred, and a
 // Snapshot only ever reaches the API when the read that produced it
@@ -3427,6 +3480,38 @@ export interface VpnSnapshot {
   // which is the single most common reason a working setup doesn't work.
   primaryRoutes?: string[];
   routeApproved: boolean;
+  // KeyExpiry is when this node's key runs out and it drops off the
+  // tailnet until someone signs it in again — 180 days from joining
+  // unless expiry is disabled for the machine. Absent when it never does.
+  keyExpiry?: string;
+  // Devices is how many other machines are in the tailnet, and
+  // DevicesOnline how many of them are connected now: with none, there
+  // is nothing yet to reach fog from.
+  devices: number;
+  devicesOnline: number;
+}
+
+export interface AwaySighting {
+  at: string;
+  ip: string;
+}
+
+// tunnelTestResult is one of the tunnel's hostnames, asked for from the
+// internet's side.
+export interface TunnelTestResult {
+  hostname: string;
+  service: string;
+  points: "proxy" | "port443" | "elsewhere";
+  // Address is what public DNS answers for the name.
+  address?: string;
+  // Status is the HTTP status that came back, 0 when nothing did.
+  status?: number;
+  // Road is how the request reached fogd, for the hostname fog itself
+  // answers: proof of the whole path, not only of an answer.
+  road?: string;
+  ok: boolean;
+  // Problem is what is wrong, in a sentence, when OK is false.
+  problem?: string;
 }
 
 export interface SshKey {
@@ -3912,6 +3997,20 @@ export interface BucketLock {
 export interface SkippedKit {
   name: string;
   reason: string;
+}
+
+// Hostname is one public hostname of the tunnel, as cloudflared holds it.
+export interface TunnelHostname {
+  hostname: string;
+  // Service is where cloudflared sends it: "unix:/…/caddy.sock",
+  // "https://localhost:443", "http://localhost:20012".
+  service: string;
+  // Points is Service judged against fog's tunnel socket: "proxy" (the
+  // socket: every visitor is their own, sign-in works), "port443" (fog's
+  // proxy by its port: every visitor looks like this machine, and fog
+  // signs none of them in), or "elsewhere" (not fog's proxy at all — an
+  // app's direct port, another machine).
+  points: "proxy" | "port443" | "elsewhere";
 }
 
 export interface DossierContainer {

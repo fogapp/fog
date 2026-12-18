@@ -1,11 +1,22 @@
 package server
 
-import "net/http"
+import (
+	"net/http"
+
+	"gitea.lan/matthew/fog/internal/proxy"
+)
 
 func (s *Server) handleTunnelStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.tunnel.Status()
 	st.Service = s.tunnelService() // signin_handlers_tunnel.go
 	st.WaitingForInternet = s.conn.Offline() && (st.Running || st.Installing || st.InstallError != "")
+	if st.Running {
+		if live, ok := s.tunnel.Live(r.Context(), st.Service); ok {
+			st.Live = &live
+		}
+	}
+	st.SeenListener, _ = s.store.GetSetting(proxy.SettingTunnelSeenListener)
+	st.SeenEdge, _ = s.store.GetSetting(proxy.SettingTunnelSeenEdge)
 	writeJSON(w, http.StatusOK, st)
 }
 

@@ -152,6 +152,9 @@ func (s *Server) wireConsumersOf(ctx context.Context, provider, actor string) {
 // volumes that follow its folders catch up, and the apps that use it are
 // told to fetch their connections again.
 func (s *Server) onSpecChanged(ctx context.Context, name string) {
+	// A save that makes this app require another (its manifest read again)
+	// prepares that one as an install would (prepare_required.go).
+	s.prepareRequiredOf(ctx, name, "system")
 	specs, list, err := s.installedSpecs()
 	if err != nil {
 		return

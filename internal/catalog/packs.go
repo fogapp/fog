@@ -142,8 +142,8 @@ func MergePacks(cats []*Catalog, entries []Entry) []Pack {
 	return out
 }
 
-// withCompanions is ids with every default companion, and theirs, each once
-// and ahead of the app that needs it.
+// withCompanions is ids with every default companion and every companion
+// the app requires, and theirs, each once and ahead of the app that needs it.
 func withCompanions(byID map[string]Entry, ids []string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -154,7 +154,7 @@ func withCompanions(byID map[string]Entry, ids []string) []string {
 		}
 		seen[id] = true
 		for _, c := range byID[id].Companions {
-			if c.Default {
+			if c.Default || slices.Contains(byID[id].Spec.Requires, c.ID) {
 				add(c.ID)
 			}
 		}

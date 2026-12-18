@@ -19,6 +19,7 @@ import Button from "../../components/Button";
 import CancelDeploy from "../../components/CancelDeploy";
 import Markdown from "../../components/Markdown";
 import { TabList, TabPanel, Tabs } from "../../components/Tabs";
+import { diskKey, diskOf, isLow, type DriveDisk } from "../../lib/driveDisk";
 import { formatBytes } from "../../lib/format";
 import { paths } from "../../lib/paths";
 import type { AppVolume } from "../../lib/useAppData";
@@ -171,12 +172,23 @@ export function useNeeds({ name, detail, status, container, deployStatus, volume
       actions: <Button size="sm" onClick={onGoLogs}>Open logs</Button>,
     });
   }
-  const fsLow = filesStatus?.totalBytes && filesStatus.freeBytes !== undefined && filesStatus.freeBytes < filesStatus.totalBytes * 0.1;
-  const driveVols = volumes.filter((v) => v.rel !== undefined);
-  if (fsLow && driveVols.length > 0) {
+  // Each volume measured against the disk its own bytes are on: Apps,
+  // Content and the Large app files can each be a different disk from
+  // Drive's root.
+  const lowDisks = new Map<string, { disk: DriveDisk; mounts: string[] }>();
+  for (const v of volumes) {
+    if (v.rel === undefined) continue;
+    const disk = diskOf(v.rel, filesStatus);
+    if (!disk || !isLow(disk)) continue;
+    const k = diskKey(disk);
+    const entry = lowDisks.get(k) ?? { disk, mounts: [] };
+    entry.mounts.push(v.volume.mount);
+    lowDisks.set(k, entry);
+  }
+  for (const [k, { disk, mounts }] of lowDisks) {
     needs.push({
-      key: "disk",
-      text: <>The disk behind Drive has only {formatBytes(filesStatus!.freeBytes!)} free; {driveVols.map((v) => v.volume.mount).join(", ")} {driveVols.length === 1 ? "lives" : "live"} there.</>,
+      key: `disk:${k}`,
+      text: <>The disk {disk.label} {disk.plural ? "are" : "is"} on has only {formatBytes(disk.freeBytes!)} free; {mounts.join(", ")} {mounts.length === 1 ? "lives" : "live"} there.</>,
       actions: <Button size="sm" onClick={onGoDrive}>Move…</Button>,
     });
   }

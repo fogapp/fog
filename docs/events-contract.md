@@ -102,7 +102,10 @@ this reader saw them.
 ## Connections: `GET /app/v1/connections`
 
 Returns every app named in the caller's `uses`, with where to reach it and
-the credential it offers. Naming an app in `uses` is also what wires the two
+the credential it offers. An app the caller `requires` is always among
+them, with its address: fog puts it in `uses` itself, and gives one installed
+before its catalog entry declared a `connection` that connection
+([catalog contract](catalog-contract.md)). Naming an app in `uses` is also what wires the two
 on the network: an app reaches only the apps it is wired to
 ([isolation](sealed-network.md#isolation-every-app-on-a-network-of-its-own)).
 
@@ -134,8 +137,10 @@ connection: { port: 8080, secret: SABNZBD_API_KEY, shares: [media] }
 
 Besides app names, `uses` takes grants on fog's own surface: `events`
 (above), `home` ([widgets-contract.md](widgets-contract.md)), `drive`
-([files-contract.md](files-contract.md)), and `notify`, which lets the app
-notify the household's people ([notify-contract.md](notify-contract.md)).
+([files-contract.md](files-contract.md)), `notify`, which lets the app
+notify the household's people ([notify-contract.md](notify-contract.md)), and
+`pages`, which lets it read what another app's page says for somebody signed
+in to it who gave the link ([pages-contract.md](pages-contract.md)).
 
 `connection.secret` names one of the provider's vault secrets. It need not
 be in `secrets`: Home Assistant mints its own tokens, so its `HASS_TOKEN` is

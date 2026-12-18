@@ -46,6 +46,9 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
   // Companions the entry marks default start ticked (Hook's downloader).
   const [checked, setChecked] = useState<Record<string, boolean>>(() =>
     Object.fromEntries((entry.companions ?? []).filter((c) => c.default).map((c) => [c.id, true])));
+  // What the app can't work without (spec.requires): installed ahead of
+  // it, and not the operator's to untick. fog refuses the app otherwise.
+  const required = new Set(entry.spec.requires ?? []);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   // Migration state: an artifact attached at install time is staged before the
@@ -176,7 +179,11 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
   // already there — offering to install a duplicate is the misleading case.
   const installedKnown = !!apps.data;
   const installed = new Set((apps.data ?? []).map((a) => a.name));
-  const selected = companions.filter((c) => checked[c.target.id] && !installed.has(c.target.id));
+  const needed = companions.filter((c) => required.has(c.target.id) && !installed.has(c.target.id));
+  // Required apps already here that fog prepares as it installs this one:
+  // each is told where it answers, as its own catalog entry now says.
+  const prepares = new Set(entry.prepares ?? []);
+  const selected = companions.filter((c) => checked[c.target.id] && !required.has(c.target.id) && !installed.has(c.target.id));
 
   // Primary inputs are the ones Fog genuinely can't decide (no default, no
   // generator); everything prefilled — and anything the entry marks advanced,
@@ -223,9 +230,28 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
   // will run. A restore waits until it is approved.
   const held = !entry.trusted;
 
+  async function installCompanion(target: CatalogEntry) {
+    const { spec, secrets } = buildInstallPayload(target, defaultValues(target, browserTZ), {}, target.id);
+    await post("/api/apps", {
+      name: target.id, spec, secrets, catalog: target.catalog, catalogEntry: target.id,
+      ...(target.trusted ? {} : { review: true }),
+    });
+  }
+
   async function install() {
     setBusy(true);
     setError("");
+    // What it requires goes in first: fog refuses the app while one is missing.
+    for (const c of needed) {
+      try {
+        await installCompanion(c.target);
+      } catch (err) {
+        await qc.invalidateQueries({ queryKey: appsKey });
+        setError(`${entry.title} needs ${c.target.title}, which didn't install: ${errorText(err, "install failed")}`);
+        setBusy(false);
+        return;
+      }
+    }
     try {
       const { spec, secrets } = buildInstallPayload(entry, values, placements, name.trim(), subdomain, folder);
       await post("/api/apps", {
@@ -243,11 +269,7 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
     const failed: string[] = [];
     for (const c of selected) {
       try {
-        const { spec, secrets } = buildInstallPayload(c.target, defaultValues(c.target, browserTZ), {}, c.target.id);
-        await post("/api/apps", {
-          name: c.target.id, spec, secrets, catalog: c.target.catalog, catalogEntry: c.target.id,
-          ...(c.target.trusted ? {} : { review: true }),
-        });
+        await installCompanion(c.target);
       } catch (err) {
         failed.push(`${c.target.title} (${err instanceof Error ? err.message : "install failed"})`);
       }
@@ -438,27 +460,36 @@ export default function InstallPanel({ entry, all }: { entry: CatalogEntry; all:
       {companions.length > 0 && (
         <div className="space-y-3 rounded-lg border border-hair p-4">
           <div>
-            <p className="text-sm font-semibold text-ink">Works well with</p>
+            <p className="text-sm font-semibold text-ink">
+              {companions.every((c) => required.has(c.target.id)) ? "Needs" : "Works well with"}
+            </p>
             <p className="mt-0.5 text-xs text-ink-muted">
-              Optionally install these alongside {entry.title} — each becomes a normal app with sensible defaults.
+              {companions.every((c) => required.has(c.target.id))
+                ? `Installed alongside ${entry.title}, which can't work without ${companions.length === 1 ? "it" : "them"}.`
+                : `Optionally install these alongside ${entry.title} — each becomes a normal app with sensible defaults.`}
             </p>
           </div>
           {companions.map(({ blurb, target }) => {
             const done = installed.has(target.id);
+            const must = required.has(target.id);
             return (
               <label key={target.id}
-                className={`flex items-start gap-3 rounded-md border border-hair p-3 ${done ? "opacity-60" : "cursor-pointer hover:border-fog-600"}`}>
-                <input type="checkbox" className="mt-1" disabled={done || busy || !installedKnown}
-                  checked={done || !!checked[target.id]}
+                className={`flex items-start gap-3 rounded-md border border-hair p-3 ${done && !prepares.has(target.id) ? "opacity-60" : done ? "" : "cursor-pointer hover:border-fog-600"}`}>
+                <input type="checkbox" className="mt-1" disabled={done || must || busy || !installedKnown}
+                  checked={done || must || !!checked[target.id]}
                   onChange={(e) => setChecked({ ...checked, [target.id]: e.target.checked })} />
                 <AppIcon entry={target} size={36} className="mt-0.5" />
                 <span className="min-w-0">
                   <span className="block text-sm font-medium text-ink">
                     {target.title}
-                    {done ? (
+                    {done && prepares.has(target.id) ? (
+                      <span className="ml-2 text-xs font-normal text-ink-muted">already installed · will be prepared for {entry.title}</span>
+                    ) : done ? (
                       <span className="ml-2 text-xs font-normal text-ink-muted">already installed</span>
                     ) : !installedKnown ? (
                       <span className="ml-2 text-xs font-normal text-ink-muted">checking…</span>
+                    ) : must ? (
+                      <span className="ml-2 text-xs font-normal text-ink-muted">required</span>
                     ) : null}
                   </span>
                   <span className="mt-0.5 block text-xs text-ink-muted">{blurb}</span>

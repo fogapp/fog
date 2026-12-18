@@ -482,6 +482,11 @@ type RepoManifest struct {
 	// Docs declares the app's manual (docs/docs-contract.md): the directory
 	// it is written in, and the API document and error codes beside it.
 	Docs DocsManifest `yaml:"docs"`
+	// Pages declares that the app says what one of its pages says, for
+	// another app reading a link to it (docs/pages-contract.md).
+	Pages struct {
+		Contract string `yaml:"contract"` // "fog-pages/1"
+	} `yaml:"pages"`
 }
 
 // DocsManifest is fog.yaml's docs block.
@@ -548,8 +553,12 @@ var KnownContracts = map[string]bool{
 	ExtensionsContract: true,
 	ShellContract:      true,
 	DocsContract:       true,
+	PagesContract:      true,
 	signin.Contract:    true,
 }
+
+// PagesContract is what an app declares to say what its pages say.
+const PagesContract = "fog-pages/1"
 
 // WidgetsContract is what an app declares to show on a start page.
 const WidgetsContract = "fog-widgets/1"
@@ -590,6 +599,9 @@ func (m RepoManifest) Contracts() []string {
 		out = append(out, c)
 	}
 	if c := strings.TrimSpace(m.Docs.Contract); c != "" {
+		out = append(out, c)
+	}
+	if c := strings.TrimSpace(m.Pages.Contract); c != "" {
 		out = append(out, c)
 	}
 	return out

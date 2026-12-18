@@ -139,6 +139,8 @@ a problem — [SECURITY.md](SECURITY.md).
 - [Notifying a person](docs/notify-contract.md): Web Push and ntfy, for apps
 - [fog-issues/1](docs/issues-contract.md): an app's own issues, in the Inbox
 - [fog-docs/1](docs/docs-contract.md): an app's manual, for people and agents
+- [fog-pages/1](docs/pages-contract.md): what a link to an app's page says,
+  for another app that was given it
 - [fog-catalog/1](docs/catalog-contract.md): publishing apps to the store
 - [The event stream](docs/events-contract.md) and
   [the home view](docs/home-view.md)

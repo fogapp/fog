@@ -14,6 +14,7 @@ import { RowItem, RowList } from "../../components/SettingRow";
 import { formatBytes } from "../../lib/format";
 import { plainLine } from "../../lib/plainLine";
 import { paths } from "../../lib/paths";
+import { awayTab } from "./away/state";
 import { SETTINGS_AREAS, type SettingsAreaId, type SettingsTo } from "../../lib/settings";
 import { Dot } from "../app/cockpit";
 import { useDependencies } from "./ContainerFacts";
@@ -122,7 +123,7 @@ function useRows(): Row[] {
         : st.waitingForInternet ? "waiting for the Internet"
         : st.running ? `running${st.restarts ? ` · ${st.restarts} restarts` : ""}`
           : failing ? "failing" : st.tokenConfigured ? "stopped" : "not set up",
-      to: paths.settings("network/tunnel"),
+      to: awayTab("tunnel"),
     });
   }
   {

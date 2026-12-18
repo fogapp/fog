@@ -17,7 +17,8 @@ import (
 // when the two drift, a store install quietly differs from the app its
 // author ships: newtab once lost its backups that way. Wherever the repos are
 // checked out beside fog (or under $FOG_APP_REPOS), each entry must match its
-// manifest field for field. Entries whose repo isn't here are skipped.
+// manifest field for field, both as their origins have them now (see
+// checkout). Entries whose repo isn't here are skipped.
 //
 // The repository URL is resolved against the base the manifest names (it is
 // a setting on each fog). Two other differences are by design and normalised away: Notes (the manifest
@@ -31,15 +32,26 @@ func TestFirstPartyEntriesMirrorTheirRepoManifests(t *testing.T) {
 	if root == "" {
 		root = filepath.Join("..", "..", "..") // the fog checkout's parent
 	}
+	entries := ownEntries(t)
+	var repos []string
+	for _, e := range entries {
+		if e.FirstParty != "" {
+			repos = append(repos, filepath.Join(root, e.FirstParty))
+		}
+	}
+	openCheckouts(repos)
 	checked := 0
-	for _, e := range ownEntries(t) {
+	for _, e := range entries {
 		if e.FirstParty == "" {
 			continue
 		}
-		path := filepath.Join(root, e.FirstParty, e.ID+".fog.yaml")
-		raw, err := os.ReadFile(path)
+		repo := openCheckout(filepath.Join(root, e.FirstParty))
+		raw, path, err := repo.read(e.ID + ".fog.yaml")
 		if err != nil {
 			continue
+		}
+		if repo.note != "" {
+			t.Log(repo.note)
 		}
 		checked++
 		want := manifestSpec(t, path, raw)

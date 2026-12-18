@@ -159,6 +159,9 @@ func checkAuxNames(name string, spec *AppSpec) error {
 	if slices.Contains(spec.Dependencies, name) {
 		return fmt.Errorf("%s can't be its own dependency", name)
 	}
+	if slices.Contains(spec.Requires, name) {
+		return fmt.Errorf("%s can't require itself", name)
+	}
 	return nil
 }
 

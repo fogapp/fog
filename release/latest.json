@@ -1,19 +1,19 @@
 {
-  "version": "v0.15.36",
-  "issued_at": 1797375655,
+  "version": "v0.15.38",
+  "issued_at": 1797619929,
   "artifacts": {
-    "linux-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd-linux-amd64", "sha256": "1f2942de082ff4cb347894e23b2880bc864d4688b5614907dec040bd559f1345" },
-    "linux-amd64.zst": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd-linux-amd64.zst", "sha256": "4160aa041038c534b84b2ef2a3c30c68adc4249ac1b382341c87ba865614b5d6" },
-    "linux-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd-linux-arm64", "sha256": "1ecf5c944191bf27e8a305778582283308e03875a58dddf5798920ad5ecdf5ec" },
-    "linux-arm64.zst": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd-linux-arm64.zst", "sha256": "4f0fadfb1fb79c93cf9df2c74137f911752f2e1bd5f1def49b812cf328140bf0" },
-    "fogd.service": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd.service", "sha256": "49b6702d4974187c5c9ce09fae82dc57622184006b9b086a28aafc385ab445ec" },
-    "fogd.socket": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd.socket", "sha256": "305ffab9b710944ac680176a614be1a05c31b23db99869cc49beb9e962dfd982" },
-    "fogd-rollback": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fogd-rollback", "sha256": "0c741671ed90160303f397298de95df79a8bac7b1998c6f73b1a1f118a4719ed" },
-    "install.sh": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/install.sh", "sha256": "41d0d351069e0c13feba427e3cfb93abe0c062295c8c32d3668dd845a01fe6d4" },
-    "flash.sh": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/flash.sh", "sha256": "4c4480f389e7aa343b60402e4390f9885e423660f6ca29da5e13db6d2c974b88" },
-    "fog-linux-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fog-linux-amd64", "sha256": "bebe305eccb5568d939f6699fd2125cbb4b61cef7fe899b590839b00bcaa2a0b" },
-    "fog-linux-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fog-linux-arm64", "sha256": "9bb8e19de9bc0240848f04d6b4d66c3c98d2f0eb65bf48681fd2be9d0287e427" },
-    "fog-darwin-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fog-darwin-arm64", "sha256": "b7d059d5aec0c3be0a262373d580650e3576c11b0aa055f890a8cc64e3d169f3" },
-    "fog-darwin-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.36/fog-darwin-amd64", "sha256": "21ac003fecdea18cbaefab13cea8ac3dec4cb2eafb18075af4bba7ede7f2bca7" }
+    "linux-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd-linux-amd64", "sha256": "289c3c5edc8740ac448c00d6a9f0725e8b3667e49113eac51bacefcf5b56b7dc" },
+    "linux-amd64.zst": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd-linux-amd64.zst", "sha256": "bc1b624ee696535eed9dee085e8adbe69139339e85d83541340b053beae2a69b" },
+    "linux-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd-linux-arm64", "sha256": "05c8663d9bf072e13a80acffd178286f9ee4237b7d0d6bf91cff0eef52af79ab" },
+    "linux-arm64.zst": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd-linux-arm64.zst", "sha256": "0ff8356bdf7786da92f3dd172bd75c8a1dc3779458279f69d4d9ea6e8ab032b0" },
+    "fogd.service": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd.service", "sha256": "49b6702d4974187c5c9ce09fae82dc57622184006b9b086a28aafc385ab445ec" },
+    "fogd.socket": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd.socket", "sha256": "305ffab9b710944ac680176a614be1a05c31b23db99869cc49beb9e962dfd982" },
+    "fogd-rollback": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fogd-rollback", "sha256": "0c741671ed90160303f397298de95df79a8bac7b1998c6f73b1a1f118a4719ed" },
+    "install.sh": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/install.sh", "sha256": "41d0d351069e0c13feba427e3cfb93abe0c062295c8c32d3668dd845a01fe6d4" },
+    "flash.sh": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/flash.sh", "sha256": "4c4480f389e7aa343b60402e4390f9885e423660f6ca29da5e13db6d2c974b88" },
+    "fog-linux-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fog-linux-amd64", "sha256": "799ac0184ae2907e2e0a753c079ef40a5df78ac9b16cd184827ec6dbe5b02bfb" },
+    "fog-linux-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fog-linux-arm64", "sha256": "506eac809ba4ebc0383c0e44bab40c27fbc611b79843d7c81526541c204feb55" },
+    "fog-darwin-arm64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fog-darwin-arm64", "sha256": "2acbe8bd6d9ec559c55bdc44c3340fe85ceb8ed951cae6d706028ec6dd97b0e6" },
+    "fog-darwin-amd64": { "url": "http://gitea.lan/matthew/fog/releases/download/v0.15.38/fog-darwin-amd64", "sha256": "6a089db61055771a45588dca14f60003183670a6cb22a41c1f2c2c19b209e9a7" }
   }
 }

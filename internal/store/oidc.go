@@ -462,3 +462,30 @@ func (s *Store) SCIMHealthy(clientID string) (noticed bool, err error) {
 func (s *Store) SCIMClients() ([]OIDCClient, error) {
 	return queryAll(s.db, scanOIDCClient, `SELECT `+oidcClientCols+` FROM oidc_clients WHERE scim_base_url != '' ORDER BY client_id`)
 }
+
+// SessionSignedInTo is the live session named sid, and its person, when that
+// session signed in to clientID: what another app may act for when it says a
+// person of its own gave it something (docs/pages-contract.md). It is only
+// read: a session looked up for somebody else's errand is not one in use, so
+// its last_seen_at is left alone.
+func (s *Store) SessionSignedInTo(sid, clientID string) (*PersonSession, *Person, error) {
+	var sess PersonSession
+	var expires string
+	err := s.db.QueryRow(`SELECT ps.id, ps.person_id, ps.sid, ps.expires_at FROM people_sessions ps
+		JOIN oidc_session_clients sc ON sc.session_id = ps.id
+		WHERE ps.sid = ? AND sc.client_id = ?`, sid, clientID).Scan(&sess.ID, &sess.PersonID, &sess.SID, &expires)
+	if err == sql.ErrNoRows {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if sess.ExpiresAt, err = time.Parse(time.RFC3339, expires); err != nil || !time.Now().Before(sess.ExpiresAt) {
+		return nil, nil, ErrNotFound
+	}
+	p, err := s.PersonByID(sess.PersonID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &sess, p, nil
+}

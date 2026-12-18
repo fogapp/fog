@@ -280,7 +280,7 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
       // is handed are in the same list; they are connected on the
       // Integrations tab.
       id: "access", title: "App access", available: true,
-      present: !!draft.uses.trim() || !!draft.connection,
+      present: !!draft.uses.trim() || !!draft.connection || !!draft.pagesLeaveHouse,
       editor: <AccessEditor {...props} />,
       doc: (
         <>
@@ -288,6 +288,7 @@ export function Config({ name, detail, onSaved }: { name: string; detail: AppDet
             {access.reads.length ? access.reads.join(" and ") : <Dim>nothing beyond its own</Dim>}
           </Row>
           {access.notifies && <Row label="Notifies">the household's people, where each asked to be reached</Row>}
+          {draft.pagesLeaveHouse && <Row label="Its pages">may leave the house when another app reads them</Row>}
           {access.apps.length > 0 && (
             <Row label="Connected to">
               {access.apps.join(", ")}
@@ -523,8 +524,8 @@ function tidy(d: SpecDraft): SpecDraft {
 // do through Fog, and the apps it is connected to.
 function accessOf(uses: string): { reads: string[]; notifies: boolean; apps: string[] } {
   const list = uses.split(",").map((u) => u.trim()).filter(Boolean);
-  const reads = [list.includes("events") && "the event stream", list.includes("home") && "the home view", list.includes("drive") && "Drive's file names, for you"]
+  const reads = [list.includes("events") && "the event stream", list.includes("home") && "the home view", list.includes("drive") && "Drive's file names, for you", list.includes("pages") && "other apps' pages, as whoever gave their link"]
     .filter((r): r is string => !!r);
-  const grants = ["events", "home", "drive", "notify"];
+  const grants = ["events", "home", "drive", "notify", "pages"];
   return { reads, notifies: list.includes("notify"), apps: list.filter((u) => !grants.includes(u)) };
 }

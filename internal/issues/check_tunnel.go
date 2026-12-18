@@ -50,7 +50,7 @@ func (sc *Scanner) checkTunnelService(_ context.Context, _ *snapshot) report {
 		Detail: detail,
 		Fix: "In the Cloudflare Zero Trust dashboard, open Networks → Tunnels → your tunnel → Public Hostnames, and for every hostname change the service from https://localhost:443 to type UNIX, path " +
 			strings.TrimPrefix(service, "unix:") + " (that is, " + service + "). This clears once a visitor arrives through the new service; for a tunnel with no hostname fog itself answers, acknowledge it once the change is made.",
-		FixURL: "/settings/network/tunnel",
+		FixURL: "/settings/network/away?tab=tunnel",
 	})
 	return rep
 }

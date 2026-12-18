@@ -252,6 +252,8 @@ func (s *Server) handleConfirmReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	// Now that it is agreed to, what it requires is prepared for it.
+	s.prepareRequiredOf(r.Context(), name, actor)
 	if req.Deploy {
 		s.deployAsync("deploy after import review", name, req.Rev, actor)
 	}

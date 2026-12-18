@@ -70,6 +70,10 @@ func (e *Engine) create(ctx context.Context, name string, spec *AppSpec, secrets
 	if err := checkAuxNames(name, spec); err != nil {
 		return err
 	}
+	if err := e.checkRequires(name, spec); err != nil {
+		return err
+	}
+	spec.GrantRequired()
 	if err := e.checkRouteClaims(name, spec, true); err != nil {
 		return err
 	}
@@ -138,6 +142,9 @@ func (e *Engine) CheckSpec(name string, spec *AppSpec) error {
 	if err := checkAuxNames(name, spec); err != nil {
 		return err
 	}
+	if err := e.checkRequires(name, spec); err != nil {
+		return err
+	}
 	if err := e.checkRouteClaims(name, spec, true); err != nil {
 		return err
 	}
@@ -185,6 +192,7 @@ func (e *Engine) UpdateSpecRev(ctx context.Context, name string, spec *AppSpec, 
 	if err := e.CheckSpec(name, spec); err != nil {
 		return 0, err
 	}
+	spec.GrantRequired()
 	// Before the lock: the app has up to ten seconds to answer.
 	if err := e.checkDelegatedSwitch(ctx, name, spec); err != nil {
 		return 0, err

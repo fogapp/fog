@@ -126,6 +126,11 @@ to, the entry offers to update the connection, which sets up only what
 is missing. A want is only a suggestion: the operator still connects
 each one.
 
+An app that cannot work at all without another says so with `requires`
+in its spec, not with a want ([catalog contract](catalog-contract.md)):
+fog installs that app first, connects the two itself, and keeps the
+required app from being deleted.
+
 #### Signals
 
 An `offer` want can list the named things this app will send the

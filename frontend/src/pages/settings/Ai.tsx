@@ -231,7 +231,7 @@ export default function Ai() {
           <li>
             <span className="text-ink-muted">Can't reach the server</span> — the URL must be reachable from wherever the
             client runs. On your LAN that's this page's address; from outside, a Cloudflare Tunnel hostname (
-            <SettingsLink to="network/tunnel" />) works too.
+            <SettingsLink to="network/away" />) works too.
           </li>
           <li>
             <span className="text-ink-muted">429 / rate limited</span> — an assistant is calling in a tight loop; it clears

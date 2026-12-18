@@ -17,6 +17,7 @@ import { StateDot } from "../../components/StateBadge";
 import { useAppOffsite, useCatalogEntry, type AppVolume } from "../../lib/useAppData";
 import { federationQuery } from "../../queries";
 import { placementLabel } from "../../lib/volumePlacement";
+import { diskKey, diskOf, isLow, type DriveDisk } from "../../lib/driveDisk";
 import { toneClass } from "../../lib/updates";
 import type { AppActions } from "./Actions";
 import { AddressGroup } from "./Address";
@@ -184,9 +185,6 @@ function policyLabel(p?: string): string {
 function DriveGroup({ volumes, filesStatus, onGoDrive }: {
   volumes: AppVolume[]; filesStatus?: FilesStatus; onGoDrive: () => void;
 }) {
-  const total = filesStatus?.totalBytes;
-  const low = !!total && filesStatus?.freeBytes !== undefined && filesStatus.freeBytes < total * 0.1;
-
   return (
     <Group title="Drive" gap={GAP} right={<SlotLink onClick={onGoDrive}>Open</SlotLink>}>
       {volumes.length === 0 ? (
@@ -195,6 +193,11 @@ function DriveGroup({ volumes, filesStatus, onGoDrive }: {
         <div>
           {volumes.map((v) => {
             const size = v.stat?.size;
+            // Against the disk this volume's bytes are on, which may not be
+            // the Drive root's.
+            const disk = v.rel !== undefined ? diskOf(v.rel, filesStatus) : undefined;
+            const total = disk?.totalBytes;
+            const low = isLow(disk);
             const pct = size !== undefined && total ? (size / total) * 100 : 0;
             const label =
               v.statPhase === "ready" && size !== undefined ? formatBytes(size)
@@ -204,7 +207,7 @@ function DriveGroup({ volumes, filesStatus, onGoDrive }: {
               : v.placement.kind === "managed" ? "Fog-managed"
               : v.placement.kind === "nas" ? "NAS"
               : "host path";
-            const warn = v.statPhase === "missing" || (low && v.rel !== undefined);
+            const warn = v.statPhase === "missing" || low;
             return (
               <div key={`${v.service}:${v.volume.name}`} className="mb-3">
                 <div className="flex justify-between gap-2.5">
@@ -331,13 +334,24 @@ function DependsOn({ name, detail, status, volumes, filesStatus }: {
       ),
     });
   }
-  const onDrive = volumes.some((v) => v.rel !== undefined);
-  if (onDrive) {
+  const onDrive = volumes.filter((v) => v.rel !== undefined);
+  if (onDrive.length > 0 && !filesStatus?.ok) {
     lines.push({
       key: "drive",
-      node: filesStatus?.ok
-        ? <>Drive on <span className="font-mono text-ink">{filesStatus.fsMount || "/"}</span>{filesStatus.freeBytes !== undefined && <> · {formatBytes(filesStatus.freeBytes)} free</>}</>
-        : filesStatus ? <>Drive · <span className="text-warn">{filesStatus.error || "not usable"}</span></> : <>Drive · checking…</>,
+      node: filesStatus ? <>Drive · <span className="text-warn">{filesStatus.error || "not usable"}</span></> : <>Drive · checking…</>,
+    });
+  }
+  // One line per disk the app's Drive folders are on: Apps, Content and
+  // the Large app files can each be a disk of their own.
+  const disks = new Map<string, DriveDisk>();
+  for (const v of onDrive) {
+    const d = diskOf(v.rel!, filesStatus);
+    if (d && !disks.has(diskKey(d))) disks.set(diskKey(d), d);
+  }
+  for (const [k, d] of disks) {
+    lines.push({
+      key: `drive:${k}`,
+      node: <>{d.label[0].toUpperCase() + d.label.slice(1)} on <span className="font-mono text-ink">{d.fsMount}</span>{d.freeBytes !== undefined && <> · <span className={isLow(d) ? "text-warn" : undefined}>{formatBytes(d.freeBytes)} free</span></>}</>,
     });
   }
   for (const v of volumes) {

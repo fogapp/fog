@@ -168,6 +168,8 @@ var apiRoots = []root{
 	// Reach
 	{"internal/tunnel", "Status", "TunnelStatus"},
 	{"internal/vpn", "Status", "VpnStatus"},
+	{"internal/server", "awayStatus", "AwayStatus"},
+	{"internal/server", "tunnelTest", "TunnelTest"},
 	{"internal/sshaccess", "Status", "SshAccessStatus"},
 
 	// Feedback
@@ -242,6 +244,10 @@ var renames = map[string]string{
 	modulePath + "/internal/catalog.Requires":            "CatalogRequires",
 	modulePath + "/internal/catalog.Problem":             "CatalogProblem",
 	modulePath + "/internal/vpn.Snapshot":                "VpnSnapshot",
+	modulePath + "/internal/tunnel.Live":                 "TunnelLive",
+	modulePath + "/internal/tunnel.Hostname":             "TunnelHostname",
+	modulePath + "/internal/server.awaySighting":         "AwaySighting",
+	modulePath + "/internal/server.tunnelTestResult":     "TunnelTestResult",
 	modulePath + "/internal/dnssync.Target":              "ReachTarget",
 	modulePath + "/internal/dnssync.PortMapStatus":       "ReachPortMap",
 	modulePath + "/internal/dnssync.BeaconSeen":          "ReachBeacon",

@@ -1,315 +1,154 @@
-// Settings › Network › Away access. The domain wizard's `wan` target needs a
-// forwarded port and a public address; this is the other answer, and the one
-// that needs nothing from the router: fog joins the operator's own tailnet
-// and advertises a single route to its own LAN address, so `*.<domain>`
-// keeps resolving to exactly what it resolves to at home and connects from
-// anywhere. Nothing about DNS changes, which is the whole trick.
+// Settings › Network › Away access: reaching fog when you're not at home.
 //
-// Two of the three steps happen outside fog — approving the route, and
-// installing Tailscale on the away device — so this section's real job is
-// saying which of them is still outstanding, and never guessing.
+// fog has three ways in, and they used to live on three pages that never
+// mentioned each other. Here they stand side by side — what each one is,
+// what it costs, whether it works right now — and each has a tab built the
+// same way: how it stands, what it needs from you, how to prove it. fog
+// does everything it can itself and checks what it can't, so a tab asks
+// only for what nothing but a person can give: a sign-in, a token, a tick
+// in someone else's console.
 
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { post, put, type VpnStatus } from "../../api";
-import { ErrorLine, errorText } from "../../components/Async";
-import Button from "../../components/Button";
-import Field from "../../components/Field";
+import type { ComponentType, ReactNode } from "react";
+import { Router } from "lucide-react";
+import { Link } from "react-router-dom";
 import { StatusLine } from "../../components/Section";
+import { TabList, TabPanel, Tabs, useTabParam, type TabItem } from "../../components/Tabs";
+import PortForward from "./away/PortForward";
+import Tailscale from "./away/Tailscale";
+import Tunnel from "./away/Tunnel";
+import { CloudflareLogo, Road, TailscaleLogo } from "./away/parts";
+import {
+  AWAY_TABS, awayTab, portStanding, tailscaleStanding, tunnelStanding, useAway, useReach, useTunnel, useVpn,
+  type AwayTab, type Standing,
+} from "./away/state";
 import { SettingsPage } from "./Frame";
-import { settingsQuery, vpnQuery } from "../../queries";
-import { useErrorLine } from "../../lib/useErrorLine";
 
-const ADMIN_MACHINES = "https://login.tailscale.com/admin/machines";
-const ADMIN_KEYS = "https://login.tailscale.com/admin/settings/keys";
+type Icon = ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+
+const METHODS: Record<AwayTab, { name: string; icon: Icon; tint: string; via: string; what: string; good: string; cost: string }> = {
+  tailscale: {
+    name: "Tailscale",
+    icon: TailscaleLogo,
+    tint: "text-ink",
+    via: "private network",
+    what: "Your devices and fog join a private network of your own. The same names work everywhere.",
+    good: "Nothing is open to the internet",
+    cost: "Needs the Tailscale app on each device",
+  },
+  tunnel: {
+    name: "Cloudflare Tunnel",
+    icon: CloudflareLogo,
+    tint: "text-[#f38020]",
+    via: "Cloudflare",
+    what: "Fog connects out to Cloudflare, which carries visitors back in to the names you choose.",
+    good: "Works from any device, no app needed",
+    cost: "Chosen names are public; traffic passes through Cloudflare",
+  },
+  port: {
+    name: "Port forwarding",
+    icon: Router,
+    tint: "text-ink",
+    via: "your router, port 443",
+    what: "Your names point straight at your home, and the router lets port 443 through to fog.",
+    good: "Direct, with no one in the middle",
+    cost: "Opens your home to the internet; impossible on some ISPs",
+  },
+};
 
 export default function Away() {
-  const qc = useQueryClient();
-  const [key, setKey] = useState("");
-  const err = useErrorLine();
+  const [tab, setTab] = useTabParam(AWAY_TABS);
+  const vpn = useVpn();
+  const tunnel = useTunnel();
+  const reach = useReach();
+  const away = useAway();
+  const standings: Record<AwayTab, Standing> = {
+    tailscale: tailscaleStanding(vpn.data, vpn.isError, away.data),
+    tunnel: tunnelStanding(tunnel.data, tunnel.isError),
+    port: portStanding(reach.data?.status, reach.isError),
+  };
+  const loaded = !!vpn.data && !!tunnel.data && !!reach.data;
+  const working = AWAY_TABS.filter((t) => standings[t].working);
+  const needy = AWAY_TABS.filter((t) => standings[t].tone === "warn");
 
-  const status = useQuery({ ...vpnQuery, refetchInterval: 5000 });
-  const st = status.data;
-
-  const start = useMutation({
-    mutationFn: async () => {
-      // A key pasted over an existing login is a request to move fog to
-      // that tailnet, which `tailscale up` won't do on its own — so saving
-      // one while already joined asks for the rejoin explicitly.
-      const reauth = !!key.trim() && !!st?.loggedIn;
-      if (key.trim()) {
-        await put("/api/system/secrets", { key: "tailscale_auth_key", value: key.trim() });
-        setKey("");
-      }
-      return post("/api/vpn/start", { reauth });
-    },
-    onMutate: err.clear,
-    onSuccess: () => qc.invalidateQueries({ queryKey: vpnQuery.queryKey }),
-    onError: err.fail("Start failed"),
-  });
-  const stop = useMutation({
-    mutationFn: () => post("/api/vpn/stop"),
-    onMutate: err.clear,
-    onSuccess: () => qc.invalidateQueries({ queryKey: vpnQuery.queryKey }),
-    onError: err.fail("Stop failed"),
-  });
-
-  const snap = st?.snapshot;
-  // Everything below distinguishes "we haven't looked yet" from "we looked
-  // and it isn't working". Reporting the first as the second sends the
-  // operator to the admin console to fix something that may be fine.
-  const statusText = !st
-    ? status.isError
-      ? "status unavailable"
-      : "checking…"
-    : st.installing
-      ? "installing tailscale…"
-      : !st.running
-        ? st.installed || st.keyConfigured
-          ? "stopped"
-          : "not set up"
-        : !st.statusKnown
-          ? "starting…"
-          : snap?.backendState === "NeedsLogin"
-            ? "needs sign-in"
-            : !snap?.online
-              ? "connecting…"
-              : snap.routeApproved
-                ? `connected as ${snap.dnsName || "this machine"} — route ${st.route} approved`
-                : `connected — route ${st.route} is waiting for approval`;
-
-  const working = !!(st?.running && st.statusKnown && snap?.online && snap.routeApproved);
-  const halfDone = !!(st?.running && st.statusKnown && !working);
-  const failing = !!(!st?.running && (st?.lastError || st?.installError || st?.upError));
+  const items: TabItem<AwayTab>[] = AWAY_TABS.map((t) => ({ id: t, label: METHODS[t].name, icon: METHODS[t].icon }));
 
   return (
     <SettingsPage
+      description="Three ways to reach fog and your apps when you're not at home. One is enough, and they can run side by side."
       status={
-        <StatusLine tone={working ? "ok" : halfDone || failing ? "warn" : "idle"}>
-          {st && !st.keyConfigured && !st.loggedIn && !st.running ? "Not set up — no auth key saved." : statusText}
-        </StatusLine>
-      }
-      description={
-        <>
-          Reach this box from anywhere with the same hostnames you use at home — no port forwarded, and it works
-          behind carrier-grade NAT. Fog joins your{" "}
-          <a href="https://tailscale.com" target="_blank" rel="noreferrer" className="text-ink-muted underline">
-            Tailscale
-          </a>{" "}
-          network and advertises one route: its own LAN address. Your DNS doesn't change, so{" "}
-          <span className="font-mono">*.yourdomain</span> resolves the same on the road as on the sofa.
-        </>
+        !loaded ? (
+          <StatusLine>Checking each way in…</StatusLine>
+        ) : working.length > 0 ? (
+          <StatusLine tone={needy.length > 0 ? "warn" : "ok"}>
+            Reachable from away by {list(working.map((t) => METHODS[t].name))}
+            {needy.length > 0 && <>. {list(needy.map((t) => METHODS[t].name))} need{needy.length === 1 ? "s" : ""} attention</>}.
+          </StatusLine>
+        ) : needy.length > 0 ? (
+          <StatusLine tone="warn">Not reachable from away yet. {list(needy.map((t) => METHODS[t].name))} {needy.length === 1 ? "is" : "are"} part-way set up.</StatusLine>
+        ) : (
+          <StatusLine>Fog answers at home only. Pick one of the three to reach it from away.</StatusLine>
+        )
       }
     >
-      <div className="max-w-lg space-y-4">
-        <Field
-          label="Auth key"
-          type="password"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-          placeholder={
-            !st
-              ? "checking for a saved key…"
-              : st.loggedIn
-                ? "•••••• (already joined — enter a key only to move tailnets)"
-                : st.keyConfigured
-                  ? "•••••• (saved — enter only to replace)"
-                  : "paste an auth key"
-          }
-          hint={
-            <>
-              Generate one under{" "}
-              <a href={ADMIN_KEYS} target="_blank" rel="noreferrer" className="underline">
-                Settings → Keys
-              </a>{" "}
-              in the Tailscale admin console. It's used once to join and then only stored.
-            </>
-          }
-        />
-        <div className="flex items-center gap-3">
-          {st?.running ? (
-            <Button onClick={() => stop.mutate()} disabled={stop.isPending}>
-              {stop.isPending ? "Turning off…" : "Turn off"}
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              onClick={() => start.mutate()}
-              disabled={start.isPending || !st || (!st.keyConfigured && !st.loggedIn && !key.trim())}
-            >
-              {start.isPending ? "Starting…" : "Turn on"}
-            </Button>
-          )}
-          <span className={`text-sm ${working ? "text-accent" : "text-ink-muted"}`}>{statusText}</span>
-        </div>
-        {st?.routeError && !st.route && (
-          <p className="text-sm text-warn">Nothing to advertise yet: {st.routeError}</p>
-        )}
-        {(st?.installError || st?.lastError || st?.upError) && !working && (
-          <p className="break-words font-mono text-xs text-warn">
-            {st.installError || st.upError || st.lastError}
-          </p>
-        )}
-        {st?.running && st.statusKnown && snap?.routeApproved && (
-          <p className="text-xs text-ink-muted">
-            Devices that have accepted this route reach fog through the tailnet even at home, so turning this off
-            withdraws the route first and waits for that to reach them — a second or two — before stopping. Without
-            it they'd keep sending fog's traffic into a tunnel that had gone away.
-          </p>
-        )}
-        {st?.notes?.map((n) => (
-          <p key={n} className="text-xs text-warn">{n}</p>
+      <div className="grid gap-3 md:grid-cols-3">
+        {AWAY_TABS.map((t) => (
+          <MethodCard key={t} id={t} active={t === tab} standing={standings[t]} />
         ))}
-        {snap?.health?.map((h) => (
-          <p key={h} className="text-xs text-ink-muted">{h}</p>
-        ))}
-        <ErrorLine error={err.error} />
       </div>
-      {snap?.backendState === "NeedsLogin" && snap.authUrl && (
-        <p className="mt-4 text-sm text-ink-muted">
-          The daemon is waiting to be signed in.{" "}
-          <a href={snap.authUrl} target="_blank" rel="noreferrer" className="text-ink-muted underline">
-            Open the sign-in link
-          </a>{" "}
-          — or paste a fresh auth key above and turn it on again.
-        </p>
-      )}
-      <VpnGuide st={st} />
-      <RoutesOverride st={st} />
+
+      <Tabs value={tab} onChange={setTab} className="space-y-8">
+        <TabList items={items} label="Ways to reach fog from away" variant="underline" />
+        <TabPanel value="tailscale"><Tailscale /></TabPanel>
+        <TabPanel value="tunnel"><Tunnel /></TabPanel>
+        <TabPanel value="port"><PortForward /></TabPanel>
+      </Tabs>
     </SettingsPage>
   );
 }
 
-// The two steps fog can't take for you, written with the real route in them
-// so they can be followed verbatim.
-function VpnGuide({ st }: { st?: VpnStatus }) {
-  const settings = useQuery(settingsQuery);
-  // The route and the domain are the two things that make these steps
-  // copyable; without them the guide would teach a placeholder.
-  if (!st || !settings.data) return null;
-  const route = st.route;
-  const domain = settings.data.base_domain;
-  const approved = st.statusKnown && st.snapshot?.routeApproved;
+function list(names: string[]) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
 
+// One way in, at a glance: its mark, the road a visit takes, what it gives
+// and what it costs, and how it stands now. A card is a link to its tab.
+function MethodCard({ id, active, standing }: { id: AwayTab; active: boolean; standing: Standing }) {
+  const m = METHODS[id];
+  const pill =
+    standing.tone === "ok" ? "border-accent/30 bg-accent/10 text-accent"
+      : standing.tone === "warn" ? "border-warn/40 bg-warn/10 text-warn"
+        : "border-edge text-ink-muted";
   return (
-    <div className="mt-4 max-w-2xl space-y-3 rounded-md border border-edge p-4">
-      <h3 className="text-sm font-medium text-ink">Getting there from the road</h3>
-      <ol className="list-decimal space-y-1.5 pl-5 text-xs text-ink-muted">
-        <li>
-          <span className={approved ? "text-ink-muted line-through" : undefined}>
-            Approve the route{route ? <> <span className="font-mono text-ink-muted">{route}</span></> : null} for this
-            machine in{" "}
-            <a href={ADMIN_MACHINES} target="_blank" rel="noreferrer" className="text-ink-muted underline">
-              Machines
-            </a>{" "}
-            → this machine → Edit route settings.
-          </span>
-          {approved && <span className="ml-2 text-accent">done</span>}
-          {!approved && st.statusKnown && (
-            <span className="ml-2 text-warn">outstanding — nothing will connect until this is ticked</span>
-          )}
-        </li>
-        <li>
-          Install Tailscale on the devices you want to reach fog from, and sign them into the same tailnet. Nothing
-          needs configuring on them — the route arrives automatically.
-        </li>
-        <li>
-          Open{" "}
-          <span className="font-mono text-ink-muted">{domain ? `fog.${domain}` : "your fog hostname"}</span> with Wi-Fi
-          off. Same name, same certificate, same page.
-        </li>
-      </ol>
-      <ul className="list-disc space-y-1.5 pl-5 text-xs text-ink-muted">
-        <li>
-          A device can only be on one tailnet at a time. If you use Tailscale for work, switch profiles in its menu
-          when you want to reach fog — the work tunnel comes back the same way.
-        </li>
-        <li>
-          Fog takes neither DNS nor routes from the tailnet, so joining doesn't change how this machine reaches the
-          internet — only how you reach it.
-        </li>
-        <li>
-          Once a device accepts the route, it reaches fog through the tailnet even on your own wifi — the host route
-          wins over its LAN route. That's harmless (the tunnel takes a direct path across the LAN), but it does mean
-          fog's connector is the only way in from that device, which is why fogd supervises it and restarts it on its
-          own.
-        </li>
-        <li>
-          To approve the route automatically next time (after a move, or a new LAN address), add an{" "}
-          <span className="font-mono text-ink-muted">autoApprovers</span> entry for{" "}
-          <span className="font-mono text-ink-muted">{route || "the route"}</span> to your tailnet's access controls.
-        </li>
-        <li>
-          Turning this off leaves the machine in your tailnet — remove it in the admin console if you want it gone
-          for good.
-        </li>
-      </ul>
-    </div>
+    <Link
+      to={awayTab(id)}
+      replace
+      aria-current={active ? "true" : undefined}
+      className={`flex flex-col gap-3 rounded-lg border p-4 text-left transition-colors ${active ? "border-accent/50 bg-accent/5" : "border-edge hover:border-edge-hover hover:bg-hover"}`}
+    >
+      <span className="flex items-center gap-3">
+        <span className={`flex size-10 shrink-0 items-center justify-center rounded-md border border-edge bg-veil ${m.tint}`}>
+          <m.icon className="size-5" aria-hidden />
+        </span>
+        <span className="flex min-w-0 flex-col items-start gap-1">
+          <span className="text-sm font-semibold text-ink">{m.name}</span>
+          <span className={`rounded-full border px-2 py-px text-xs ${pill}`}>{standing.short}</span>
+        </span>
+      </span>
+      <Road via={<><m.icon className="size-3" aria-hidden />{m.via}</>} />
+      <span className="text-sm text-ink-muted">{m.what}</span>
+      <span className="mt-auto space-y-1 text-xs">
+        <Fact mark="+">{m.good}</Fact>
+        <Fact mark="−">{m.cost}</Fact>
+      </span>
+    </Link>
   );
 }
 
-// The route is derived from fog's LAN address and needs no attention in the
-// normal case, so the override is a quiet line rather than a field — but
-// someone reaching the whole LAN through fog needs it, and hiding it would
-// mean editing settings by hand.
-function RoutesOverride({ st }: { st?: VpnStatus }) {
-  const qc = useQueryClient();
-  const [value, setValue] = useState("");
-  const err = useErrorLine();
-  const [saved, setSaved] = useState(false);
-  const [open, setOpen] = useState(false);
-
-  const save = useMutation({
-    mutationFn: () => put("/api/vpn/routes", { routes: value.trim() }),
-    onMutate: err.clear,
-    onSuccess: () => {
-      setSaved(true);
-      return qc.invalidateQueries({ queryKey: vpnQuery.queryKey });
-    },
-    onError: (e) => {
-      setSaved(false);
-      err.set(errorText(e, "Save failed"));
-    },
-  });
-
-  if (!open) {
-    return (
-      <Button
-        variant="ghost"
-        size="sm"
-        className="mt-4"
-        onClick={() => {
-          setValue(st?.route ?? "");
-          setOpen(true);
-        }}
-      >
-        Advertise a different route
-      </Button>
-    );
-  }
+function Fact({ mark, children }: { mark: string; children: ReactNode }) {
   return (
-    <div className="mt-4 max-w-lg space-y-3">
-      <Field
-        label="Advertised routes"
-        value={value}
-        onChange={(e) => {
-          setValue(e.target.value);
-          setSaved(false);
-        }}
-        placeholder="192.168.1.200/32"
-        aria-invalid={!!err.error}
-        hint={
-          err.error ||
-          "Comma-separated CIDRs. Empty restores the default: a host route to fog's own LAN address, which is the one least likely to collide with the network you're sitting on. Advertising the whole LAN reaches everything at home, but collides with any café using the same range — and needs IP forwarding enabled."
-        }
-      />
-      <div className="flex items-center gap-3">
-        <Button onClick={() => save.mutate()} disabled={save.isPending}>
-          {save.isPending ? "Saving…" : "Save"}
-        </Button>
-        <Button size="sm" onClick={() => setOpen(false)}>Close</Button>
-        {saved && <span className="text-sm text-accent">Saved ✓</span>}
-      </div>
-    </div>
+    <span className="flex gap-1.5 text-ink-muted">
+      <span className={`w-3 shrink-0 text-center ${mark === "+" ? "text-accent" : ""}`} aria-hidden>{mark}</span>
+      <span>{children}</span>
+    </span>
   );
 }

@@ -3,6 +3,7 @@ package vpn
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // tsStatus is the slice of `tailscale status --json` fogd reads. Decoding
@@ -21,7 +22,13 @@ type tsStatus struct {
 		Online        bool     `json:"Online"`
 		TailscaleIPs  []string `json:"TailscaleIPs"`
 		PrimaryRoutes []string `json:"PrimaryRoutes"`
+		// KeyExpiry is absent on a node whose key never expires.
+		KeyExpiry *time.Time `json:"KeyExpiry"`
 	} `json:"Self"`
+	Peer map[string]struct {
+		Online     bool `json:"Online"`
+		ShareeNode bool `json:"ShareeNode"`
+	} `json:"Peer"`
 }
 
 // Snapshot is what fogd learned from the daemon on its last look. Every
@@ -43,6 +50,16 @@ type Snapshot struct {
 	// which is the single most common reason a working setup doesn't work.
 	PrimaryRoutes []string `json:"primaryRoutes,omitempty"`
 	RouteApproved bool     `json:"routeApproved"`
+
+	// KeyExpiry is when this node's key runs out and it drops off the
+	// tailnet until someone signs it in again — 180 days from joining
+	// unless expiry is disabled for the machine. Absent when it never does.
+	KeyExpiry *time.Time `json:"keyExpiry,omitempty"`
+	// Devices is how many other machines are in the tailnet, and
+	// DevicesOnline how many of them are connected now: with none, there
+	// is nothing yet to reach fog from.
+	Devices       int `json:"devices"`
+	DevicesOnline int `json:"devicesOnline"`
 }
 
 // parseStatus reads the daemon's JSON and judges the advertised route
@@ -65,6 +82,7 @@ func parseStatus(b []byte, advertised string) (Snapshot, error) {
 		s.Online = raw.Self.Online
 		s.DNSName = strings.TrimSuffix(raw.Self.DNSName, ".")
 		s.PrimaryRoutes = raw.Self.PrimaryRoutes
+		s.KeyExpiry = raw.Self.KeyExpiry
 		for _, ip := range raw.Self.TailscaleIPs {
 			// The v4 address is the one worth showing: it's the one an
 			// operator recognises and the one they'd type.
@@ -75,6 +93,15 @@ func parseStatus(b []byte, advertised string) (Snapshot, error) {
 		}
 		if s.TailnetIP == "" && len(raw.Self.TailscaleIPs) > 0 {
 			s.TailnetIP = raw.Self.TailscaleIPs[0]
+		}
+	}
+	for _, p := range raw.Peer {
+		if p.ShareeNode {
+			continue
+		}
+		s.Devices++
+		if p.Online {
+			s.DevicesOnline++
 		}
 	}
 	s.RouteApproved = routesApproved(advertised, s.PrimaryRoutes)
