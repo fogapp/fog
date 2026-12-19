@@ -27,12 +27,15 @@ func (s *Server) handleVPNStart(w http.ResponseWriter, r *http.Request) {
 		action = "vpn.reauth"
 	}
 	s.audit(r, action, "", nil)
+	// lanOnly routes admit tailnet addresses only while Tailscale is on.
+	s.goSafe("proxy apply", s.applyProxy)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 
 func (s *Server) handleVPNStop(w http.ResponseWriter, r *http.Request) {
 	s.vpn.Stop()
 	s.audit(r, "vpn.stop", "", nil)
+	s.goSafe("proxy apply", s.applyProxy)
 	writeOK(w)
 }
 
@@ -63,5 +66,6 @@ func (s *Server) handleVPNRoutes(w http.ResponseWriter, r *http.Request) {
 	// Re-advertise now: the answer the page shows must be what the daemon
 	// was actually asked to do, not what it was doing a moment ago.
 	s.vpn.Refresh()
+	s.goSafe("proxy apply", s.applyProxy)
 	writeJSON(w, http.StatusOK, s.vpn.Status())
 }

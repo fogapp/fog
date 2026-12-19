@@ -83,6 +83,10 @@ type Proxy struct {
 	// there is no default, because a guessed port sends fog's own route
 	// and every gate check to nothing. Apply refuses to run without it.
 	FogUpstream string
+	// Tailnet reports whether tailnet devices reach Caddy as themselves
+	// (Tailscale on, advertising this host only). Their addresses are then
+	// let into lanOnly routes beside the private ranges. Nil is no.
+	Tailnet func() bool
 
 	// applyMu serializes Apply. It is reachable from app create/deploy/delete,
 	// the settings and system-secret writes, the domain wizard, and boot —
@@ -426,7 +430,7 @@ func (p *Proxy) caddyfile(domain string, routes []route, hasDNS bool, email stri
 		for _, r := range routes {
 			matcher := matcherName(r.Host)
 			fmt.Fprintf(&b, "\t%s host %s\n", matcher, r.Host)
-			fmt.Fprintf(&b, "\thandle %s {\n%s\t}\n", matcher, routeBody(r, p.FogUpstream, "\t\t"))
+			fmt.Fprintf(&b, "\thandle %s {\n%s\t}\n", matcher, routeBody(r, p.FogUpstream, p.lanRanges(), "\t\t"))
 		}
 		b.WriteString("\thandle {\n\t\trespond \"unknown app\" 404\n\t}\n}\n")
 		b.WriteString(p.tunnelSite(domain, routes, hasDNS))
@@ -434,7 +438,7 @@ func (p *Proxy) caddyfile(domain string, routes []route, hasDNS bool, email stri
 	}
 
 	for _, r := range routes {
-		fmt.Fprintf(&b, "http://%s {\n%s}\n\n", r.Host, routeBody(r, p.FogUpstream, "\t"))
+		fmt.Fprintf(&b, "http://%s {\n%s}\n\n", r.Host, routeBody(r, p.FogUpstream, p.lanRanges(), "\t"))
 	}
 	b.WriteString(p.tunnelSite(domain, routes, hasDNS))
 	return b.String()
@@ -573,6 +577,20 @@ const lanRefusal = "This address only answers on the home network"
 // client that sends it refuses only itself.
 const cloudflareClientHeader = "Cf-Connecting-Ip"
 
+// tailnetRange is where Tailscale numbers its devices (RFC 6598). An ISP's
+// own NAT uses it too, which is why it is only added while Tailscale is on:
+// a router whose WAN side sits in that range, forwarding 443, would let the
+// ISP's other customers past a lanOnly route as if they were tailnet devices.
+const tailnetRange = "100.64.0.0/10"
+
+// lanRanges is what a lanOnly route's remote_ip matcher admits.
+func (p *Proxy) lanRanges() string {
+	if p.Tailnet != nil && p.Tailnet() {
+		return "private_ranges " + tailnetRange
+	}
+	return "private_ranges"
+}
+
 // routeBody renders what Caddy does for one host, each line at indent. A
 // lanOnly route is the same body inside a branch only a private address
 // enters. The body goes inside rather than a refusal going in front: Caddy
@@ -580,14 +598,14 @@ const cloudflareClientHeader = "Cf-Connecting-Ip"
 // so a refusal in front is one a gated route's /.fog/gate/* never meets.
 //
 // remote_ip reads the TCP peer, never X-Forwarded-For, which a client writes.
-func routeBody(r route, fogUp, indent string) string {
+func routeBody(r route, fogUp, lan, indent string) string {
 	if !r.LanOnly {
 		return servedBody(r, fogUp, indent)
 	}
 	matcher := "@lan_" + strings.TrimPrefix(matcherName(r.Host), "@")
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s%s {\n", indent, matcher)
-	fmt.Fprintf(&b, "%s\tremote_ip private_ranges\n", indent)
+	fmt.Fprintf(&b, "%s\tremote_ip %s\n", indent, lan)
 	fmt.Fprintf(&b, "%s\tnot header %s *\n", indent, cloudflareClientHeader)
 	fmt.Fprintf(&b, "%s}\n", indent)
 	fmt.Fprintf(&b, "%shandle %s {\n%s%s}\n", indent, matcher, servedBody(r, fogUp, indent+"\t"), indent)

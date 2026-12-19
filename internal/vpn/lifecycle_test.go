@@ -361,3 +361,31 @@ func indexOf(h, n string) int {
 	}
 	return -1
 }
+
+// A tailnet visitor must reach fog as itself: rewritten to this host's
+// address it arrives at Caddy from the Docker bridge gateway, where fog
+// signs nobody in. An override that advertises other machines keeps the
+// rewrite, since they have no route back to the tailnet.
+func TestVisitorsKeepTheirAddressOnFogsOwnRoute(t *testing.T) {
+	m := lifecycleManager(t)
+	saveKey(t, m, "tskey-auth-test")
+	if err := m.Start(false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the first join", func() bool { return contains(readUpLog(t, m), "192.168.1.200/32") })
+	if !contains(readUpLog(t, m), "--snat-subnet-routes=false") {
+		t.Errorf("fog's own route was joined with the address rewrite on:\n%s", readUpLog(t, m))
+	}
+	os.Remove(filepath.Join(m.binDir(), "up.log"))
+
+	if err := m.Store.SetSetting(SettingRoutes, "192.168.1.0/24"); err != nil {
+		t.Fatal(err)
+	}
+	m.Refresh()
+	waitFor(t, "the override to be advertised", func() bool {
+		return contains(readUpLog(t, m), "--advertise-routes=192.168.1.0/24")
+	})
+	if contains(readUpLog(t, m), "--snat-subnet-routes") {
+		t.Errorf("an override turned the address rewrite off:\n%s", readUpLog(t, m))
+	}
+}

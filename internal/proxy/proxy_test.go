@@ -499,3 +499,19 @@ func TestRejectedConfigIsNotLeftLive(t *testing.T) {
 		t.Fatal("the rejected config was left staged")
 	}
 }
+
+// With Tailscale on, a tailnet device reaches Caddy from its own tailnet
+// address, and a lanOnly route takes it for someone at home. Off, that
+// range is an ISP's, and stays out.
+func TestCaddyfileLanOnlyAdmitsTheTailnet(t *testing.T) {
+	on := false
+	p := &Proxy{FogUpstream: "host.docker.internal:8080", Tailnet: func() bool { return on }}
+	if conf := p.caddyfile("example.com", lanRoutes(), true, ""); strings.Contains(conf, tailnetRange) {
+		t.Errorf("tailnet addresses admitted with Tailscale off:\n%s", conf)
+	}
+	on = true
+	conf := p.caddyfile("example.com", lanRoutes(), true, "")
+	if !strings.Contains(conf, "\tremote_ip private_ranges "+tailnetRange+"\n") {
+		t.Errorf("tailnet addresses not admitted with Tailscale on:\n%s", conf)
+	}
+}

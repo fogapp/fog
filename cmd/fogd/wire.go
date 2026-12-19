@@ -163,6 +163,7 @@ func (d *daemon) wireNetworking() {
 	// route — this box's own LAN address — so the domain keeps resolving
 	// to the same place from the road as it does at home.
 	d.vpnMgr = &vpn.Manager{Store: st, Vault: vlt, Log: log, DataDir: cfg.DataDir, BinDir: os.Getenv("FOG_TAILSCALE_BIN_DIR"), LANIP: wan.LANIP}
+	d.px.Tailnet = func() bool { return d.vpnMgr.Enabled() && d.vpnMgr.OwnRouteOnly() }
 	d.fwd = &portfwd.Forwarder{Store: st, Docker: d.docker, Log: log}
 	d.nasMgr = &nas.Manager{Store: st, Vault: vlt, DataDir: cfg.DataDir, Log: log, Offline: d.conn.Offline}
 	// Before an app starts: the NAS shares behind its volumes, then Apps or

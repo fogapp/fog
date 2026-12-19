@@ -169,6 +169,14 @@ func (m *Manager) DesiredRoute() (string, error) {
 	return AutoRoute(m.lanIP())
 }
 
+// OwnRouteOnly reports whether fog advertises nothing but this host's own
+// address: the case where a tailnet visitor arrives as itself (bringUp), and
+// the proxy may take a tailnet address for someone at home.
+func (m *Manager) OwnRouteOnly() bool {
+	v, _ := m.Store.GetSetting(SettingRoutes)
+	return strings.TrimSpace(v) == ""
+}
+
 func (m *Manager) hostname() string {
 	name, _ := m.Store.GetSetting(store.SettingServerName)
 	return Hostname(name)
@@ -588,6 +596,15 @@ func (m *Manager) bringUp(ctx context.Context, route string, reauth bool) error 
 		// this idempotent: without it, `up` refuses to run whenever a flag
 		// differs from the stored prefs.
 		"--reset",
+	}
+	if m.OwnRouteOnly() {
+		// Tailscale rewrites a visitor's address to this host's by default,
+		// and a visit to Caddy then arrives from the Docker bridge gateway:
+		// the one address fog signs nobody in from. The route is this
+		// host's own address, so every answer leaves from here and finds its
+		// way back down the tailnet without the rewrite. An override that
+		// advertises other machines keeps it — they have no route back.
+		args = append(args, "--snat-subnet-routes=false")
 	}
 	if needKey && hasKey {
 		// file: rather than the key itself — an auth key on the command

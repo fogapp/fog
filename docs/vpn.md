@@ -43,6 +43,25 @@ route" on the Tailscale tab of Settings → Network → Away access takes any se
 checks IP forwarding and says so if it's off, because a wider route genuinely
 is routed through this box.
 
+## Visitors arrive as themselves
+
+Tailscale rewrites a visitor's address to the subnet router's own by
+default. On fog that is fatal: the proxy runs in Docker, so the rewritten
+visit reaches Caddy from the Docker bridge gateway, and fog signs nobody in
+from a container network ("sign-in isn't available from an app's network").
+
+So on its own `/32` fog joins with `--snat-subnet-routes=false`. Every
+answer leaves from this host, which has the route back to the tailnet, and a
+visitor reaches Caddy from its `100.x` address. While Tailscale is on, a
+LAN-only route admits `100.64.0.0/10` beside the private ranges, so a tailnet
+device counts as being at home. That range is also carrier-grade NAT: with
+Tailscale on *and* port 443 forwarded by a router whose WAN side is in it,
+the ISP's other customers pass a LAN-only route too.
+
+A route override keeps the rewrite — the other machines it advertises have
+no route back to the tailnet — and with it the refusal: apps answer, but
+signing in to fog over the tailnet does not work under an override.
+
 ## The cost of the route: fog's connector becomes the only way in
 
 Once a device accepts fog's `/32`, that route beats its own on-link LAN
