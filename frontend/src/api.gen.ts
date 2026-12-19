@@ -4127,6 +4127,8 @@ export interface Settings {
   // The resolver's own rules (selfupdate.ValidateSource); handlePutSettings
   // answers with its reason.
   update_base_url: string;
+  // Install fog's own releases unasked: "" | "on" | "off"; empty means off.
+  update_auto: string;
   // Clone URL prefix of the household's own apps, e.g.
   // "ssh://git@git.example.com/you/"; "" leaves them out of the store.
   catalog_source_base: string;

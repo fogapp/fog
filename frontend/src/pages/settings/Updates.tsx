@@ -11,6 +11,7 @@ import { get, post, put, type AppUpdateStatus, type UpdateCheckResponse } from "
 import Button from "../../components/Button";
 import Field from "../../components/Field";
 import Modal from "../../components/Modal";
+import Toggle from "../../components/Toggle";
 import { Section } from "../../components/Section";
 import { ErrorLine, LoadError, Loading, StaleNote, errorText, phaseOf } from "../../components/Async";
 import { timeAgo } from "../../lib/format";
@@ -260,6 +261,12 @@ function FogSection() {
   // is the other half — so an empty one says nothing rather than "unset".
   const settings = useQuery(settingsQuery);
   const repo = (settings.data?.update_base_url ?? "").trim();
+  const auto = settings.data?.update_auto === "on";
+  const qc = useQueryClient();
+  const setAuto = useMutation({
+    mutationFn: (on: boolean) => put("/api/settings", { update_auto: on ? "on" : "off" }),
+    onSettled: () => qc.invalidateQueries({ queryKey: settingsQuery.queryKey }),
+  });
 
   return (
     <Section
@@ -326,6 +333,19 @@ function FogSection() {
           </p>
         )}
         {fog.error && !updating && <p className="text-sm text-warn">{fog.error}</p>}
+        <div className="space-y-2 border-t border-veil-edge pt-4">
+          <Toggle
+            checked={setAuto.isPending ? !!setAuto.variables : auto}
+            onChange={(on) => setAuto.mutate(on)}
+            disabled={!settings.data || setAuto.isPending}
+            label="Install fog updates automatically"
+          />
+          <p className="text-sm text-ink-muted">
+            Fog checks for a new release every half hour. With this on, it installs one as soon as no app is deploying
+            or updating, then restarts; a release that doesn't come back healthy is put back and not tried again.
+          </p>
+          {setAuto.isError && <p className="text-sm text-warn">{errorText(setAuto.error, "The setting couldn't be saved.")}</p>}
+        </div>
         {updating && <p className="text-xs text-ink-muted">This page reloads automatically when the new version is up.</p>}
       </div>
       {settingsOpen && (

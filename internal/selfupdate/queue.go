@@ -183,7 +183,13 @@ func (u *Updater) QueueLoop(ctx context.Context, exitFn func(int), send func(tit
 		case <-kick:
 			retryAt = time.Time{}
 		}
-		if u.storedQueue() == nil || u.now().Before(retryAt) {
+		q := u.storedQueue()
+		if q == nil || u.now().Before(retryAt) {
+			continue
+		}
+		if q.By == AutoActor && !u.AutoEnabled() {
+			// Automatic updates were turned off while this one waited.
+			u.Store.DeleteSetting(settingQueued)
 			continue
 		}
 		if u.Busy != nil && len(u.Busy()) > 0 {
@@ -219,6 +225,17 @@ func (u *Updater) QueueLoop(ctx context.Context, exitFn func(int), send func(tit
 		const title = "Fog's queued update couldn't be installed"
 		body := "Apps went quiet and fog tried to update itself, but the update failed: " + err.Error() +
 			"\n\nFog is still running its current version, and automatic deploys and backups have resumed. Try the update again from Settings → Server → Updates."
+		if q.By == AutoActor {
+			// Left queued-on-sight, the next check would start this over
+			// every half hour. It is tried again tomorrow, or when a newer
+			// release appears.
+			version := q.Version
+			if latest := u.Cached().LatestVersion; latest != "" {
+				version = latest
+			}
+			u.autoStandDown(version)
+			body += " Automatic updates will try this release again in a day."
+		}
 		u.Store.CreateNotice(queueFailedNotice, "", title, body)
 		if send != nil {
 			send(title, err.Error(), false)

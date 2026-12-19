@@ -445,10 +445,14 @@ func (u *Updater) checkOnce(ctx context.Context, streak *notify.FailStreak, send
 	if !res.UpdateAvailable {
 		return
 	}
+	auto := u.autoQueue(res)
 	last, _ := u.Store.GetSetting(lastNotifiedKey)
 	if res.LatestVersion != last {
-		send("Fog "+res.LatestVersion+" is available",
-			"Running "+res.CurrentVersion+". Update from the header or Settings → Server → Updates.", true)
+		msg := "Running " + res.CurrentVersion + ". Update from the header or Settings → Server → Updates."
+		if auto {
+			msg = "Running " + res.CurrentVersion + ". Automatic updates are on: fog installs it and restarts once no app is deploying."
+		}
+		send("Fog "+res.LatestVersion+" is available", msg, true)
 		u.Store.SetSetting(lastNotifiedKey, res.LatestVersion)
 	}
 }

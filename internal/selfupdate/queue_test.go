@@ -150,3 +150,88 @@ func TestQueueClearedOnceRunningTheRelease(t *testing.T) {
 		t.Error("stale queue survived a boot on its own release")
 	}
 }
+
+// With automatic updates on, the routine check queues the release it finds
+// — behind a busy app, like any queued update — and installs it once the
+// app is done. Off, the same check only tells the operator.
+func TestAutomaticUpdateQueuesWhatTheCheckFinds(t *testing.T) {
+	t.Parallel()
+	u, exe := queueFixture(t, nil)
+	var busy atomic.Bool
+	busy.Store(true)
+	u.Busy = func() []string {
+		if busy.Load() {
+			return []string{"sonarr"}
+		}
+		return nil
+	}
+	if u.autoQueue(u.Cached()) || u.Holding() {
+		t.Fatal("an update was queued with automatic updates off")
+	}
+	u.Store.SetSetting(SettingAutoUpdate, "on")
+	if !u.autoQueue(u.Cached()) {
+		t.Fatal("no update queued with automatic updates on")
+	}
+	if q := u.Queued(); q == nil || q.By != AutoActor {
+		t.Fatalf("queued = %+v, want one by %s", q, AutoActor)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exited := make(chan int, 1)
+	go u.QueueLoop(ctx, func(c int) { exited <- c }, nil)
+	time.Sleep(100 * time.Millisecond)
+	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
+		t.Fatal("installed while an app was busy")
+	}
+	busy.Store(false)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the automatic update never installed after the app went idle")
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "new binary" {
+		t.Errorf("executable = %q, want the new binary", got)
+	}
+}
+
+// What an automatic update leaves alone: a release the operator (or the
+// rollback guard) marked ignored, one it gave up on within the day, and
+// one still waiting when the setting is turned off.
+func TestAutomaticUpdateLeavesAlone(t *testing.T) {
+	t.Parallel()
+	u, exe := queueFixture(t, nil)
+	u.Busy = func() []string { return []string{"sonarr"} }
+	u.Store.SetSetting(SettingAutoUpdate, "on")
+	res := u.Cached()
+
+	u.Store.SetSetting("ignored_update_version", res.LatestVersion)
+	if u.autoQueue(res) {
+		t.Error("an ignored release was queued")
+	}
+	u.Store.SetSetting("ignored_update_version", "")
+
+	u.autoStandDown(res.LatestVersion)
+	if u.autoQueue(res) {
+		t.Error("a release given up on a moment ago was queued again")
+	}
+	u.clock = func() time.Time { return time.Now().Add(autoRetryAfter + time.Minute) }
+	if !u.autoQueue(res) {
+		t.Fatal("a release given up on a day ago was not tried again")
+	}
+
+	u.Store.SetSetting(SettingAutoUpdate, "off")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go u.QueueLoop(ctx, func(int) { t.Error("installed with automatic updates off") }, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for u.Holding() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if u.Holding() {
+		t.Error("the update stayed queued after automatic updates were turned off")
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
+		t.Errorf("executable = %q, want the old binary", got)
+	}
+}
