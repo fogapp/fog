@@ -34,6 +34,9 @@ func (d *daemon) startRuntime() {
 	// Apps left stopped to be tried again — waiting for storage, or a
 	// start that kept failing — on a loop of their own (rerender.go).
 	d.spawn("app retries", d.engine.RetryLoop)
+	// Addresses leased from the router for services on the home network,
+	// renewed while their apps ask for them (internal/apps/lanlease.go).
+	d.spawn("lan leases", d.engine.LeaseLoop)
 	// App containers have no restart policy, so Docker never starts one at
 	// boot ahead of its storage; fogd starts again one that exits.
 	d.spawn("app exits", d.engine.SuperviseLoop)
@@ -50,8 +53,9 @@ func (d *daemon) startRuntime() {
 	d.spawn("container stats", func(ctx context.Context) { d.engine.StatsLoop(ctx, 10*time.Second) })
 	// Host utilization ring for the dashboard's metrics ribbon.
 	d.spawn("host metrics", d.sampler.Loop)
-	// Daily docker-side garbage sweep (dangling images, build cache cap).
+	// Daily docker-side garbage sweep (dangling images), and the build caches' budget.
 	d.spawn("janitor", func(ctx context.Context) { d.jan.Loop(ctx, 24*time.Hour) })
+	d.spawn("builder caches", func(ctx context.Context) { d.jan.LoopBuilders(ctx, 24*time.Hour) })
 	// Database retention: every table's pruning rule, in one list.
 	jobs := retention.Store(d.st)
 	d.spawn("retention", func(ctx context.Context) { retention.Run(ctx, d.log, jobs) })

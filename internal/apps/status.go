@@ -124,6 +124,12 @@ func (e *Engine) Statuses(ctx context.Context, withStats bool) ([]AppStatus, err
 	domain, _ := e.Store.GetSetting(store.SettingBaseDomain)
 
 	deps, parents := dependencyLinks(list, specs)
+	// Read from disk, so it survives a fogd restart — but for the whole list
+	// in one call, from the specs above, not two queries and a walk per app.
+	var staged map[string]bool
+	if e.RestoresStaged != nil {
+		staged = e.RestoresStaged(list, specs)
+	}
 
 	out := make([]AppStatus, 0, len(list))
 	for _, a := range list {
@@ -151,9 +157,7 @@ func (e *Engine) Statuses(ctx context.Context, withStats bool) ([]AppStatus, err
 			st.State = "new"
 		}
 		st.Deploying = e.Deploying(a.Name)
-		if e.RestoreStaged != nil {
-			st.RestorePending = e.RestoreStaged(a.Name)
-		}
+		st.RestorePending = staged[a.Name]
 		if c, ok := byApp[a.Name]; ok {
 			st.State = c.State
 			st.Detail = c.Status

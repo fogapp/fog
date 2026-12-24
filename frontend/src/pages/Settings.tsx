@@ -1,5 +1,6 @@
 // Settings: the overview at /settings, and every page of every area at
-// /settings/<area>/<page> inside the frame that lists the area's pages.
+// /settings/<area>/<page> inside the frame that lists the area's pages —
+// or, for an area that is one page (Updates), at /settings/<area>.
 // This file is only the switch; each page lives in ./settings, and the
 // map of areas and pages is lib/settings.ts.
 
@@ -8,7 +9,7 @@ import { Navigate, useLocation, useParams } from "react-router-dom";
 import { Loading } from "../components/Async";
 import { paths } from "../lib/paths";
 import {
-  fromOldSettingsTab, fromSystemPath, settingsArea, settingsPage, type SettingsAreaId, type SettingsTo,
+  fromOldSettingsTab, fromSystemPath, settingsArea, settingsPage, settingsPageTo, type SettingsAreaId, type SettingsTo,
 } from "../lib/settings";
 import { awayTab } from "./settings/away/state";
 import { SettingsFrame } from "./settings/Frame";
@@ -20,8 +21,8 @@ type PageTo = Exclude<SettingsTo, SettingsAreaId>;
 // here is a compile error rather than a blank frame.
 const PAGES: Record<PageTo, LazyExoticComponent<ComponentType>> = {
   "server/about": lazy(() => import("./settings/About")),
-  "server/updates": lazy(() => import("./settings/Updates")),
   "server/docker": lazy(() => import("./settings/Docker")),
+  "updates/updates": lazy(() => import("./settings/Updates")),
   "server/power": lazy(() => import("./settings/Power")),
   "server/maintenance": lazy(() => import("./settings/Maintenance")),
   "server/activity": lazy(() => import("./settings/Activity")),
@@ -52,6 +53,7 @@ const fallback = <Loading label="Loading…" />;
 
 export default function Settings() {
   const { area: areaId = "", page: pageId = "" } = useParams();
+  const { hash } = useLocation();
   if (!areaId) {
     return (
       <Suspense fallback={fallback}>
@@ -67,8 +69,11 @@ export default function Settings() {
   if (areaId === "network" && pageId === "tunnel") return <Navigate to={awayTab("tunnel")} replace />;
   // v0.15.23's App list page is the Sidebar page now.
   if (areaId === "preferences" && pageId === "apps") return <Navigate to={paths.settings("preferences/sidebar")} replace />;
-  const page = settingsPage(areaId, pageId);
-  if (!page) return <Navigate to={paths.settings(`${area.id}/${area.pages[0].id}` as SettingsTo)} replace />;
+  // Updates was a page of Server until v0.15.44; it is an area of its own.
+  if (areaId === "server" && pageId === "updates") return <Navigate to={`${paths.settings("updates")}${hash}`} replace />;
+  const single = area.pages.length === 1;
+  const page = single ? area.pages[0] : settingsPage(areaId, pageId);
+  if (!page || (single && pageId)) return <Navigate to={paths.settings(settingsPageTo(area, page ?? area.pages[0]))} replace />;
   const Page = PAGES[`${area.id}/${page.id}` as PageTo];
   return (
     <SettingsFrame area={area} page={page}>

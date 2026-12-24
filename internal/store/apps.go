@@ -475,6 +475,20 @@ func (s *Store) SucceededDeployIDs(appID int64, limit int) ([]int64, error) {
 		WHERE app_id = ? AND status = 'succeeded' AND log != '' ORDER BY id DESC LIMIT ?`, appID, limit)
 }
 
+// DeployRanAlone tells when a deploy finished, and whether no other app was
+// deploying from git (building, so) at any time during it. Only the deploys
+// numbered near it are looked at: any that overlap it are among them, and
+// reading one walks past its log.
+func (s *Store) DeployRanAlone(deployID int64) (finishedAt string, alone bool, err error) {
+	err = s.rdb.QueryRow(`SELECT COALESCE(d.finished_at, ''), NOT EXISTS (
+			SELECT 1 FROM deploys o JOIN app_revisions r ON r.id = o.revision_id
+			WHERE o.id BETWEEN d.id - 20 AND d.id + 20 AND o.app_id != d.app_id
+				AND o.started_at < d.finished_at AND COALESCE(o.finished_at, '9') > d.started_at
+				AND r.spec LIKE '%"type":"git"%')
+		FROM deploys d WHERE d.id = ?`, deployID).Scan(&finishedAt, &alone)
+	return finishedAt, alone, err
+}
+
 // DeployLog returns one deploy's full build log, for the reader that needs
 // all of it (failure diagnosis) after a summary query served the rest.
 func (s *Store) DeployLog(deployID int64) (string, error) {

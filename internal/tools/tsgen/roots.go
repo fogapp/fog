@@ -84,6 +84,7 @@ var apiRoots = []root{
 	{"internal/apps", "Diagnosis", ""},
 	{"internal/apps", "ContainerFacts", "AppContainer"},
 	{"internal/apps", "Review", "AppReview"},
+	{"internal/apps", "HomeNetworkState", ""},
 	{"internal/server", "importResult", "AppImportResult"},
 	{"internal/store", "App", "AppRecord"},
 	{"internal/store", "AppRevision", ""},
@@ -207,6 +208,7 @@ var apiRoots = []root{
 	{"internal/store", "PGOutage", "PostgresOutage"},
 	{"internal/server", "signingKeyView", "SigningKey"},
 	{"internal/dnssync", "Status", "ReachStatus"},
+	{"internal/server", "rootAppResponse", "RootApp"},
 }
 
 // setupRoots are the fog-setup agent's API (internal/setup), for the

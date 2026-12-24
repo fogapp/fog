@@ -374,6 +374,9 @@ type AppNetworks struct {
 	gatewayIP string
 	auxName   string // the sidecar network, when known
 	lanName   string // the household LAN network, when a service is on it
+	// lanLeases are the addresses leased from the router for the services
+	// whose place on the LAN is leased, by service (lanlease.go).
+	lanLeases map[string]ServiceLease
 }
 
 // aux is the sidecar network's name.
@@ -567,9 +570,11 @@ func (e *Engine) prepareNetworks(ctx context.Context, name string, spec *AppSpec
 			return nil, err
 		}
 	}
-	if err := e.prepareLan(ctx, name, spec, specs); err != nil {
+	leases, err := e.prepareLan(ctx, name, spec, specs)
+	if err != nil {
 		return nil, err
 	}
+	nets.lanLeases = leases
 	return nets, nil
 }
 

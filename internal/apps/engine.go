@@ -53,6 +53,10 @@ type Engine struct {
 	// an app that asks for a place there (lanaccess.go). Nil reads the
 	// machine's own routes.
 	LanSegment func() (LanSegment, error)
+	// LanLeaser asks the router for the address of a service that leases
+	// its place on the LAN (lanlease.go). Nil speaks DHCP on the LAN's
+	// interface.
+	LanLeaser LanLeaser
 	// DevPermissiveProbe relaxes swap health checks on dev machines where
 	// container IPs aren't host-routable (Docker Desktop on macOS).
 	DevPermissiveProbe bool
@@ -82,12 +86,15 @@ type Engine struct {
 	// same way the managed data dir does, recoverable for as long as
 	// anything else in the trash is. Optional (a fogd without Drive).
 	TrashDriveFolder func(appName string) error
-	// RestoreStaged reports whether an armed restore is waiting in the app's
-	// volumes, so status can show it and the UI can offer to cancel it (wired
-	// to the backup manager, which owns the staging layout).
-	RestoreStaged func(appName string) bool
+	// RestoresStaged reports, by app name, whether an armed restore is
+	// waiting in each listed app's volumes, so status can show it and the UI
+	// can offer to cancel it (wired to the backup manager, which owns the
+	// staging layout). specs is LatestSpecs' batch: the status poll already
+	// holds it, and one question for the whole list keeps the poll from
+	// costing queries and volume walks one app after another.
+	RestoresStaged func(list []store.App, specs map[int64]*AppSpec) map[string]bool
 	// StageArtifact arms a delegated app's restore from an artifact file, to
-	// run on its next boot (wired to the backup manager, like RestoreStaged).
+	// run on its next boot (wired to the backup manager, like RestoresStaged).
 	// DeployRecovered needs it; nothing else does.
 	StageArtifact func(appName string, spec *AppSpec, artifactPath string, confirmIdentity, forgetSecrets bool, stagedBy string) error
 	// AnswersBackupContract asks the running app for its backup descriptor
@@ -136,6 +143,12 @@ type Engine struct {
 	// exited by then was stopped on purpose, and stays down until fog
 	// starts it (superviseExits).
 	stoppedAt sync.Map
+	// upSince: app name -> when fog last began bringing its containers up
+	// since fogd started (unix nanoseconds; bringUp). A container that
+	// exits after that didn't go down with the host either, though the
+	// boot pass may still be at work on the apps after it
+	// (superviseExits).
+	upSince sync.Map
 	// supervised: container ID -> exitState, fogd's restarts of it.
 	supervised sync.Map
 	// grandfatherMu runs the one-time upgrade passes once, first.

@@ -415,7 +415,7 @@ func (s *Server) handleLiveDeploys(w http.ResponseWriter, r *http.Request) {
 		if stage == "" {
 			continue // finished between the two reads
 		}
-		v := liveDeployView{App: name, Stage: stage}
+		v := liveDeployView{App: name, Stage: stage, Queued: stage == apps.StageBuildQueued}
 		if app, err := s.store.AppByName(name); err == nil {
 			started, typical, err := s.store.DeployTiming(app.ID)
 			if err == nil {
@@ -438,10 +438,12 @@ type liveDeploysResponse struct {
 
 // liveDeployView is one app's in-flight operation. ElapsedMs is absent until
 // the operation reaches its deploy (an update snapshots and pulls first);
-// TypicalMs is 0 before the app's first successful deploy.
+// TypicalMs is 0 before the app's first successful deploy. Queued says its
+// build is waiting for other apps' builds to finish.
 type liveDeployView struct {
 	App       string `json:"app"`
 	Stage     string `json:"stage"`
+	Queued    bool   `json:"queued,omitempty"`
 	ElapsedMs int64  `json:"elapsedMs,omitempty"`
 	TypicalMs int64  `json:"typicalMs,omitempty"`
 }
@@ -518,6 +520,11 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 		if gi, err := s.engine.GitInfo(app.ID, app.Name); err == nil {
 			resp["git"] = gi
 		}
+	}
+	// A process the app says does more on the home network: the switch
+	// that gives it a place there (home_network_handlers.go).
+	if offer := s.homeNetworkOffer(app, spec); offer.Process != "" {
+		resp["homeNetwork"] = s.engine.HomeNetwork(app, spec, offer.Process, offer.Why)
 	}
 	// A manifest has been applied to it from outside (admin_handlers.go):
 	// the next apply puts back whatever of it is changed here.

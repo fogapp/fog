@@ -3,7 +3,7 @@
 // nobody has opened since they last came back. Opening one in the Inbox
 // takes it off the badge (useMarkViewed); it stays on its tab's count
 // until it is resolved. Feedback, and fog's own releases, have their own
-// homes — the Inbox's Feedback tab, and Settings › Server › Updates.
+// homes — the Inbox's Feedback tab, and Settings › Updates.
 
 import { useState } from "react";
 import { Popover } from "radix-ui";

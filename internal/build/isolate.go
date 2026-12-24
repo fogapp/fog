@@ -21,7 +21,9 @@ package build
 // garbage collection keeps cache mounts — a Go build cache, npm's and
 // bundler's downloads — for a month rather than BuildKit's default two
 // days and half a gigabyte, so a Dockerfile that uses them gains from it.
-// The janitor holds every builder to its share of the disk either way.
+// How much of the disk the caches may hold is the janitor's to decide, for
+// all the builders together (internal/janitor/builders.go). It also names the
+// one registry a builder may ask over plain HTTP (plainHTTPHost).
 //
 // Where that can't be had (no buildx plugin, or its builder image can't be
 // fetched), fog falls back to the shared builder — one build at a time, and
@@ -32,8 +34,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +64,11 @@ func (b *Builder) isolate(ctx context.Context, app string, log io.Writer) ([]str
 	ensure := b.ensureBuilder
 	if ensure == nil {
 		ensure = func(ctx context.Context, app string) error {
-			return ensureBuilder(ctx, app, filepath.Join(b.DataDir, "builds", "buildkitd.toml"))
+			var registry string
+			if b.Source != nil {
+				registry = plainHTTPHost(b.Source())
+			}
+			return ensureBuilder(ctx, app, filepath.Join(b.DataDir, "builds", "buildkitd.toml"), registry)
 		}
 	}
 	err := ensure(ctx, app)
@@ -71,7 +79,13 @@ func (b *Builder) isolate(ctx context.Context, app string, log io.Writer) ([]str
 		// and the next build on it boots it again. The deploy holds the
 		// app's lock, as the janitor does, so no other build is on it.
 		return []string{"buildx", "build", "--builder", BuilderName(app), "--load"}, func() {
-			stopBuilder(context.WithoutCancel(ctx), app)
+			ctx := context.WithoutCancel(ctx)
+			if b.Trim != nil {
+				trimCtx, cancel := context.WithTimeout(ctx, time.Minute)
+				b.Trim(trimCtx, app)
+				cancel()
+			}
+			stopBuilder(ctx, app)
 		}
 	}
 	fmt.Fprintf(log, "note: no builder of %s's own (%v); building on the shared one, its cache emptied first\n", app, err)
@@ -94,11 +108,16 @@ const builderFlags = "--oci-worker-net bridge"
 // builder's (env.FOG_BUILDER, which buildkitd ignores), so a builder made by
 // an older fog — on Docker's default bridge, or without builderConfig — is
 // told apart and made again. Bump it when builderConfig or the flags change.
-const builderVersion = "2"
+const builderVersion = "3"
 
 // builderConfig is the buildkitd.toml every app's builder runs with. Naming
 // any policy replaces all of BuildKit's defaults, so the last two restate
-// them.
+// them, but for the free space they ask for. Each builder sees only its own
+// cache and the whole disk, and to free what the disk lacks it gives up all
+// it has: BuildKit's 20% had every builder on a disk 83% full empty itself as
+// it booted, before each build. So minFreeSpace is only the last resort of a
+// disk about to fill, and an amount rather than a share, which on a large
+// disk is far from full. Keeping room before that is the janitor's.
 const builderConfig = `# Written by fog for every app's builder (internal/build/isolate.go).
 [worker.oci]
   gc = true
@@ -119,22 +138,60 @@ const builderConfig = `# Written by fog for every app's builder (internal/build/
   [[worker.oci.gcpolicy]]
     keepDuration = "1440h"
     maxUsedSpace = "50%"
-    minFreeSpace = "20%"
+    minFreeSpace = "5GB"
 
   [[worker.oci.gcpolicy]]
     all = true
     maxUsedSpace = "50%"
-    minFreeSpace = "20%"
+    minFreeSpace = "5GB"
 `
 
+// registryHost is a host, with or without a port, that is safe to write into
+// a builder's config and its driver options as it stands.
+var registryHost = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$`)
+
+// plainHTTPHost is the host of source, the address fog updates itself from,
+// when that is plain HTTP, or "". A household's own git server is often HTTP
+// only and keeps images too, and BuildKit asks any registry but localhost for
+// HTTPS unless told otherwise. The operator has already told fog to use this
+// one host over HTTP, so it is the only one builders are told of.
+func plainHTTPHost(source string) string {
+	u, err := url.Parse(source)
+	if err != nil || u.Scheme != "http" || !registryHost.MatchString(u.Host) {
+		return ""
+	}
+	return u.Host
+}
+
+// configFor is builderConfig, with registry (if any) asked over plain HTTP.
+func configFor(registry string) string {
+	if registry == "" {
+		return builderConfig
+	}
+	return builderConfig + fmt.Sprintf(`
+# The host fog updates from is plain HTTP, so images it keeps are too.
+[registry.%q]
+  http = true
+`, registry)
+}
+
+// versionFor marks a builder made with configFor(registry): one made for
+// another registry, or for none, is made again.
+func versionFor(registry string) string {
+	if registry == "" {
+		return builderVersion
+	}
+	return builderVersion + "+" + registry
+}
+
 // ensureBuilder makes app's builder if it isn't there, on its own network
-// and with builderConfig (written to configPath). One an older fog made is
-// made again with its cache kept: what changed is how the builder runs, not
-// what it has built.
-func ensureBuilder(ctx context.Context, app, configPath string) error {
+// and with configFor(registry) (written to configPath). One an older fog made
+// is made again with its cache kept: what changed is how the builder runs,
+// not what it has built.
+func ensureBuilder(ctx context.Context, app, configPath, registry string) error {
 	name := BuilderName(app)
 	if out, err := execx.Output(ctx, "docker", "buildx", "inspect", name); err == nil {
-		if builderCurrent(out, name) {
+		if builderCurrent(out, name, registry) {
 			return nil
 		}
 		if _, err := execx.Output(ctx, "docker", "buildx", "rm", "--keep-state", "--force", name); err != nil {
@@ -152,22 +209,22 @@ func ensureBuilder(ctx context.Context, app, configPath string) error {
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
 		return err
 	}
-	if err := fsx.WriteFileAtomic(configPath, []byte(builderConfig), 0o600); err != nil {
+	if err := fsx.WriteFileAtomic(configPath, []byte(configFor(registry)), 0o600); err != nil {
 		return fmt.Errorf("writing the builder's config: %w", err)
 	}
 	_, err := execx.Output(ctx, "docker", "buildx", "create", "--name", name,
 		"--driver", "docker-container", "--driver-opt", "network="+name,
-		"--driver-opt", "env.FOG_BUILDER="+builderVersion,
+		"--driver-opt", "env.FOG_BUILDER="+versionFor(registry),
 		"--buildkitd-flags", builderFlags, "--buildkitd-config", configPath, "--bootstrap")
 	return err
 }
 
 // builderCurrent reports whether buildx's description of builder name says
 // it is the builder this fog makes: on its own network, every RUN step on
-// the inner bridge, and made at builderVersion.
-func builderCurrent(inspect, name string) bool {
+// the inner bridge, and made at builderVersion for registry.
+func builderCurrent(inspect, name, registry string) bool {
 	return strings.Contains(inspect, `network="`+name+`"`) && strings.Contains(inspect, builderFlags) &&
-		strings.Contains(inspect, `env.FOG_BUILDER="`+builderVersion+`"`)
+		strings.Contains(inspect, `env.FOG_BUILDER="`+versionFor(registry)+`"`)
 }
 
 // stopBuilder stops app's builder, keeping its cache.

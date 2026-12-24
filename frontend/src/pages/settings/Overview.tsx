@@ -15,7 +15,7 @@ import { formatBytes } from "../../lib/format";
 import { plainLine } from "../../lib/plainLine";
 import { paths } from "../../lib/paths";
 import { awayTab } from "./away/state";
-import { SETTINGS_AREAS, type SettingsAreaId, type SettingsTo } from "../../lib/settings";
+import { SETTINGS_AREAS, settingsPageTo, type SettingsAreaId } from "../../lib/settings";
 import { Dot } from "../app/cockpit";
 import { useDependencies } from "./ContainerFacts";
 import { useDomainStatus } from "./Domain";
@@ -40,7 +40,7 @@ export default function Overview() {
 // A card lists its rows in the order its pages are listed, so the card
 // and the submenu read the same way down.
 function inPageOrder(area: (typeof SETTINGS_AREAS)[number], rows: Row[]): Row[] {
-  const at = (r: Row) => area.pages.findIndex((p) => r.to.split("#")[0] === paths.settings(`${area.id}/${p.id}` as SettingsTo));
+  const at = (r: Row) => area.pages.findIndex((p) => r.to.split("#")[0] === paths.settings(settingsPageTo(area, p)));
   return [...rows].sort((a, b) => at(a) - at(b));
 }
 
@@ -169,10 +169,10 @@ function useRows(): Row[] {
     const s = settings.data;
     const src = s?.update_base_url?.trim() ?? "";
     rows.push({
-      area: "server", name: "Release repository", role: "Where fog's own updates come from",
+      area: "updates", name: "Release repository", role: "Where fog's own updates come from",
       tone: !s ? "unknown" : "ok",
       status: !s ? (settings.isError ? "status unavailable" : "checking…") : src ? src.replace(/^https?:\/\//, "") : "the default repository",
-      to: paths.settings("server/updates", "fog"),
+      to: paths.settings("updates", "fog"),
     });
   }
   {
@@ -298,13 +298,13 @@ function AreaCard({ area, rows }: { area: (typeof SETTINGS_AREAS)[number]; rows:
           </li>
         ))}
       </ul>
-      <nav aria-label={`${area.label} pages`} className="flex flex-wrap gap-x-3 gap-y-1 border-t border-hair px-[18px] py-3 text-hint">
+      {area.pages.length > 1 && <nav aria-label={`${area.label} pages`} className="flex flex-wrap gap-x-3 gap-y-1 border-t border-hair px-[18px] py-3 text-hint">
         {area.pages.map((p) => (
-          <Link key={p.id} to={paths.settings(`${area.id}/${p.id}` as SettingsTo)} className="text-ink-muted hover:text-ink">
+          <Link key={p.id} to={paths.settings(settingsPageTo(area, p))} className="text-ink-muted hover:text-ink">
             {p.label}
           </Link>
         ))}
-      </nav>
+      </nav>}
     </section>
   );
 }

@@ -379,11 +379,16 @@ func (w *world) entry(consumer *store.App, spec *apps.AppSpec, name string, want
 	if len(mine) > 0 || usesApp(spec, name) {
 		e.State = StateConnected
 	}
-	var expired bool
+	var expired, approved bool
 	for _, in := range mine {
 		if in.State == store.IntegrationPending {
 			e.State = StatePending
-			expired = expired || consentExpired(in)
+			// Its return state spent: approved, and being set (Finish).
+			if in.ReturnDigest == "" {
+				approved = true
+			} else {
+				expired = expired || consentExpired(in)
+			}
 		}
 		if e.ConnectedAt == "" || in.CreatedAt < e.ConnectedAt {
 			e.ConnectedAt, e.ConnectedBy = in.CreatedAt, in.CreatedBy
@@ -400,6 +405,8 @@ func (w *world) entry(consumer *store.App, spec *apps.AppSpec, name string, want
 	switch {
 	case expired:
 		e.Problem = "Nobody approved this in " + name + " in time — cancel it and connect again"
+	case approved:
+		e.Problem = "Approved in " + name + " — connecting once " + consumer.Name + " is free (a deploy of it may be under way)"
 	case e.State == StatePending:
 		e.Problem = "Waiting for someone to approve this in " + name
 	case !installed:
@@ -1040,15 +1047,47 @@ type Returned struct {
 	// asked for a redeploy when they connected.
 	Connected bool
 	Deploy    bool
+	// claimed is the credential fog took from the provider and has yet to
+	// set (Finish).
+	claimed *claimed
 }
 
-// Return finishes a consent offer when the provider sends the person back:
-// state names the pending connection, approved is their answer. Approved,
-// fog claims the credential once and applies it; otherwise, or when that
-// fails, the request is revoked and forgotten.
+// Claimed is whether Return took a credential that Finish has yet to set.
+func (r Returned) Claimed() bool { return r.claimed != nil }
+
+// Provider is the app the consent was asked of.
+func (r Returned) Provider() string {
+	if r.claimed == nil {
+		return ""
+	}
+	return r.claimed.in.Provider
+}
+
+type claimed struct {
+	in       store.Integration
+	prov     *store.App
+	conn     *apps.Connection
+	offer    *apps.Offer
+	secrets  map[string]string
+	consumer *store.App
+}
+
+// Return answers a consent offer when the provider sends the person back:
+// state names the pending connection, approved is their answer. The state
+// is spent first, so a reload acts on nothing. Approved, fog claims the
+// credential (once: the provider hands it over only once) and answers it
+// Claimed, for Finish to set; declined, or when the claim fails, the
+// request is revoked and forgotten.
+//
+// Claiming is quick; setting can wait behind a deploy of the consumer that
+// holds its lock, which is why it is a step of its own.
 func (s *Service) Return(ctx context.Context, state string, approved bool, actor string) Returned {
-	in, err := s.Store.IntegrationByReturnDigest(auth.DigestToken(state))
+	digest := auth.DigestToken(state)
+	in, err := s.Store.IntegrationByReturnDigest(digest)
 	if err != nil {
+		return Returned{}
+	}
+	if spent, err := s.Store.SpendIntegrationReturn(in.ID, digest); err != nil || !spent {
 		return Returned{}
 	}
 	consumer, err := s.Store.AppByID(in.AppID)
@@ -1056,24 +1095,17 @@ func (s *Service) Return(ctx context.Context, state string, approved bool, actor
 		return Returned{}
 	}
 	prov, provErr := s.Store.AppByName(in.Provider)
-	fail := func(outcome string) Returned {
-		if provErr == nil && Running(prov) {
-			s.revoke(ctx, prov, in.RemoteID)
-		}
-		if err := s.Store.DeleteIntegration(in.ID); err != nil {
-			s.Log.Warn("integration: forget", "app", consumer.Name, "err", err)
-		}
-		return Returned{Consumer: consumer, Outcome: outcome}
+	if provErr != nil {
+		prov = nil
 	}
 	if !approved {
 		s.audit(actor, "app.integration.declined", consumer.Name, map[string]any{"provider": in.Provider, "offer": in.Offer})
-		return fail("declined=" + url.QueryEscape(in.Provider))
+		return s.forget(ctx, *in, prov, consumer, "declined="+url.QueryEscape(in.Provider))
 	}
 	failed := func(err error) Returned {
-		s.Log.Warn("integration: claim", "app", consumer.Name, "provider", in.Provider, "err", err)
-		return fail("error=" + url.QueryEscape(err.Error()))
+		return s.failed(ctx, *in, prov, consumer, err)
 	}
-	if provErr != nil {
+	if prov == nil {
 		return failed(fmt.Errorf("%s is no longer installed", in.Provider))
 	}
 	if s.Specs == nil {
@@ -1095,22 +1127,57 @@ func (s *Service) Return(ctx context.Context, state string, approved bool, actor
 	if err != nil {
 		return failed(fmt.Errorf("%s wouldn't finish connecting: %v", in.Provider, err))
 	}
-	var claimed struct {
+	var got struct {
 		Secrets map[string]string `json:"secrets"`
 	}
-	if err := json.Unmarshal(raw, &claimed); err != nil {
+	if err := json.Unmarshal(raw, &got); err != nil {
 		return failed(fmt.Errorf("%s answered something unreadable", in.Provider))
 	}
-	set, err := s.apply(ctx, consumer, in.Provider, conn, []*apps.Offer{offer},
-		map[string]mint{offer.ID: {id: in.RemoteID, secrets: claimed.Secrets}}, false, actor)
+	return Returned{Consumer: consumer, Deploy: in.Deploy,
+		claimed: &claimed{in: *in, prov: prov, conn: conn, offer: offer, secrets: got.Secrets, consumer: consumer}}
+}
+
+// Finish sets the credential Return claimed in the consumer's spec and
+// records the connection. It waits for the consumer's lock, so a deploy of
+// it that is under way holds it up. Cancelled meanwhile (Disconnect), it
+// revokes what it claimed and sets nothing.
+func (s *Service) Finish(ctx context.Context, ret Returned, actor string) Returned {
+	c := ret.claimed
+	if c == nil {
+		return ret
+	}
+	if _, err := s.Store.IntegrationByID(c.in.ID); err != nil {
+		s.Log.Warn("integration: cancelled while connecting", "app", c.consumer.Name, "provider", c.in.Provider)
+		s.revoke(ctx, c.prov, c.in.RemoteID)
+		return Returned{Consumer: c.consumer, Outcome: "error=" + url.QueryEscape("The connection was cancelled before it was set")}
+	}
+	set, err := s.apply(ctx, c.consumer, c.in.Provider, c.conn, []*apps.Offer{c.offer},
+		map[string]mint{c.offer.ID: {id: c.in.RemoteID, secrets: c.secrets}}, false, actor)
 	if err != nil {
-		return failed(err)
+		return s.failed(ctx, c.in, c.prov, c.consumer, err)
 	}
-	if err := s.Store.MarkIntegrationConnected(in.ID, set[offer.ID].env, set[offer.ID].secrets); err != nil {
-		return failed(err)
+	if err := s.Store.MarkIntegrationConnected(c.in.ID, set[c.offer.ID].env, set[c.offer.ID].secrets); err != nil {
+		return s.failed(ctx, c.in, c.prov, c.consumer, err)
 	}
-	s.audit(actor, "app.integration.connect", consumer.Name, map[string]any{"provider": in.Provider, "offers": []string{in.Offer}})
-	return Returned{Consumer: consumer, Outcome: "connected=" + url.QueryEscape(in.Provider), Connected: true, Deploy: in.Deploy}
+	s.audit(actor, "app.integration.connect", c.consumer.Name, map[string]any{"provider": c.in.Provider, "offers": []string{c.in.Offer}})
+	return Returned{Consumer: c.consumer, Outcome: "connected=" + url.QueryEscape(c.in.Provider), Connected: true, Deploy: c.in.Deploy}
+}
+
+// failed gives up on a consent request that could not be finished.
+func (s *Service) failed(ctx context.Context, in store.Integration, prov, consumer *store.App, err error) Returned {
+	s.Log.Warn("integration: claim", "app", consumer.Name, "provider", in.Provider, "err", err)
+	return s.forget(ctx, in, prov, consumer, "error="+url.QueryEscape(err.Error()))
+}
+
+// forget revokes a consent request at the provider and drops it here.
+func (s *Service) forget(ctx context.Context, in store.Integration, prov, consumer *store.App, outcome string) Returned {
+	if prov != nil && Running(prov) {
+		s.revoke(ctx, prov, in.RemoteID)
+	}
+	if err := s.Store.DeleteIntegration(in.ID); err != nil {
+		s.Log.Warn("integration: forget", "app", consumer.Name, "err", err)
+	}
+	return Returned{Consumer: consumer, Outcome: outcome}
 }
 
 // Disconnect undoes everything connecting consumer to provider did: each

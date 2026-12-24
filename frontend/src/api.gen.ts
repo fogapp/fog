@@ -948,6 +948,17 @@ export interface AppReview {
   leftovers: string[];
 }
 
+// HomeNetworkState is the home-network switch as an app's page shows it.
+export interface HomeNetworkState {
+  // Process and Why are what the app's fog.yaml says (homeNetwork).
+  process: string;
+  why: string;
+  on: boolean;
+  // Address is where the process sits on the LAN now, when fog knows:
+  // its fixed address, or the one leased for it.
+  address?: string;
+}
+
 // importResult is what an import, or a look at a held app's review,
 // answers: the review of one revision, and whether it still waits for a
 // confirmation.
@@ -2702,6 +2713,15 @@ export interface ReachStatus {
   confirmedAt?: string;
   lastAction?: "created" | "updated" | "ok";
   lastError?: string;
+  // RootRecordIP is what the base domain's own record was last confirmed
+  // to hold, while an app is chosen for the domain (store.SettingRootApp);
+  // RootRecordError says why it could not be. Fog keeps that record only
+  // while an app is chosen, and leaves it alone after.
+  rootRecordIp?: string;
+  rootRecordError?: string;
+  // RootRecordTunnel: the domain's record is a Cloudflare Tunnel's, so
+  // fog leaves it to the tunnel (cloudflare.EnsureRootAddress).
+  rootRecordTunnel?: boolean;
   failing: boolean; // the streak has crossed the notice threshold
   // NAT is "none" (this box holds the public address), "nat" (one
   // router between us and the internet), "cgnat" (the ISP NATs too —
@@ -2727,6 +2747,25 @@ export interface ReachStatus {
   // simply held by another device — nearly always the router's own
   // admin page, which is also why UPnP/NAT-PMP refused to map it.
   hairpinAnswerer?: string;
+}
+
+export interface RootApp {
+  domain: string;
+  // App is the app chosen, "" for none.
+  app: string;
+  // Target is where the domain redirects now, as the proxy serves it;
+  // Problem says why it redirects nowhere although an app is chosen.
+  target?: string;
+  problem?: string;
+  // Candidates are the apps that have an address to send people to.
+  candidates: RootAppCandidate[];
+  // The domain's own DNS record, as the keeper last found it.
+  recordIp?: string;
+  recordError?: string;
+  recordTunnel?: boolean;
+  desiredIp?: string;
+  // DNSManaged: fog holds a Cloudflare token and keeps the records.
+  dnsManaged: boolean;
 }
 
 // ManifestChange is one line of what bringing an app up to date with its
@@ -3683,10 +3722,12 @@ export interface DeployStatusLast {
 
 // liveDeployView is one app's in-flight operation. ElapsedMs is absent until
 // the operation reaches its deploy (an update snapshots and pulls first);
-// TypicalMs is 0 before the app's first successful deploy.
+// TypicalMs is 0 before the app's first successful deploy. Queued says its
+// build is waiting for other apps' builds to finish.
 export interface LiveDeployView {
   app: string;
   stage: string;
+  queued?: boolean;
   elapsedMs?: number;
   typicalMs?: number;
 }
@@ -3824,6 +3865,13 @@ export interface ReachBeacon {
   publicIp?: string;
 }
 
+// rootAppCandidate is an app the domain could send people to, at the
+// address it would send them to.
+export interface RootAppCandidate {
+  name: string;
+  url: string;
+}
+
 // ConfigChange is one app's part of a config proposal: an RFC 7396 merge
 // patch against its newest spec. A key set to null removes it.
 export interface ConfigChange {
@@ -3890,11 +3938,17 @@ export interface DevopIssue {
   fix?: DevopFix;
 }
 
-// LanAccess puts a service on the household LAN at Address.
+// LanAccess puts a service on the household LAN: at Address, or at one
+// fog leases from the router for it (Lease).
 export interface LanAccess {
   // Address is the service's own IPv4 address on the LAN: one the
   // router's DHCP will never hand out, and that nothing else holds.
-  address: string;
+  address?: string;
+  // Lease has fog ask the router's DHCP for the address instead, under a
+  // MAC address of the service's own, and keep renewing it (lanlease.go).
+  // The router then never hands the address to anything else. A leased
+  // service is acknowledged by its name, not an address.
+  lease?: boolean;
 }
 
 // Device is one host device handed to a service.

@@ -113,7 +113,7 @@ alone is enough:
 
 The restored fogd posts the failure to the Inbox — which version failed,
 and its last log lines — and marks that version ignored, so the update
-prompt stops offering it; Settings › Server › Updates can still apply it on
+prompt stops offering it; Settings › Updates can still apply it on
 purpose. It can't loop: the marker is claimed before anything is restored,
 so an update is rolled back at most once, nothing re-applies an update by
 itself, and the guard only ever swaps the exact pair of binaries the marker

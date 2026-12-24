@@ -17,7 +17,7 @@ import SettingsLink from "../../../components/SettingsLink";
 import { timeAgo } from "../../../lib/format";
 import { useApps } from "../../../lib/useApps";
 import { useErrorLine } from "../../../lib/useErrorLine";
-import { settingsQuery, tunnelQuery } from "../../../queries";
+import { rootAppQuery, settingsQuery, tunnelQuery } from "../../../queries";
 import { Check, Checks, OutLink, Part, Verdict, mono } from "./parts";
 import { tunnelStanding, useAway, useTunnel } from "./state";
 
@@ -198,6 +198,7 @@ function Setup({ st, socket, tunnelHosts, known }: { st?: TunnelStatus; socket: 
 function Hostnames({ socket, tunnelHosts, known }: { socket: string; tunnelHosts: TunnelHostname[]; known: boolean }) {
   const settings = useQuery(settingsQuery);
   const apps = useApps();
+  const root = useQuery(rootAppQuery);
   if (!settings.data || !apps.data) return null;
   const domain = settings.data.base_domain;
   if (!domain) {
@@ -209,7 +210,9 @@ function Hostnames({ socket, tunnelHosts, known }: { socket: string; tunnelHosts
     );
   }
   // Straight from the status rows, which already resolve custom hosts.
-  const all = ["fog." + domain, ...apps.data.flatMap((a) => a.hosts ?? [])];
+  // The domain itself, once it sends people to an app.
+  const rootOn = !!root.data?.app;
+  const all = ["fog." + domain, ...(rootOn ? [domain] : []), ...apps.data.flatMap((a) => a.hosts ?? [])];
   const inTunnel = new Set(tunnelHosts.map((h) => h.hostname));
   const missing = known ? all.filter((h) => !inTunnel.has(h)) : all;
   return (
@@ -217,7 +220,10 @@ function Hostnames({ socket, tunnelHosts, known }: { socket: string; tunnelHosts
       <p className="text-sm font-medium text-ink">Add a name to the tunnel</p>
       <ol className="list-decimal space-y-1.5 pl-5 text-sm text-ink-muted">
         <li>In Cloudflare, open your tunnel and choose <span className="text-ink">Public hostnames → Add a public hostname</span>.</li>
-        <li>Enter the name's subdomain, and pick <span className={mono}>{domain}</span> as the domain.</li>
+        <li>
+          Enter the name's subdomain, and pick <span className={mono}>{domain}</span> as the domain
+          {rootOn && <> (for <span className={mono}>{domain}</span> itself, leave the subdomain empty)</>}.
+        </li>
         <li>
           Set the service type to <span className="text-ink">UNIX</span> and paste this path:
           <SocketPath socket={socket} />
@@ -231,6 +237,13 @@ function Hostnames({ socket, tunnelHosts, known }: { socket: string; tunnelHosts
         </p>
       ) : (
         <p className="text-xs text-ink-muted">Every name fog serves is in the tunnel.</p>
+      )}
+      {rootOn && missing.includes(domain) && (
+        <p className="text-xs text-ink-muted">
+          For <span className="font-mono">{domain}</span> itself, Cloudflare first says a record already exists: fog keeps
+          one there so the domain works at home. Delete that A record under your domain's{" "}
+          <span className="text-ink">DNS → Records</span>, then save the hostname again. Fog leaves the tunnel's record alone.
+        </p>
       )}
       <p className="text-xs text-ink-muted">
         Add <span className="font-mono">fog.{domain}</span> if you want fog itself, and apps that sign in through it,

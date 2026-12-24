@@ -188,21 +188,54 @@ func addressType(t string) bool { return t == "A" || t == "AAAA" || t == "CNAME"
 // nondeterministically, which is exactly the drift this package exists to
 // prevent. Returns what it did: "created", "updated", or "ok".
 func (c *Client) EnsureWildcard(ctx context.Context, zoneID, domain, ip string, ttl int) (string, error) {
+	return c.EnsureAddress(ctx, zoneID, "*."+domain, ip, ttl)
+}
+
+// ActionTunnel is EnsureRootAddress's answer when the name is a tunnel's.
+const ActionTunnel = "tunnel"
+
+// EnsureRootAddress is EnsureAddress for the base domain's own name, which
+// a Cloudflare Tunnel may carry: a tunnel's public hostname is a proxied
+// CNAME to <id>.cfargotunnel.com, and for an app's name it simply beats
+// the wildcard. The domain has no wildcard beneath it, so the same CNAME
+// sits on the very name fog would keep — and replacing it with an A
+// record takes the domain out of the tunnel. A tunnel's record is left as
+// it is, and ActionTunnel returned.
+func (c *Client) EnsureRootAddress(ctx context.Context, zoneID, name, ip string, ttl int) (string, error) {
+	var records []Record
+	if err := c.do(ctx, "GET", "/zones/"+zoneID+"/dns_records?per_page=100&name="+url.QueryEscape(name), nil, &records); err != nil {
+		return "", err
+	}
+	for _, r := range records {
+		if r.Name == name && TunnelRecord(r) {
+			return ActionTunnel, nil
+		}
+	}
+	return c.EnsureAddress(ctx, zoneID, name, ip, ttl)
+}
+
+// TunnelRecord reports whether r is a Cloudflare Tunnel's public hostname.
+func TunnelRecord(r Record) bool {
+	return r.Type == "CNAME" && strings.HasSuffix(strings.ToLower(strings.TrimSuffix(r.Content, ".")), ".cfargotunnel.com")
+}
+
+// EnsureAddress is EnsureWildcard for any one name: the base domain's own
+// record, when an app is chosen for it, is kept the same way.
+func (c *Client) EnsureAddress(ctx context.Context, zoneID, name, ip string, ttl int) (string, error) {
 	if ttl <= 0 {
 		ttl = TTLLAN
 	}
-	wildcard := "*." + domain
-	// Only the wildcard's own records: one request, however big the zone.
+	// Only the name's own records: one request, however big the zone.
 	var records []Record
-	if err := c.do(ctx, "GET", "/zones/"+zoneID+"/dns_records?per_page=100&name="+url.QueryEscape(wildcard), nil, &records); err != nil {
+	if err := c.do(ctx, "GET", "/zones/"+zoneID+"/dns_records?per_page=100&name="+url.QueryEscape(name), nil, &records); err != nil {
 		return "", err
 	}
 	var target *Record
 	deleted := false
 	for i := range records {
 		r := &records[i]
-		if r.Name != wildcard || !addressType(r.Type) {
-			// A TXT or MX on the wildcard is someone's deliberate record,
+		if r.Name != name || !addressType(r.Type) {
+			// A TXT or MX on the name is someone's deliberate record,
 			// not an address that could shadow ours.
 			continue
 		}
@@ -215,7 +248,7 @@ func (c *Client) EnsureWildcard(ctx context.Context, zoneID, domain, ip string, 
 		}
 		deleted = true
 	}
-	body := map[string]any{"type": "A", "name": wildcard, "content": ip, "proxied": false, "ttl": ttl}
+	body := map[string]any{"type": "A", "name": name, "content": ip, "proxied": false, "ttl": ttl}
 	switch {
 	case target == nil:
 		if err := c.do(ctx, "POST", "/zones/"+zoneID+"/dns_records", body, nil); err != nil {

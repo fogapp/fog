@@ -262,9 +262,14 @@ is not enough:
 4. Approved, fog claims the credential once with `POST
    /fog/integrations/{id}/claim`, which answers `{"secrets": {…}}` as a
    mint would. A provider answers `409` while nobody has approved, and
-   refuses a second claim. Fog then applies it like any other connection
-   and lands the person back on the Integrations tab. Declined, or on any
-   failure, fog revokes the id and forgets it.
+   refuses a second claim. Fog spends the `state` before it claims, so a
+   reload of `return_to` claims nothing twice. Fog then applies it like
+   any other connection and lands the person back on the Integrations
+   tab. Applying waits for the consumer, which a deploy of it under way
+   holds until it finishes: past a few seconds the person lands on the
+   tab with `?connecting=<provider>`, and fog applies it and redeploys
+   once the consumer is free. Declined, or on any failure, fog revokes
+   the id and forgets it.
 
 A pending connection shows as waiting, and can be cancelled. After 30
 minutes it has expired, and connecting again replaces it.

@@ -4,7 +4,8 @@
 // needs from that one — credentials minted for it alone, access to the
 // app — and redeploys it. What gets set where stays off this page.
 // An app a person must approve sends the operator to its page, which sends
-// them back here (?connected=, ?declined=, ?error=).
+// them back here (?connected=, ?declined=, ?error=, or ?connecting= when
+// setting it has to wait for a deploy of this app under way).
 // Several can be ticked and connected together, with one redeploy after
 // them all — all but those asking approval, which go one at a time.
 //
@@ -41,7 +42,7 @@ function readAsk(name: string, params: URLSearchParams): Ask | null {
   const provider = params.get("connect");
   if (provider) return { provider, to: params.get("return_to") ?? "" };
   // Only on the way back from the provider; an ask abandoned there is over.
-  if (!(params.has("connected") || params.has("declined") || params.has("error"))) return null;
+  if (!(params.has("connected") || params.has("declined") || params.has("error") || params.has("connecting"))) return null;
   // Read and left in place: React may run a state initializer twice. The
   // effect that reads how the approval went forgets it.
   try {
@@ -106,8 +107,13 @@ export function IntegrationsTab({ name, onSaved, awaitDeploy }: {
   // Back from a provider's approval page: say how it went, once.
   useEffect(() => {
     const connected = params.get("connected"), declined = params.get("declined"), failed = params.get("error");
-    if (!connected && !declined && !failed) return;
+    const connecting = params.get("connecting");
+    if (!connected && !declined && !failed && !connecting) return;
     forgetAsk(name);
+    if (connecting) {
+      setNote(`Approved in ${titleOf(connecting)}. ${name} is busy — a deploy of it is under way — so fog connects it as soon as that finishes, then redeploys it.`);
+      void qc.invalidateQueries({ queryKey: integrationsKey(name) });
+    }
     if (connected && connected === ask?.provider) void finish(params.get("deploying") === "1");
     else if (connected) setNote(`Connected to ${titleOf(connected)}. ${redeploySentence(name, params.get("deploying") === "1")}`);
     if (declined) setNote(`The request was declined in ${titleOf(declined)}, so nothing changed.`);

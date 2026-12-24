@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
@@ -45,6 +46,12 @@ type Janitor struct {
 	runDocker func(ctx context.Context, args ...string) (string, error)
 	diskSpace func(path string) (size, free int64, err error)
 	now       func() time.Time
+
+	// recordsMu guards the builders' sizes (builders.go); kick asks for a
+	// pass over the builders before the next is due.
+	recordsMu sync.Mutex
+	kickOnce  sync.Once
+	kick      chan struct{}
 }
 
 func (j *Janitor) docker(ctx context.Context, args ...string) (string, error) {
@@ -65,6 +72,17 @@ func (j *Janitor) Loop(ctx context.Context, interval time.Duration) {
 	loop.Every(ctx, 3*time.Minute, interval, j.sweep)
 }
 
+// LoopBuilders holds the builders' caches to their budget: on an interval,
+// and after every build (TrimBuilder). It is a loop of its own because a
+// builder's turn can wait out a deploy, and the sweep's time limit must not
+// be spent on that.
+func (j *Janitor) LoopBuilders(ctx context.Context, interval time.Duration) {
+	loop.Run(ctx, 3*time.Minute, j.buildersKick(), func(ctx context.Context) time.Duration {
+		j.pruneBuilders(ctx)
+		return interval
+	})
+}
+
 func (j *Janitor) sweep(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepTimeout)
 	defer cancel()
@@ -74,7 +92,6 @@ func (j *Janitor) sweep(ctx context.Context) {
 		j.Log.Warn("listing apps", "err", err)
 		return
 	}
-	j.pruneBuilders(ctx, specs)
 	j.sweepUploads()
 	// A count is enough for the log. Sizing every orphan walks whole trees —
 	// backup trees on the NAS among them — and only the UI, which shows the

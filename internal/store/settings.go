@@ -9,6 +9,10 @@ import (
 // through the UI; process-level knobs (paths, ports) stay in package config.
 const (
 	SettingBaseDomain = "base_domain" // e.g. home.mjw.io
+	// SettingRootApp names the app the base domain itself sends people to:
+	// <domain> redirects to the app's own address. Empty: <domain> answers
+	// nothing of its own.
+	SettingRootApp    = "root_app"
 	SettingServerName = "server_name" // display name for the dashboard
 	SettingSetupDone  = "setup_done"  // "1" once the first-run wizard completes
 

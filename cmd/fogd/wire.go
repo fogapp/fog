@@ -138,7 +138,7 @@ func (d *daemon) wireApps() {
 		log.Warn("sealing the stored recovery-kit passphrase", "err", err)
 	}
 	d.engine.RemoveBackups = d.bk.RemoveAppBackups
-	d.engine.RestoreStaged = d.bk.RestoreStaged
+	d.engine.RestoresStaged = d.bk.RestoresStaged
 	d.engine.StageArtifact = d.bk.StageArtifact
 	d.upd = &updates.Checker{Store: st, Engine: d.engine, Backup: d.bk, Log: log, Notify: d.notifier.Send,
 		Unreachable: d.conn.Unreachable,
@@ -150,6 +150,8 @@ func (d *daemon) wireApps() {
 	d.upd.Hold = d.updater.Holding
 	d.bk.Hold = d.updater.Holding
 	d.jan = &janitor.Janitor{Store: st, DataDir: cfg.DataDir, BackupsRoot: d.bk.Root, Log: log, AppLock: d.engine.WithLock, StoreHas: d.bk.StoreHasSnapshot}
+	d.engine.Builder.Trim = d.jan.TrimBuilder
+	d.engine.Builder.Source = func() string { return selfupdate.EffectiveSource(st) }
 	d.sampler = metrics.New(cfg.DataDir, 10*time.Second, time.Hour)
 	d.sampler.OnSample = d.reportHost
 }
@@ -344,6 +346,8 @@ func (d *daemon) wireIssues() {
 		SecretsMissing:  d.engine.SecretsMissing,
 		Waiting:         d.engine.Waiting,
 		Apps:            appcall.New(d.engine.AppEndpoints),
+
+		BuildCachesFailing: d.jan.BuildersFailing,
 	}
 	if b := d.engine.Builder; b != nil {
 		d.iss.RepoFile = func(app, name string) ([]byte, error) {

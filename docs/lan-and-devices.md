@@ -12,6 +12,49 @@ go to a worker process (`processes`) or a sidecar (`aux`).
 
 ## A place on the home network
 
+The simple way is an address from the router. The app's `fog.yaml` names
+the worker process that does more on the home network, and says what it
+does with it:
+
+```yaml
+homeNetwork:
+  process: runtime
+  why: Den finds Home Assistant, lighting systems, speakers and TVs on your network by itself.
+```
+
+The app's page in fog then has a **Home network** switch beside its
+address. Turning it on is the whole job: fog gives the process a place
+leased from the router, approves it as the operator's act, and redeploys.
+Turning it off takes the place away and gives the address back. In the
+spec, the switch writes:
+
+```yaml
+processes:
+  - name: runtime
+    command: ["./bin/runtime"]
+    lan:
+      lease: true
+acknowledgeLanAccess: ["runtime"]
+```
+
+A leased place is acknowledged by the service's name, not by an address,
+since the router chooses the address.
+
+**How the lease works.** At deploy, fog asks the router's DHCP for an
+address, as any machine joining the network would. It asks under a MAC
+address fog made for that service, and the service keeps that MAC for good,
+so asking again brings the same address back. The router lists the service
+under the app's name (`app-service` when one app leases two places). The
+container joins the LAN at that address and MAC. Fog renews the lease
+every half of its time while the spec asks for it. It asks from the host's
+interface, by raw packets, so the host's own DHCP client keeps its port. If
+the router moves the service, fog starts the app again on the new address.
+The address goes back to the router when the spec stops asking or the app
+is deleted.
+
+A network with no DHCP server can't lease. Give the service a fixed address
+instead:
+
 ```yaml
 processes:
   - name: adapters
@@ -33,7 +76,7 @@ of whichever interface carries the default route, and it has to be that one.
 So it reaches the Internet as itself, not through the server, and it reaches
 fog (`host.docker.internal`, `fog.<domain>`) by the app network's gateway.
 
-**Choosing the address.** Pick one inside the server's own network that the
+**Choosing a fixed address.** Pick one inside the server's own network that the
 router will never hand out: outside its DHCP range, or reserved there. Fog
 checks what it can — the address is on the server's network, is not the
 server's or the router's, and no other app's service holds it — and cannot
@@ -108,8 +151,8 @@ Device, by vendor and device ID so it survives a replug).
 
 The `acknowledge…` lists are what a spec asks for. Like host folders and raw
 sockets, they become approvals only when an operator saves them in the spec
-editor (App access › Home network and devices) or confirms an import's
-review. Every deploy checks what the revision's services ask for against the
+editor (App access › Home network and devices), turns on an app's Home
+network switch, or confirms an import's review. Every deploy checks what the revision's services ask for against the
 approvals as they stand, so a manifest that moves a service to another
 address, or names another device, does not deploy until someone has said
 yes to that address and that device.

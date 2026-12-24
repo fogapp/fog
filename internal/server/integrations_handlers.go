@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/identity"
@@ -199,18 +200,51 @@ func (s *Server) deployAfterIntegration(consumer *store.App, deploy bool, actor 
 // handleIntegrationReturn is where the provider sends the person back
 // after they answered a consent offer. Either way they land on the app's
 // Integrations tab, which says how it went.
+//
+// Approved, the credential is claimed here, and then set in the consumer's
+// spec off the request: setting it waits for the consumer's lock, which a
+// deploy of it holds until it finishes, minutes on a cold build. The
+// person waits for it at most integrationReturnWait; past that they land
+// on the tab with ?connecting=, and fog finishes and redeploys on its own.
 func (s *Server) handleIntegrationReturn(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	ret := s.integrations().Return(r.Context(), q.Get("state"), q.Get("result") == "approved", s.actor(r))
+	actor := s.actor(r)
+	svc := s.integrations()
+	ret := svc.Return(r.Context(), q.Get("state"), q.Get("result") == "approved", actor)
 	if ret.Consumer == nil {
 		http.Redirect(w, r, "/apps", http.StatusSeeOther)
 		return
 	}
-	next := "/apps/" + url.PathEscape(ret.Consumer.Name) + "/integrations?" + ret.Outcome
-	if ret.Connected && s.deployAfterIntegration(ret.Consumer, ret.Deploy, s.actor(r)) {
-		next += "&deploying=1"
+	tab := "/apps/" + url.PathEscape(ret.Consumer.Name) + "/integrations?"
+	if !ret.Claimed() {
+		http.Redirect(w, r, tab+ret.Outcome, http.StatusSeeOther)
+		return
 	}
-	http.Redirect(w, r, next, http.StatusSeeOther)
+	type finished struct {
+		ret       integrations.Returned
+		deploying bool
+	}
+	done := make(chan finished, 1)
+	claimed := ret
+	s.goSafe("integration connect", func() {
+		got := svc.Finish(s.bgContext(), claimed, actor)
+		deploying := got.Connected && s.deployAfterIntegration(got.Consumer, got.Deploy, actor)
+		done <- finished{got, deploying}
+	})
+	if s.integrationReturnWait > 0 {
+		select {
+		case f := <-done:
+			next := tab + f.ret.Outcome
+			if f.deploying {
+				next += "&deploying=1"
+			}
+			http.Redirect(w, r, next, http.StatusSeeOther)
+			return
+		case <-time.After(s.integrationReturnWait):
+		case <-r.Context().Done():
+		}
+	}
+	http.Redirect(w, r, tab+"connecting="+url.QueryEscape(ret.Provider()), http.StatusSeeOther)
 }
 
 // handleAppIntegrations tells an app about the apps on the other end of a

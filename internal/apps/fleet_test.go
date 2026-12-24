@@ -489,6 +489,8 @@ func TestSuperviseExits(t *testing.T) {
 		"stopped.0":    exited("stopped", at(time.Second), 0),
 		"older.0":      exited("older", at(time.Second), 1),
 		"withhost.0":   exited("withhost", at(-time.Hour), 255),
+		"midpass.0":    exited("midpass", at(-2*time.Minute), 137),
+		"beforeup.0":   exited("beforeup", at(-10*time.Minute), 255),
 	}
 	for id, c := range ctrs {
 		desired := "running"
@@ -506,11 +508,23 @@ func TestSuperviseExits(t *testing.T) {
 	}
 	posts := serveContainers(t, e, ctrs)
 
-	// Before the boot pass has run, nothing: every container is down with
-	// the host, and the pass starts what should run once its storage is up.
+	// Before the boot pass has brought an app up, nothing of it: every
+	// container is down with the host, and the pass starts what should run
+	// once its storage is up.
 	e.superviseExits(context.Background())
 	if got := posts(); len(got) != 0 {
 		t.Fatalf("started before the boot pass: %q", got)
+	}
+
+	// While the pass is still at work on other apps, one it has already
+	// brought up is supervised: a container killed after its app's turn is
+	// neither the pass's nor, once the pass ends, later than its end. One
+	// that exited before its app's turn went down with the host.
+	e.upSince.Store("midpass", time.Now().Add(-5*time.Minute).UnixNano())
+	e.upSince.Store("beforeup", time.Now().Add(-5*time.Minute).UnixNano())
+	e.superviseExits(context.Background())
+	if got, want := posts(), []string{"POST /containers/midpass.0/start"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("starts during the boot pass = %q, want %q", got, want)
 	}
 
 	e.bootPassDone.Store(time.Now().Add(-time.Minute).UnixNano())
@@ -521,7 +535,7 @@ func TestSuperviseExits(t *testing.T) {
 	e.superviseExits(context.Background())
 	got := posts()
 	slices.Sort(got)
-	if want := []string{"POST /containers/clean.0/start", "POST /containers/crashed.0/start"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"POST /containers/clean.0/start", "POST /containers/crashed.0/start", "POST /containers/midpass.0/start"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("starts = %q, want %q", got, want)
 	}
 	if n := e.SupervisedRestarts("crashed.0"); n != 1 {
@@ -531,7 +545,7 @@ func TestSuperviseExits(t *testing.T) {
 	// Still exited (the fake never starts anything): the backoff holds the
 	// next try back.
 	e.superviseExits(context.Background())
-	if got := posts(); len(got) != 2 {
+	if got := posts(); len(got) != 3 {
 		t.Errorf("restarted again inside its backoff: %q", got)
 	}
 }

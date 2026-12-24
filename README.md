@@ -71,7 +71,8 @@ It creates a Debian 13 VM with Docker and Fog inside and prints the dashboard UR
 — see [docs/proxmox-vm.md](docs/proxmox-vm.md). For a lighter LXC container with
 no NAS mounts of its own, use `proxmox-lxc.sh` the same way:
 [docs/proxmox-lxc.md](docs/proxmox-lxc.md). Every value is a flag or an
-environment variable, so either also runs unattended.
+environment variable, so either also runs unattended: add `-- --yes` to the end
+of the line to be asked nothing.
 
 **Existing Linux server.**
 

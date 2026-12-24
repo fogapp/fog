@@ -40,6 +40,12 @@ export function useArrangement(): Arrangement {
   return useQuery(arrangementQuery).data ?? EMPTY;
 }
 
+// Whether the person's own arrangement has arrived. An edit made before
+// it has would be made to the empty one, and saving that would wipe theirs.
+export function useArrangementReady(): boolean {
+  return useQuery(arrangementQuery).data !== undefined;
+}
+
 // Saving applies at once and everywhere: the sidebar re-lays itself out as
 // the change is made, and goes back if the server refuses it.
 export function useSaveArrangement() {

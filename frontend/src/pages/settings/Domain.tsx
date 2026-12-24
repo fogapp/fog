@@ -5,16 +5,17 @@
 
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { get, post, type ReachStatus } from "../../api";
-import Field from "../../components/Field";
-import { ErrorLine, Loading } from "../../components/Async";
+import { get, post, put, type ReachStatus, type RootApp } from "../../api";
+import Field, { Select } from "../../components/Field";
+import SettingRow, { SettingRows } from "../../components/SettingRow";
+import { ErrorLine, Loading, errorText } from "../../components/Async";
 import Button from "../../components/Button";
 import { StatusLine } from "../../components/Section";
 import { SettingsPage } from "./Frame";
 import { useReach } from "./away/state";
 import SettingsLink from "../../components/SettingsLink";
 import { paths } from "../../lib/paths";
-import { domainStatusKey, personMeQuery, reachQuery, settingsQuery } from "../../queries";
+import { domainStatusKey, personMeQuery, reachQuery, rootAppQuery, settingsQuery } from "../../queries";
 import { useErrorLine } from "../../lib/useErrorLine";
 
 export interface CheckResult {
@@ -323,7 +324,83 @@ export default function Domain() {
           <ErrorLine error={err.error} />
         </div>
       )}
+      {current && !open && <RootAppSetting />}
     </SettingsPage>
+  );
+}
+
+// What <domain> itself opens. It redirects to the chosen app's own
+// address rather than serving the app there: each app keeps one address,
+// so the domain can be pointed elsewhere at any time without breaking a
+// link, a sign-in or a connection to the app.
+function RootAppSetting() {
+  const qc = useQueryClient();
+  // Fog points the domain's DNS record in the background after a choice;
+  // follow it until it lands.
+  const root = useQuery({ ...rootAppQuery, refetchInterval: (q) => (recordPending(q.state.data) ? 5000 : false) });
+  const err = useErrorLine();
+  const choose = useMutation({
+    mutationFn: (app: string) => put<RootApp>("/api/domain/root-app", { app }),
+    onMutate: err.clear,
+    onSuccess: (r) => qc.setQueryData(rootAppQuery.queryKey, r),
+    onError: err.fail("Couldn't change what the domain opens"),
+  });
+  const r = root.data;
+  if (!r) return root.isError ? <ErrorLine error={errorText(root.error, "Couldn't read what the domain opens")} /> : null;
+  const chosen = r.candidates.find((c) => c.name === r.app);
+  return (
+    <div className="mt-8 max-w-2xl">
+      <SettingRows>
+        <SettingRow
+          label={<><span className="font-mono">{r.domain}</span> opens</>}
+          hint={<RootAppHint r={r} url={chosen?.url} />}
+          error={err.error || undefined}
+        >
+          <Select
+            aria-label={`What ${r.domain} opens`}
+            value={r.app}
+            disabled={choose.isPending}
+            onChange={(e) => choose.mutate(e.target.value)}
+          >
+            <option value="">Nothing</option>
+            {r.app && !chosen && <option value={r.app}>{r.app} (no address)</option>}
+            {r.candidates.map((c) => <option key={c.name} value={c.name}>{c.name}</option>)}
+          </Select>
+        </SettingRow>
+      </SettingRows>
+    </div>
+  );
+}
+
+function recordPending(r?: RootApp) {
+  return !!r?.app && !r.problem && r.dnsManaged && !r.recordTunnel && !r.recordError && (!r.recordIp || r.recordIp !== r.desiredIp);
+}
+
+function RootAppHint({ r, url }: { r: RootApp; url?: string }) {
+  if (!r.app) {
+    return <>Pick an app to send people to when they open the domain itself. It stays at its own address.</>;
+  }
+  if (r.problem) return <span className="text-warn">{r.problem}.</span>;
+  const target = r.target ? `https://${r.target}` : url;
+  return (
+    <span className="space-y-1">
+      <span className="block">
+        Sends people on to <a href={target} className="underline">{target}</a>, the app's own address, which doesn't
+        change. Pointing the domain at another app later breaks nothing.
+      </span>
+      {r.dnsManaged && r.recordTunnel && (
+        <span className="block">The domain is a Cloudflare Tunnel hostname, so its DNS record is the tunnel's.</span>
+      )}
+      {r.dnsManaged && !r.recordTunnel && r.recordError && (
+        <span className="block text-warn">Fog couldn't set the domain's DNS record: {r.recordError}</span>
+      )}
+      {r.dnsManaged && !r.recordTunnel && !r.recordError && r.recordIp && r.recordIp === r.desiredIp && (
+        <span className="block">DNS: {r.domain} → {r.recordIp}</span>
+      )}
+      {recordPending(r) && (
+        <span className="block">Fog is pointing {r.domain} at this server; it takes a minute.</span>
+      )}
+    </span>
   );
 }
 

@@ -43,8 +43,12 @@ func (e *Engine) SuperviseLoop(ctx context.Context) {
 // whatever its exit code, backing off while it keeps exiting quickly.
 //
 // Left alone:
-//   - everything until the boot pass has finished: containers down with
-//     the host are the pass's to start, each once its storage is up;
+//   - a container that went down with the host: it is the boot pass's to
+//     start, once its storage is up. That is one that exited before fog
+//     brought its app up (upSince), or, for an app the pass has not
+//     brought up, before the pass finished. The pass takes the apps one
+//     at a time and can be at it for a quarter of an hour: an app it has
+//     already brought up is supervised from then, not from its end;
 //   - a container that isn't of the app's current render (its record),
 //     which the boot pass brings up afresh or removes;
 //   - an app not meant to run, parked waiting for storage, or busy (its
@@ -52,10 +56,10 @@ func (e *Engine) SuperviseLoop(ctx context.Context) {
 //   - a container that exited by the time fog last stopped the app on
 //     purpose (NoteStopped): a failed restore keeps its app down.
 func (e *Engine) superviseExits(ctx context.Context) {
-	done := e.bootPassDone.Load()
-	if done == 0 || e.Docker == nil {
+	if e.Docker == nil {
 		return
 	}
+	done := e.bootPassDone.Load()
 	cs, err := e.Docker.ListByLabel(ctx, "fog.app")
 	if err != nil {
 		return
@@ -70,6 +74,15 @@ func (e *Engine) superviseExits(ctx context.Context) {
 			continue
 		}
 		if _, parked := e.waiting.Load(name); parked {
+			continue
+		}
+		// Since when an exit of this app's is a crash and not the host
+		// going down: the earlier of its own bring-up and the pass's end.
+		since := done
+		if at, ok := e.upSince.Load(name); ok && (since == 0 || at.(int64) < since) {
+			since = at.(int64)
+		}
+		if since == 0 {
 			continue
 		}
 		if a, err := e.Store.AppByName(name); err != nil || a.DesiredState != "running" {
@@ -96,7 +109,7 @@ func (e *Engine) superviseExits(ctx context.Context) {
 		}
 		started, _ := time.Parse(time.RFC3339Nano, d.State.StartedAt)
 		finished, err := time.Parse(time.RFC3339Nano, d.State.FinishedAt)
-		if err != nil || finished.UnixNano() <= done {
+		if err != nil || finished.UnixNano() <= since {
 			continue
 		}
 		if at, ok := e.stoppedAt.Load(name); ok && finished.UnixNano() <= at.(int64) {

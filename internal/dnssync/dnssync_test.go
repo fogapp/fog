@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -130,7 +131,7 @@ func newFakeCF(t *testing.T) (*fakeCF, string) {
 		json.NewDecoder(r.Body).Decode(&rec)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		rec.ID = "rec-1"
+		rec.ID = "rec-" + strconv.Itoa(len(f.records)+1)
 		f.records = append(f.records, rec)
 		env(w, rec)
 	})
@@ -150,6 +151,17 @@ func newFakeCF(t *testing.T) (*fakeCF, string) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return f, srv.URL
+}
+
+func (f *fakeCF) root() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.records {
+		if r.Name == "home.example.com" && r.Type == "A" {
+			return r.Content
+		}
+	}
+	return ""
 }
 
 func (f *fakeCF) wildcard() string {
@@ -615,5 +627,53 @@ func TestBackoffWhileNetworkIsComingUp(t *testing.T) {
 	h.k.Reconcile(context.Background(), false)
 	if w := h.k.nextWait(regular); w != regular {
 		t.Fatalf("after success wait = %s, want %s", w, regular)
+	}
+}
+
+// While an app is chosen for the domain, the domain's own name gets the
+// record the wildcard has — the wildcard covers every name under it but
+// not the domain. Choosing one after the wildcard is confirmed is not lost
+// to the "nothing changed" shortcut; a tunnel's record on the name is left
+// as it is; and choosing none leaves the record, which may be someone's.
+func TestRootRecordFollowsTheWildcard(t *testing.T) {
+	h := newHarness(t)
+	lan := wan.LANIP()
+	if lan == "" {
+		t.Skip("no LAN address on this machine")
+	}
+	ctx := context.Background()
+	if st := h.k.Reconcile(ctx, false); st.RecordIP != lan || st.RootRecordIP != "" {
+		t.Fatalf("status: %+v", st)
+	}
+	if h.cf.root() != "" {
+		t.Fatal("the domain got a record with no app chosen for it")
+	}
+
+	h.k.Store.SetSetting(store.SettingRootApp, "stream")
+	st := h.k.Reconcile(ctx, false)
+	if st.RootRecordIP != lan || st.RootRecordError != "" || h.cf.root() != lan {
+		t.Fatalf("status %+v, record %q; want %s", st, h.cf.root(), lan)
+	}
+	before := h.cf.calls
+	h.k.Reconcile(ctx, false)
+	if h.cf.calls != before {
+		t.Fatal("unchanged address must not consult the API")
+	}
+
+	h.k.Store.SetSetting(store.SettingRootApp, "")
+	if st := h.k.Reconcile(ctx, true); st.RootRecordIP != "" || h.cf.root() != lan {
+		t.Fatalf("status %+v, record %q: clearing the app must leave the record", st, h.cf.root())
+	}
+
+	h.cf.mu.Lock()
+	for i, r := range h.cf.records {
+		if r.Name == "home.example.com" {
+			h.cf.records[i] = cloudflare.Record{ID: r.ID, Type: "CNAME", Name: r.Name, Content: "abc.cfargotunnel.com", Proxied: true}
+		}
+	}
+	h.cf.mu.Unlock()
+	h.k.Store.SetSetting(store.SettingRootApp, "stream")
+	if st := h.k.Reconcile(ctx, true); !st.RootRecordTunnel || st.RootRecordIP != "" || h.cf.root() != "" {
+		t.Fatalf("status %+v: the tunnel's record must be left to it", st)
 	}
 }

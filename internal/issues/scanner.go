@@ -16,7 +16,6 @@ import (
 	"gitea.lan/matthew/fog/internal/appcall"
 	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/backup"
-	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/dockerx"
 	"gitea.lan/matthew/fog/internal/loop"
 	"gitea.lan/matthew/fog/internal/nas"
@@ -99,6 +98,11 @@ type Scanner struct {
 	// tab; nil answers none.
 	Wants func(app store.App) ([]string, error)
 
+	// BuildCachesFailing is since when fog has been unable to keep the
+	// apps' build caches to their share of the disk (the janitor), zero
+	// when it can; nil skips the check.
+	BuildCachesFailing func() time.Time
+
 	// SettingUp answers whether first-run setup is still installing apps.
 	// The loops wait for it: half of what they'd find is only not done yet.
 	SettingUp func() bool
@@ -115,10 +119,10 @@ type Scanner struct {
 	// of their own.
 	reportedMu sync.Mutex
 	lastScan   atomic.Value // RFC3339 of the last completed sweep
-	// buildSteps keeps each deploy's parsed build steps between sweeps
+	// buildSteps keeps what each deploy's build did between sweeps
 	// (checkBuildStepSlow): a finished deploy's log never changes. Only
 	// that check, inside a sweep, touches it.
-	buildSteps map[int64][]build.Step
+	buildSteps map[int64]pastBuild
 }
 
 // Loop runs sweeps forever. The first fires a few minutes after boot —

@@ -30,7 +30,7 @@ func staleNotice(e *release.StaleError, source string) string {
 	return fmt.Sprintf("The newest release %s offers is signed, but %s — older than the %d days fog accepts. "+
 		"Either the project has gone quiet, or something between this server and its source (a stale mirror, a proxy) "+
 		"is holding back newer releases. Fog keeps running as it is; it just won't update from this source.\n\n"+
-		"Check that %s is where fog's releases are published now (Settings › Server › Updates), and compare it with the project's release page.",
+		"Check that %s is where fog's releases are published now (Settings › Updates), and compare it with the project's release page.",
 		source, when, int(release.MaxManifestAge.Hours()/24), source)
 }
 

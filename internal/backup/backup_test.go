@@ -516,6 +516,10 @@ func legacyBackupManager(t *testing.T) (*Manager, *store.Store) {
 		t.Fatal(err)
 	}
 	st.SetSetting(SettingBackupDir, t.TempDir())
+	// A roomy disk, so a backup's room check (ensureRoom) does not depend on
+	// how full the machine running the tests happens to be. Tests about room
+	// swap in their own disk after this.
+	swapVar(t, &diskUseSeam, func(string) (uint64, uint64, bool) { return 50 << 30, 100 << 30, true })
 	return m, st
 }
 

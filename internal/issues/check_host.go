@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	"gitea.lan/matthew/fog/internal/fsx"
 	"gitea.lan/matthew/fog/internal/store"
@@ -61,6 +62,32 @@ func (sc *Scanner) checkDockerMissing(ctx context.Context, _ *snapshot) report {
 		Detail: "Every app is a container. Until Docker is installed and running, nothing can be deployed or started.",
 		Fix:    "Install Docker from Settings → Server → Docker, or start the daemon if it is installed and stopped.",
 		FixURL: "/settings/server/docker",
+	})
+	return rep
+}
+
+// cachesFailingFor is how long the build caches must have gone unmanaged to
+// be filed: a pass runs after every build, and one that fails because Docker
+// was restarting is put right by the next.
+const cachesFailingFor = 24 * time.Hour
+
+// checkBuildCachesFailing: the janitor could neither size nor cut a single
+// builder for four weeks, and said so only in fog's log, while the caches
+// filled the disk.
+func (sc *Scanner) checkBuildCachesFailing(context.Context, *snapshot) report {
+	if sc.BuildCachesFailing == nil {
+		return report{}
+	}
+	rep := report{evaluated: []int64{0}}
+	since := sc.BuildCachesFailing()
+	if since.IsZero() || time.Since(since) < cachesFailingFor {
+		return rep
+	}
+	rep.findings = append(rep.findings, store.IssueFinding{
+		Kind: "build-caches-failing", Subject: "builders", Severity: "warning",
+		Title:  "Fog can't clean up its build caches",
+		Detail: "Every attempt since " + since.UTC().Format("January 2") + " to size the apps' build caches and cut them back has failed at least in part. They can go on growing until the disk is full.",
+		Fix:    "Fog's log has the error, on the lines that name a builder (fog-build-…). Restarting Docker clears a builder that is stuck; if it doesn't, this is a fault in fog.",
 	})
 	return rep
 }

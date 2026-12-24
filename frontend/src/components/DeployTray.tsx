@@ -4,7 +4,9 @@
 // long this app's last few deploys took, so the bar is that clock, held
 // short of the end until the deploy really finishes. An app with no history
 // (or an update still snapshotting, before its deploy starts) gets a
-// sweeping bar and its stage alone. A finished row says how it ended;
+// sweeping bar and its stage alone. Apps whose build is waiting its turn
+// have nothing to measure yet: they get no rows, only a line under the
+// title saying how many are in the queue. A finished row says how it ended;
 // successes clear themselves, failures wait to be dismissed — or for the
 // app's next deploy to end, even one too quick (or run while the tab was
 // hidden) for the live list to catch.
@@ -42,7 +44,9 @@ export default function DeployTray() {
   // The apps whose running deploy the tray was closed on.
   const closed = useClosedDeploys();
   const shown = live.filter((d) => !closed.has(d.app));
-  const now = useNow(shown.length > 0);
+  const queued = shown.filter((d) => d.queued);
+  const running = shown.filter((d) => !d.queued);
+  const now = useNow(running.length > 0);
   const { state: sidebar, isMobile } = useSidebar();
 
   // An app that leaves the list has finished: ask how it went, and refresh
@@ -154,9 +158,14 @@ export default function DeployTray() {
           </button>
         </Hint>
       </div>
+      {open && queued.length > 0 && (
+        <p className={`px-3 py-1.5 text-ink-muted ${running.length + ended.length > 0 ? "border-b border-hair" : ""}`} title={queued.map((d) => d.app).join(", ")}>
+          {queued.length === 1 ? "1 app" : `${queued.length} apps`} waiting in the queue
+        </p>
+      )}
       {open && (
         <ul className="max-h-72 divide-y divide-divider/60 overflow-y-auto">
-          {shown.map((d) => {
+          {running.map((d) => {
             const p = progress(d.elapsedMs, d.typicalMs, sinceFetch);
             return (
               <li key={d.app} className="px-3 py-2">

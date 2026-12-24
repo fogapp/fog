@@ -30,6 +30,13 @@ type Builder struct {
 	// app with patches builds its stack instead of the branch head; nil
 	// (tests, the catalog's registry) builds upstream as it is.
 	Downstream *downstream.Repos
+	// Trim, when set, is called after each build on an app's own builder,
+	// while that still runs, to size its cache and cut it back.
+	Trim func(ctx context.Context, app string)
+	// Source, when set, answers the address fog updates itself from, whose
+	// host builders may pull images from over plain HTTP if it is one.
+	Source func() string
+
 	// ensureBuilder stands in for the buildx builder check in tests.
 	ensureBuilder func(ctx context.Context, app string) error
 }
@@ -487,6 +494,19 @@ type RepoManifest struct {
 	Pages struct {
 		Contract string `yaml:"contract"` // "fog-pages/1"
 	} `yaml:"pages"`
+	// HomeNetwork says one of the app's worker processes does more with a
+	// place on the household's own network (docs/lan-and-devices.md): fog
+	// offers it as a single switch on the app's page, and leases the
+	// address from the router when it is turned on.
+	HomeNetwork HomeNetworkManifest `yaml:"homeNetwork"`
+}
+
+// HomeNetworkManifest is fog.yaml's homeNetwork block.
+type HomeNetworkManifest struct {
+	// Process is the worker process that joins the home network.
+	Process string `yaml:"process" json:"process"`
+	// Why is what the app does with it, for the person turning it on.
+	Why string `yaml:"why" json:"why"`
 }
 
 // DocsManifest is fog.yaml's docs block.

@@ -1,4 +1,6 @@
-// The Settings map: five areas, each a short list of focused pages. This
+// The Settings map: six areas, most a short list of focused pages. An
+// area with one page (Updates) is that page: it lives at the area's own
+// address and the sidebar shows no list under it. This
 // is the one place the shape is written down — the sidebar lists the
 // areas, the settings frame lists an area's pages beside the page, the
 // breadcrumb spells "Settings / Storage / Disks & shares", the palette
@@ -14,11 +16,17 @@ export const SETTINGS_AREAS = [
     label: "Server",
     pages: [
       { id: "about", label: "About", blurb: "This server's name, and the machine it runs on.", terms: "server name hostname identity version uptime" },
-      { id: "updates", label: "Updates", blurb: "Fog's own releases, and newer versions of every app.", terms: "self-update release upgrade apps" },
       { id: "docker", label: "Docker", blurb: "The engine every app runs in.", terms: "containers images engine" },
       { id: "power", label: "Power", blurb: "Reboot or shut down the machine.", terms: "reboot shutdown restart" },
       { id: "maintenance", label: "Maintenance", blurb: "An AI mechanic that investigates errors and proposes fixes for your approval.", terms: "mechanic anthropic claude api key glass investigate patches ai patch registry publish recipes" },
       { id: "activity", label: "Activity log", blurb: "Who did what on this server, and when.", terms: "audit log history" },
+    ],
+  },
+  {
+    id: "updates",
+    label: "Updates",
+    pages: [
+      { id: "updates", label: "Updates", blurb: "Fog's own releases, and newer versions of every app.", terms: "self-update release upgrade apps" },
     ],
   },
   {
@@ -85,11 +93,18 @@ export function settingsPage(area: string, page: string): SettingsPageDef | unde
   return (settingsArea(area)?.pages as readonly SettingsPageDef[] | undefined)?.find((p) => p.id === page);
 }
 
-// "Settings › Storage › Backups", for prose that tells someone where to go.
+// The address of one page of an area: "storage/disks", or just "updates"
+// for an area that is a single page.
+export function settingsPageTo(area: SettingsArea, page: SettingsPageDef): SettingsTo {
+  return (area.pages.length === 1 ? area.id : `${area.id}/${page.id}`) as SettingsTo;
+}
+
+// "Settings › Storage › Backups", for prose that tells someone where to go;
+// a single-page area is named once: "Settings › Updates".
 export function settingsLabel(to: SettingsTo): string {
   const [a, p] = to.split("/");
   const area = settingsArea(a);
-  const page = p ? settingsPage(a, p) : undefined;
+  const page = p && area && area.pages.length > 1 ? settingsPage(a, p) : undefined;
   return ["Settings", area?.label, page?.label].filter(Boolean).join(" › ");
 }
 
@@ -120,7 +135,7 @@ const SYSTEM_MOVES: Record<string, { page: Dest; sections?: Record<string, Dest>
     page: ["storage/backups"],
     sections: { policy: ["storage/backups", "policy"], offsite: ["storage/offsite"], "recovery-kit": ["storage/recovery"], export: ["storage/recovery", "export"] },
   },
-  updates: { page: ["server/updates"], sections: { fog: ["server/updates", "fog"], apps: ["server/updates", "apps"] } },
+  updates: { page: ["updates"], sections: { fog: ["updates", "fog"], apps: ["updates", "apps"] } },
   notifications: { page: ["preferences/notifications"] },
   people: { page: ["access/people"] },
   security: { page: ["access/signin"], sections: { ssh: ["access/ssh"] } },
@@ -130,13 +145,12 @@ const SYSTEM_MOVES: Record<string, { page: Dest; sections?: Record<string, Dest>
 };
 
 // Before System there was a Settings page with tabs (/settings/<tab>);
-// "storage" is an area again, the rest are spelled here.
+// "storage" and "updates" are areas again, the rest are spelled here.
 const OLD_SETTINGS_TABS: Record<string, string> = {
   general: "/settings/server/about",
   advanced: "/settings",
   domain: "/settings/network/domain",
   apps: paths.storeSettings,
-  updates: "/settings/server/updates",
   ai: "/settings/access/ai",
   activity: "/settings/server/activity",
   peers: "/connect",

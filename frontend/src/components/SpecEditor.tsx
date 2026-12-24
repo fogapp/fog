@@ -207,7 +207,7 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
       .filter((p) => p.name.trim() && p.command.trim())
       .map((p) => ({
         name: p.name.trim(), command: cmdOf(p.command, base?.processes?.find((b) => b.name === p.name.trim())?.command),
-        lan: p.lan?.address.trim() ? { address: p.lan.address.trim() } : undefined,
+        lan: lanOut(p.lan),
         devices: p.devices?.length ? p.devices : undefined,
       })),
     aux: d.aux.length ? d.aux : undefined,
@@ -250,7 +250,7 @@ export function draftToPayload(d: SpecDraft): { spec: AppSpec; secrets: Record<s
     network: d.network,
     sealedPeer: d.sealedPeer,
     acknowledgeHostAccess: boundAcknowledgements(d),
-    acknowledgeLanAccess: askedAcknowledgements(d.acknowledgeLanAccess, lanServices(d).map((x) => x.lan?.address.trim() ?? "")),
+    acknowledgeLanAccess: askedAcknowledgements(d.acknowledgeLanAccess, lanServices(d).map((x) => lanAck(x.name, x.lan))),
     acknowledgeDevices: askedAcknowledgements(d.acknowledgeDevices, lanServices(d).flatMap((x) => (x.devices ?? []).map((v) => v.path))),
   };
   // Only send secret values that were entered (blank = keep existing).
@@ -287,6 +287,21 @@ function lanServices(d: SpecDraft): LanService[] {
 // askedAcknowledgements keeps the acknowledgements a service still asks
 // for: the server refuses one nothing uses, so a cleared address or a
 // removed device takes its acknowledgement with it.
+// A place on the LAN as saved: leased from the router, at an address, or
+// none.
+function lanOut(lan?: LanAccess): LanAccess | undefined {
+  if (lan?.lease) return { lease: true };
+  const address = lan?.address?.trim();
+  return address ? { address } : undefined;
+}
+
+// How acknowledgeLanAccess names a service's place: its address, or for one
+// leased from the router the service itself ("" for none).
+function lanAck(service: string, lan?: LanAccess): string {
+  if (lan?.lease) return service.trim();
+  return lan?.address?.trim() ?? "";
+}
+
 function askedAcknowledgements(acks: string[], asked: string[]): string[] | undefined {
   const out = acks.filter((a) => asked.includes(a));
   return out.length ? out : undefined;
@@ -324,10 +339,10 @@ function LanDevicesEditor({ draft, set }: EditorProps) {
       <Hint>
         Home network and devices: a worker process or a sidecar can be given its own address on your home network (to
         find and be found by the devices on it) and a serial adapter or GPU of this server's. Pick an address your
-        router never hands out.
+        router never hands out, or leave the address to the router with "from the router".
       </Hint>
       {services.map((s) => {
-        const address = s.lan?.address.trim() ?? "";
+        const address = lanAck(s.name, s.lan);
         const paths = (s.devices ?? []).map((v) => v.path);
         const asks = address !== "" || paths.length > 0;
         const approved = asks
@@ -336,9 +351,18 @@ function LanDevicesEditor({ draft, set }: EditorProps) {
         return (
           <div key={`${s.kind}-${s.name}`} className="flex flex-wrap items-center gap-2">
             <span className="w-32 truncate text-sm text-ink" title={s.name}>{s.name}</span>
-            <input className={`${rowInput} w-40 font-mono`} placeholder="192.168.1.240" aria-label={`${s.name} home network address`}
-              value={s.lan?.address ?? ""}
-              onChange={(ev) => update(s, { lan: ev.target.value ? { address: ev.target.value } : undefined })} />
+            {s.lan?.lease ? (
+              <span className="w-40 text-sm text-ink-muted">from the router</span>
+            ) : (
+              <input className={`${rowInput} w-40 font-mono`} placeholder="192.168.1.240" aria-label={`${s.name} home network address`}
+                value={s.lan?.address ?? ""}
+                onChange={(ev) => update(s, { lan: ev.target.value ? { address: ev.target.value } : undefined })} />
+            )}
+            <label className="flex items-center gap-1 text-sm text-ink-muted" title="Fog asks your router for the address, under a MAC address of this service's own, and keeps renewing it.">
+              <input type="checkbox" checked={!!s.lan?.lease} aria-label={`${s.name} address from the router`}
+                onChange={(ev) => update(s, { lan: ev.target.checked ? { lease: true } : undefined })} />
+              from the router
+            </label>
             <input className={`${rowInput} min-w-0 flex-1 font-mono`} placeholder="/dev/serial/by-id/usb-…" aria-label={`${s.name} devices`}
               defaultValue={formatDevices(s.devices)}
               onBlur={(ev) => update(s, { devices: parseDevices(ev.target.value) })} />

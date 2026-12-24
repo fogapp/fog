@@ -6,7 +6,7 @@ import Button from "../components/Button";
 import { IconButton, OpenGlyph, PlayGlyph, StopGlyph } from "./app/Actions";
 import { SectionHead } from "../components/Section";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/fog-ui/ui/dropdown-menu";
-import { useFlash } from "../lib/useFlash";
+import { notify } from "../lib/toast";
 import MetricsRibbon from "../components/MetricsRibbon";
 import { appsKey, useApps } from "../lib/useApps";
 import { paths } from "../lib/paths";
@@ -64,7 +64,6 @@ function AppsTable() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const namesDown = useNamesDown();
-  const [note, flash] = useFlash();
 
   const apps = useApps({ stats: true, refetchInterval: 5000 });
   const data = apps.data;
@@ -79,17 +78,20 @@ function AppsTable() {
     mutationFn: ({ name, action }: { name: string; action: string }) =>
       post(`/api/apps/${name}/actions`, { action }),
     onSuccess: refresh,
-    onError: (e) => flash(errorText(e, "Action failed")),
+    onError: (e) => notify({ message: errorText(e, "Action failed"), tone: "error" }),
   });
   const update = useMutation({
     mutationFn: (name: string) => post(`/api/apps/${name}/update`),
     onSuccess: refresh,
-    onError: (e) => flash(errorText(e, "Update failed")),
+    onError: (e) => notify({ message: errorText(e, "Update failed"), tone: "error" }),
   });
   const backup = useMutation({
     mutationFn: (name: string) => post(`/api/apps/${name}/backups`),
-    onSuccess: (_d, name) => flash(`Backed up ${name} ✓`),
-    onError: (e) => flash(errorText(e, "Backup failed")),
+    // The kebab menu closes on any click, so a pending label inside it would
+    // never be seen: progress and the outcome are toasts.
+    onMutate: (name) => notify({ message: `Backing up ${name}…` }),
+    onSuccess: (_d, name) => notify({ message: `Backed up ${name} ✓`, tone: "ok" }),
+    onError: (e) => notify({ message: errorText(e, "Backup failed"), tone: "error" }),
   });
 
   const phase = phaseOf(apps, data?.length);
@@ -102,6 +104,12 @@ function AppsTable() {
     .filter((sec) => sec.apps.length > 0);
   const byName = new Map((data ?? []).map((a) => [a.name, a]));
 
+  // Every group on the page is a table of its own, so each would size its
+  // columns to its own rows and no two would line up. Every column but the
+  // app's name has a set width, wide enough for its widest content (Actions:
+  // Update, the open/stop pair and the kebab); the name takes the rest. So a
+  // column sits in the same place in every group, and a figure can be read
+  // down the page.
   const columns: Column<AppStatus>[] = [
     {
       key: "name",
@@ -156,6 +164,7 @@ function AppsTable() {
       header: "Status",
       // Ties keep the server's order, which is by name.
       sortValue: stateRank,
+      className: "w-32",
       cell: (a) =>
         a.deploying ? (
           <span className="flex items-center gap-1.5 text-xs font-medium text-accent">
@@ -171,7 +180,7 @@ function AppsTable() {
       header: "Image",
       sortValue: (a) => a.image ?? "",
       hideBelow: "3xl",
-      className: "max-w-48 truncate whitespace-nowrap text-xs text-ink-muted",
+      className: "w-48 max-w-48 truncate whitespace-nowrap text-xs text-ink-muted",
       cell: (a) => a.image || "—",
     },
     // Unmeasured rows sort as zero rather than jumping around: they carry no
@@ -182,7 +191,7 @@ function AppsTable() {
       header: "CPU",
       numeric: true,
       sortValue: (a) => a.cpuPercent ?? 0,
-      className: "text-ink-muted",
+      className: "w-20 text-ink-muted",
       cell: (a) => (a.state !== "running" ? "—" : a.cpuPercent === undefined ? "…" : `${a.cpuPercent.toFixed(1)}%`),
     },
     {
@@ -190,14 +199,14 @@ function AppsTable() {
       header: "Mem",
       numeric: true,
       sortValue: (a) => a.memUsage ?? 0,
-      className: "text-ink-muted",
+      className: "w-24 text-ink-muted",
       cell: (a) => (a.state !== "running" ? "—" : a.memUsage === undefined ? "…" : `${(a.memUsage / 1024 / 1024).toFixed(0)} MB`),
     },
     {
       key: "actions",
       header: "",
       srHeader: "Actions",
-      className: `pl-3 ${GUTTER_R}`,
+      className: `w-56 pl-3 ${GUTTER_R}`,
       cell: (a) => {
         const busy =
           (action.isPending && action.variables?.name === a.name) ||
@@ -261,32 +270,6 @@ function AppsTable() {
 
   return (
     <div className="min-w-0">
-      {/* No rule under the title: the column header row carries one right
-          below it, and two hairlines a line apart read as a mistake. */}
-      <h2 className={`m-0 pb-3 ${GUTTER_L} ${GUTTER_R}`}>
-        <SectionHead
-          title="Apps"
-          right={
-            <>
-              {/* The kebab menu closes on any click, so a pending label inside it
-                  would never be seen — progress reports here, where the success
-                  flash already lands. */}
-              {backup.isPending ? (
-                <span className="text-xs text-ink-muted">Backing up {backup.variables}…</span>
-              ) : (
-                note && <span className="text-xs text-ink-muted">{note}</span>
-              )}
-              <Link
-                to={paths.newApp}
-                className="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-accent-on hover:bg-accent-hover"
-              >
-                Add app
-              </Link>
-            </>
-          }
-        />
-      </h2>
-
       {phase === "loading" ? (
         <div className={`py-8 text-center ${GUTTER_L} ${GUTTER_R}`}>
           <Loading label="Loading your apps…" className="justify-center" />
@@ -298,7 +281,10 @@ function AppsTable() {
       ) : phase === "empty" ? (
         <div className={`py-8 text-center ${GUTTER_L} ${GUTTER_R}`}>
           <p className="text-ink-muted">No apps yet.</p>
-          <p className="mt-1 text-sm text-ink-muted">Add your first app — a container image is all you need.</p>
+          <p className="mt-1 text-sm text-ink-muted">
+            <Link to={paths.newApp} className="text-accent hover:underline">Add your first app</Link> — a container
+            image is all you need.
+          </p>
         </div>
       ) : (
         <>
@@ -316,7 +302,7 @@ function AppsTable() {
           {sections.map((sec) => (
             <section key={sec.folder} aria-label={sec.folder} className={layout.main.length > 0 ? "mt-8" : ""}>
               <h2 className={`m-0 pb-3 ${GUTTER_L} ${GUTTER_R}`}>
-                <SectionHead title={sec.folder} right={<span className="text-xs text-ink-muted">{sec.apps.length}</span>} />
+                <SectionHead title={sec.folder} />
               </h2>
               <DataTable
                 caption={sec.folder}

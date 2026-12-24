@@ -448,8 +448,13 @@ func (e *Engine) deployLocked(ctx context.Context, app *store.App, rev *store.Ap
 				e.Log.Warn("marking a deploy as a new version", "app", app.Name, "err", err)
 			}
 		}
+		built, err := build.Turn(ctx, func() { lv.setStage(StageBuildQueued) })
+		if err != nil {
+			return fail(err)
+		}
 		lv.setStage("building image (commit " + commit[:12] + ")")
 		image, err = e.Builder.Build(ctx, app.Name, commit, spec.Source.Dockerfile, spec.Source.BuildArgs, lv)
+		built()
 		if err != nil {
 			return fail(err)
 		}

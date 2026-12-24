@@ -340,7 +340,7 @@ func selfURL(listen string) string {
 // reportRollback runs as fogd starts: when the guard put this binary back,
 // the Inbox says so — which version failed, and the journal from its tries —
 // and the failed version is marked ignored so the update prompt stops
-// offering it. Settings › Server › Updates can still apply it on purpose.
+// offering it. Settings › Updates can still apply it on purpose.
 func (u *Updater) reportRollback(send func(title, msg string, ok bool)) {
 	exe, err := u.executable()
 	if err != nil {
@@ -375,14 +375,14 @@ func (u *Updater) reportRollback(send func(title, msg string, ok bool)) {
 	title := fmt.Sprintf("Fog %s didn't start, so %s is back", orUnknown(failed), orUnknown(restored))
 	body := fmt.Sprintf("Fog updated itself to %s, but the new version never became healthy in the minutes it was given. "+
 		"The previous version, %s, was put back automatically%s, and everything is running on it.\n\n"+
-		"%s won't be offered again in the update prompt; Settings › Server › Updates can still apply it once a fix is out. "+
+		"%s won't be offered again in the update prompt; Settings › Updates can still apply it once a fix is out. "+
 		"If the update changed the database before it failed, those changes are still there.",
 		orUnknown(failed), orUnknown(restored), at, orUnknown(failed))
 	if portTaken {
 		title = fmt.Sprintf("Fog %s couldn't open its port, so %s is back", orUnknown(failed), orUnknown(restored))
 		body = fmt.Sprintf("Fog updated itself to %s, but while it restarted another process on this machine took fog's port, "+
 			"so the new version couldn't listen and never became healthy. The previous version, %s, was put back automatically%s.\n\n"+
-			"That isn't a fault in %s, so it is still offered: apply it again from Settings › Server › Updates. "+
+			"That isn't a fault in %s, so it is still offered: apply it again from Settings › Updates. "+
 			"Something on this machine bound fog's port the moment it was free — find it with `ss -ltnp` and stop it. "+
 			"Once this server is on fogd.socket (its next successful self-update installs it, as does re-running install.sh), systemd holds the port across restarts and this can't recur.",
 			orUnknown(failed), orUnknown(restored), at, orUnknown(failed))

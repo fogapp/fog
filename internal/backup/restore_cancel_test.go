@@ -280,6 +280,77 @@ func TestRestoreStagedInADriveVolume(t *testing.T) {
 	}
 }
 
+// The status poll asks once for the whole list, from the specs it already
+// read, and must answer what RestoreStaged answers app by app: a marker in a
+// managed volume, one in a Drive volume, nothing for an app with neither —
+// and an app with no spec yet still looked for under the data dir.
+func TestRestoresStagedAnswersLikeRestoreStaged(t *testing.T) {
+	st, err := storetest.Open(filepath.Join(t.TempDir(), "fog.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	revise := func(name, spec string) {
+		t.Helper()
+		app, err := st.CreateApp(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spec == "" {
+			return
+		}
+		if _, err := st.CreateRevision(app.ID, spec, "", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revise("hook", `{"source":{"type":"image","image":"hook:latest"},"volumes":[{"name":"storage","mount":"/rails/storage","files":"Apps/Hook/storage"}]}`)
+	revise("hub", `{"source":{"type":"image","image":"hub:latest"},"volumes":[{"name":"storage","mount":"/data"}]}`)
+	revise("feed", `{"source":{"type":"image","image":"feed:latest"},"volumes":[{"name":"storage","mount":"/data"}]}`)
+	revise("draft", "")
+
+	drive := t.TempDir()
+	m := &Manager{Store: st, Mat: &apps.Materializer{DataDir: t.TempDir(), FilesRoot: func() string { return drive }}}
+	hookApp, err := st.AppByName("hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookSpec, err := apps.LatestSpec(st, hookApp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(t.TempDir(), "artifact.tar")
+	if err := os.WriteFile(artifact, []byte("artifact"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.StageArtifact("hook", hookSpec, artifact, true, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	stage(t, m, "hub", "storage")
+	stage(t, m, "draft", "storage")
+
+	list, err := st.ListApps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs, err := apps.LatestSpecs(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := m.RestoresStaged(list, specs)
+	want := map[string]bool{"hook": true, "hub": true, "feed": false, "draft": true}
+	if len(got) != len(want) {
+		t.Fatalf("answered for %v, want %v", got, want)
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("%s: RestoresStaged says %t, want %t", name, got[name], w)
+		}
+		if one := m.RestoreStaged(name); one != w {
+			t.Errorf("%s: RestoreStaged says %t, want %t", name, one, w)
+		}
+	}
+}
+
 // An app with nested volumes can rewrite, through its outer mount, the root
 // of an inner volume — turning it into a symlink. Fog runs as root, so
 // following that link would let the app have root write its bytes anywhere,

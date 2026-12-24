@@ -460,11 +460,22 @@ func TestBuilderCurrentNeedsItsOwnNetworkAndConfig(t *testing.T) {
 	unconfigured := `Driver Options:        network="fog-build-a"` + flags
 	cur := `Driver Options:        env.FOG_BUILDER="` + builderVersion + `" network="fog-build-a"` + flags
 	older := `Driver Options:        env.FOG_BUILDER="1" network="fog-build-a"` + flags
-	if builderCurrent(shared, "fog-build-a") || builderCurrent(unconfigured, "fog-build-a") || builderCurrent(older, "fog-build-a") {
+	if builderCurrent(shared, "fog-build-a", "") || builderCurrent(unconfigured, "fog-build-a", "") || builderCurrent(older, "fog-build-a", "") {
 		t.Fatal("an older builder passed as current")
 	}
-	if !builderCurrent(cur, "fog-build-a") || builderCurrent(cur, "fog-build-b") {
+	if !builderCurrent(cur, "fog-build-a", "") || builderCurrent(cur, "fog-build-b", "") {
 		t.Fatal("builderCurrent is wrong")
+	}
+}
+
+// No rule of a builder's asks for a share of the disk to be free. On a disk
+// fuller than that every builder empties itself as it boots, however little
+// it holds, and no build finds its cache.
+func TestBuilderConfigAsksForNoShareOfTheDiskFree(t *testing.T) {
+	for _, line := range strings.Split(builderConfig, "\n") {
+		if strings.Contains(line, "minFreeSpace") && strings.Contains(line, "%") {
+			t.Errorf("%s", strings.TrimSpace(line))
+		}
 	}
 }
 
@@ -478,7 +489,7 @@ func TestEnsureBuilderReplacesKeepingState(t *testing.T) {
 	os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	cfg := filepath.Join(t.TempDir(), "builds", "buildkitd.toml")
-	if err := ensureBuilder(t.Context(), "a", cfg); err != nil {
+	if err := ensureBuilder(t.Context(), "a", cfg, ""); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(logPath)
@@ -491,6 +502,52 @@ func TestEnsureBuilderReplacesKeepingState(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(cfg); string(got) != builderConfig {
 		t.Errorf("config on disk = %q", got)
+	}
+}
+
+// Builders are told of one plain-HTTP registry, the host fog updates from,
+// and of none when that is HTTPS or no host fog could write into a config.
+func TestPlainHTTPHostIsOnlyFogsOwnSource(t *testing.T) {
+	for source, want := range map[string]string{
+		"http://git.lan/me/fog":          "git.lan",
+		"http://git.lan:3000/me/fog":     "git.lan:3000",
+		"https://github.com/fogapp/fog":  "",
+		"http://u:secret@git.lan/me/fog": "git.lan",
+		"http://[fd00::1]:3000/me/fog":   "",
+		"http://a,env.X=1/me/fog":        "",
+		"ssh://git@git.lan/me/fog.git":   "",
+		"":                               "",
+	} {
+		if got := plainHTTPHost(source); got != want {
+			t.Errorf("plainHTTPHost(%q) = %q, want %q", source, got, want)
+		}
+	}
+	if configFor("") != builderConfig || versionFor("") != builderVersion {
+		t.Error("a builder with no such registry changed")
+	}
+	if got := configFor("git.lan:3000"); !strings.HasPrefix(got, builderConfig) || !strings.Contains(got, "[registry.\"git.lan:3000\"]\n  http = true\n") {
+		t.Errorf("config = %s", got)
+	}
+}
+
+// A builder made before fog's source was this host is made again for it, its
+// cache kept, and one made for it is left alone.
+func TestEnsureBuilderFollowsTheRegistry(t *testing.T) {
+	for made, remade := range map[string]bool{versionFor(""): true, versionFor("old.lan"): true, versionFor("git.lan"): false} {
+		bin := t.TempDir()
+		logPath := filepath.Join(bin, "log")
+		script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\n" +
+			"case \"$1 $2\" in \"buildx inspect\") echo 'Driver Options: env.FOG_BUILDER=\"" + made + "\" network=\"fog-build-a\"'; echo 'BuildKit daemon flags: " + builderFlags + "';; esac\n"
+		os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cfg := filepath.Join(t.TempDir(), "builds", "buildkitd.toml")
+		if err := ensureBuilder(t.Context(), "a", cfg, "git.lan"); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(logPath)
+		if got := strings.Contains(string(raw), "buildx rm --keep-state --force fog-build-a") && strings.Contains(string(raw), "env.FOG_BUILDER="+versionFor("git.lan")); got != remade {
+			t.Errorf("made at %q: remade = %v, want %v\n%s", made, got, remade, raw)
+		}
 	}
 }
 

@@ -14,7 +14,7 @@
 
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleArrowUp, Info, LogOut, Palette, Shuffle } from "lucide-react";
+import { Info, LogOut, Palette, Shuffle } from "lucide-react";
 import { post } from "../api";
 import { errorText } from "./Async";
 import { useSettingToggle } from "../lib/useSettingToggle";
@@ -72,41 +72,26 @@ export default function Dock({ handle, basic }: { handle: string; basic?: boolea
 }
 
 // One item per Settings area; an area opens its first page. The badges
-// are its pages' own (apps overdue for a backup under Storage), so the
-// menu says which area the cog's dot is about. Updates is the one page
-// with an item of its own, the page most often wanted on its own, and
-// carries its count itself rather than leaving it on Server.
-const UPDATES = "server/updates";
-
+// are its pages' own (apps overdue for a backup under Storage, apps with
+// something newer on Updates), so the menu says which area the cog's dot
+// is about.
 function SettingsAreaItems({ pathname, onGo }: { pathname: string; onGo: () => void }) {
-  const updates = paths.settings(UPDATES);
-  const onUpdates = pathname === updates || pathname.startsWith(`${updates}/`);
   return (
     <>
       {SETTINGS_AREAS.map((a) => {
         const to = paths.settings(a.id);
-        const here = !onUpdates && (pathname === to || pathname.startsWith(`${to}/`));
+        const here = pathname === to || pathname.startsWith(`${to}/`);
         return (
           <DropdownMenuItem key={a.id} asChild>
             <Link to={to} onClick={onGo} aria-current={here ? "page" : undefined} className={here ? "font-medium text-accent" : undefined}>
               <span className="min-w-0 flex-1 truncate">{a.label}</span>
-              {a.pages
-                .filter((p) => `${a.id}/${p.id}` !== UPDATES)
-                .map((p) => (
-                  <SettingsBadge key={p.id} to={`${a.id}/${p.id}`} />
-                ))}
+              {a.pages.map((p) => (
+                <SettingsBadge key={p.id} to={`${a.id}/${p.id}`} />
+              ))}
             </Link>
           </DropdownMenuItem>
         );
       })}
-      <DropdownMenuSeparator />
-      <DropdownMenuItem asChild>
-        <Link to={updates} onClick={onGo} aria-current={onUpdates ? "page" : undefined} className={onUpdates ? "font-medium text-accent" : undefined}>
-          <CircleArrowUp aria-hidden />
-          <span className="min-w-0 flex-1 truncate">Updates</span>
-          <SettingsBadge to={UPDATES} />
-        </Link>
-      </DropdownMenuItem>
     </>
   );
 }

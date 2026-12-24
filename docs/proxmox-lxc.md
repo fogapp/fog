@@ -18,9 +18,12 @@ In the Proxmox web UI, open the node → **Shell**, and paste:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-lxc.sh)"
 ```
 
-You get a menu: **default settings** (CT at the next free id, `fog`, 4 cores,
-8 GB RAM, 64 GB disk, DHCP) or **advanced**, which asks for every value. Then
-it creates the container, installs into it, and prints the dashboard URL.
+You get one menu, showing what it will create: a container at the next free id
+called `fog`, with 4 cores, 8 GB RAM, a 64 GB disk and DHCP. A node with fewer
+than 4 cores gives all it has, and one with less than 16 GB of memory gives
+half. **Default** creates it with no more questions; **advanced** asks for
+every value. Then it creates the container, installs into it, and prints the
+dashboard URL.
 
 Nothing is asked twice and nothing outside the new container is touched. If a
 step fails, the container is left in place with the failing command named —
@@ -28,9 +31,15 @@ step fails, the container is left in place with the failing command named —
 
 ## Parameters
 
-Every value has a flag and an environment variable. With a terminal you're
-asked; without one (a cron job, a pipe) the defaults and environment are
-used, so the same script serves both. `--help` prints this table.
+Every value has a flag and an environment variable. Flags go on the end of the
+same line, after a `--`; with `--yes` nothing is asked:
+
+```sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-lxc.sh)" -- --ram 4096 --disk 128 --yes
+```
+
+Without a terminal (a cron job, a pipe) nothing is asked either: the defaults
+and environment are used. `--help` prints this table.
 
 | Flag | Env var | Default |
 |---|---|---|
@@ -38,11 +47,11 @@ used, so the same script serves both. `--help` prints this table.
 | `--hostname NAME` | `FOG_HOSTNAME` | `fog` — also `http://<name>.local` |
 | `--root-password PW` | `FOG_ROOT_PASSWORD` | none; use `pct enter` |
 | `--disk GB` | `FOG_DISK` | `64` |
-| `--cores N` | `FOG_CORES` | `4` |
-| `--ram MB` | `FOG_RAM` | `8192` |
+| `--cores N` | `FOG_CORES` | `4`, or all of a smaller node's |
+| `--ram MB` | `FOG_RAM` | `8192`, or half of a node with under 16 GB |
 | `--swap MB` | `FOG_SWAP` | `512` |
-| `--storage NAME` | `FOG_STORAGE` | asked, or the only `rootdir` storage |
-| `--template-storage NAME` | `FOG_TEMPLATE_STORAGE` | first `vztmpl` storage |
+| `--storage NAME` | `FOG_STORAGE` | `local-lvm`, `local-zfs` or `local`, whichever first has room; else the `rootdir` storage with the most free |
+| `--template-storage NAME` | `FOG_TEMPLATE_STORAGE` | `local`, else the `vztmpl` storage with the most free |
 | `--template NAME` | `FOG_TEMPLATE` | newest `debian-13-standard` |
 | `--privileged` | `FOG_UNPRIVILEGED=0` | unprivileged |
 | `--no-onboot` | `FOG_ONBOOT=0` | starts at boot |
@@ -68,6 +77,12 @@ used, so the same script serves both. `--help` prints this table.
 | `--base-domain DOMAIN` | `FOG_BASE_DOMAIN` | none |
 | `--yes` | `FOG_YES=1` | confirms the summary |
 | `--dry-run` | | prints the `pct create` and stops |
+
+A container shares the node's processor and memory, so sizes a VM couldn't
+have only get a warning here. Given more cores than the node has, it uses all
+of them. `--ram` is a limit, not a reservation: nothing is set aside, but a
+container allowed as much as the node has can use it all up, and Proxmox needs
+some for itself.
 
 ### Unattended
 

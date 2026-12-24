@@ -446,15 +446,27 @@ func TestServiceConsentReturn(t *testing.T) {
 	if got := f.svc.Return(context.Background(), "not-a-state", true, "op"); got.Consumer != nil {
 		t.Fatalf("unknown state: %+v", got)
 	}
-	got := f.svc.Return(context.Background(), state, true, "op")
+	claimed := f.svc.Return(context.Background(), state, true, "op")
+	if claimed.Consumer == nil || !claimed.Claimed() || claimed.Provider() != "glass" || claimed.Connected {
+		t.Fatalf("approved: %+v", claimed)
+	}
+	if len(f.specs.secrets) != 0 {
+		t.Fatalf("claimed, not yet set: %v", f.specs.secrets)
+	}
+	// The state is spent at once: a reload while it is being set claims
+	// nothing twice.
+	if again := f.svc.Return(context.Background(), state, true, "op"); again.Consumer != nil {
+		t.Fatalf("a spent state lands nowhere: %+v", again)
+	}
+	if c := f.list(t).Connected; len(c) != 1 || c[0].State != StatePending || !strings.HasPrefix(c[0].Problem, "Approved in glass — connecting") {
+		t.Fatalf("being set: %+v", c)
+	}
+	got := f.svc.Finish(context.Background(), claimed, "op")
 	if got.Consumer == nil || got.Outcome != "connected=glass" || !got.Connected {
-		t.Fatalf("approved: %+v", got)
+		t.Fatalf("finished: %+v", got)
 	}
 	if f.specs.secrets["GLASS_READ_TOKEN"] != "tok" {
 		t.Fatalf("secrets: %v", f.specs.secrets)
-	}
-	if again := f.svc.Return(context.Background(), state, true, "op"); again.Consumer != nil {
-		t.Fatalf("a spent state lands nowhere: %+v", again)
 	}
 	if c := f.list(t).Connected; len(c) != 1 || c[0].State != StateConnected {
 		t.Fatalf("connected: %+v", c)
@@ -474,6 +486,45 @@ func TestServiceConsentReturn(t *testing.T) {
 	}
 	if left, _ := f.st.ListIntegrations(f.consumer.ID); len(left) != 0 {
 		t.Fatalf("declined leaves nothing: %+v", left)
+	}
+}
+
+// Cancelled between the claim and setting it, the credential is revoked at
+// the provider and nothing is set.
+func TestServiceConsentCancelledWhileSetting(t *testing.T) {
+	f := newFixture(t)
+	f.wants(t, apps.Want{Offer: "glass/read"})
+	var state string
+	f.caller.fn = func(ctx context.Context, method, path string, body any) ([]byte, error) {
+		if method == "POST" && path == Path {
+			u, _ := url.Parse(body.(map[string]any)["return_to"].(string))
+			state = u.Query().Get("state")
+		}
+		if strings.HasSuffix(path, "/claim") {
+			return []byte(`{"secrets":{"GLASS_READ_TOKEN":"tok"}}`), nil
+		}
+		return f.provider(ctx, method, path, body)
+	}
+	if _, err := f.connect(t, "glass"); err != nil || state == "" {
+		t.Fatalf("ask: %v %q", err, state)
+	}
+	claimed := f.svc.Return(context.Background(), state, true, "op")
+	if !claimed.Claimed() {
+		t.Fatalf("approved: %+v", claimed)
+	}
+	if _, err := f.svc.Disconnect(context.Background(), f.consumer, "glass", false, "op"); err != nil {
+		t.Fatal(err)
+	}
+	f.caller.calls = nil
+	got := f.svc.Finish(context.Background(), claimed, "op")
+	if got.Connected || !strings.HasPrefix(got.Outcome, "error=") {
+		t.Fatalf("cancelled: %+v", got)
+	}
+	if !slices.Contains(f.caller.calls, "DELETE glass"+Path+"/read_newtab") {
+		t.Fatalf("cancelled must revoke: %v", f.caller.calls)
+	}
+	if len(f.specs.secrets) != 0 {
+		t.Fatalf("cancelled sets nothing: %v", f.specs.secrets)
 	}
 }
 

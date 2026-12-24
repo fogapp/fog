@@ -1,4 +1,4 @@
-// Settings › Server › Updates: both meanings of the word in one place. Fog's own
+// Settings › Updates: both meanings of the word in one place. Fog's own
 // release channel with the self-update trigger comes first — it is the
 // update that changes what everything else runs on — and then the apps:
 // which have something newer, what their policy does about it, and the

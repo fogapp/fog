@@ -74,6 +74,11 @@ func (l *liveDeploy) append(p []byte) {
 	l.truncated = true
 }
 
+// StageBuildQueued is the stage of a deploy whose build is waiting its turn
+// (build.Turn). Nothing of it is running yet, so the tray counts it instead
+// of drawing it a bar.
+const StageBuildQueued = "waiting for other builds to finish"
+
 func (l *liveDeploy) setStage(s string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

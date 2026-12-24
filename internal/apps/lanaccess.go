@@ -37,11 +37,17 @@ const LanNetworkName = "fog-lan"
 // which of a container's networks carries its default route (gw_priority).
 const lanMinDockerMajor = 28
 
-// LanAccess puts a service on the household LAN at Address.
+// LanAccess puts a service on the household LAN: at Address, or at one
+// fog leases from the router for it (Lease).
 type LanAccess struct {
 	// Address is the service's own IPv4 address on the LAN: one the
 	// router's DHCP will never hand out, and that nothing else holds.
-	Address string `json:"address"`
+	Address string `json:"address,omitempty"`
+	// Lease has fog ask the router's DHCP for the address instead, under a
+	// MAC address of the service's own, and keep renewing it (lanlease.go).
+	// The router then never hands the address to anything else. A leased
+	// service is acknowledged by its name, not an address.
+	Lease bool `json:"lease,omitempty"`
 }
 
 // Device is one host device handed to a service.
@@ -63,10 +69,28 @@ func (d Device) Target() string {
 }
 
 // LanUse is one service's place on the LAN; Service is a process's or a
-// sidecar's name.
+// sidecar's name. A leased one has no Address in the spec.
 type LanUse struct {
 	Service string
 	Address string
+	Lease   bool
+}
+
+// Ack is how acknowledgeLanAccess, and the operator's approval, name the
+// use: its address, or for a leased one the service.
+func (u LanUse) Ack() string {
+	if u.Lease {
+		return u.Service
+	}
+	return u.Address
+}
+
+// Where says where on the LAN the service is, for a person.
+func (u LanUse) Where() string {
+	if u.Lease {
+		return "at an address the router gives it"
+	}
+	return "at " + u.Address
 }
 
 // DeviceUse is one device one service is handed.
@@ -80,12 +104,12 @@ func (s *AppSpec) LanUses() []LanUse {
 	var out []LanUse
 	for _, p := range s.Processes {
 		if p.Lan != nil {
-			out = append(out, LanUse{Service: p.Name, Address: p.Lan.Address})
+			out = append(out, LanUse{Service: p.Name, Address: p.Lan.Address, Lease: p.Lan.Lease})
 		}
 	}
 	for _, a := range s.Aux {
 		if a.Lan != nil {
-			out = append(out, LanUse{Service: a.Name, Address: a.Lan.Address})
+			out = append(out, LanUse{Service: a.Name, Address: a.Lan.Address, Lease: a.Lan.Lease})
 		}
 	}
 	return out
@@ -166,7 +190,18 @@ func (s *AppSpec) validateLanAndDevices() error {
 		ackLan[a] = true
 	}
 	seenAddr := map[string]string{}
+	acked := map[string]bool{}
 	for _, u := range lan {
+		if u.Lease {
+			if u.Address != "" {
+				return fmt.Errorf("%s: a LAN place is either at an address or leased from the router, not both", u.Service)
+			}
+			acked[u.Service] = true
+			if !ackLan[u.Service] {
+				return fmt.Errorf("%s joins the household LAN, where it can see and talk to every device on the network; list %s under acknowledgeLanAccess to allow it", u.Service, u.Service)
+			}
+			continue
+		}
 		if _, err := ValidateLanAddress(u.Address); err != nil {
 			return fmt.Errorf("%s: %w", u.Service, err)
 		}
@@ -174,12 +209,13 @@ func (s *AppSpec) validateLanAndDevices() error {
 			return fmt.Errorf("%s and %s both ask for the LAN address %s — each needs its own", other, u.Service, u.Address)
 		}
 		seenAddr[u.Address] = u.Service
+		acked[u.Address] = true
 		if !ackLan[u.Address] {
 			return fmt.Errorf("%s joins the household LAN at %s, where it can see and talk to every device on the network; list %s under acknowledgeLanAccess to allow it", u.Service, u.Address, u.Address)
 		}
 	}
 	for a := range ackLan {
-		if _, used := seenAddr[a]; !used {
+		if !acked[a] {
 			return fmt.Errorf("acknowledgeLanAccess lists %s, which no process or sidecar asks for", a)
 		}
 	}
@@ -347,49 +383,74 @@ func HostLanSegment() (LanSegment, error) {
 }
 
 // prepareLan makes the LAN network for a spec that asks for it, after
-// checking each address against this machine's LAN and every other app's.
-// specs are the deployed specs, the one being deployed among them.
-func (e *Engine) prepareLan(ctx context.Context, name string, spec *AppSpec, specs map[string]*AppSpec) error {
+// checking each address against this machine's LAN and every other app's,
+// and leases from the router the addresses of the services that lease
+// theirs. specs are the deployed specs, the one being deployed among them.
+func (e *Engine) prepareLan(ctx context.Context, name string, spec *AppSpec, specs map[string]*AppSpec) (map[string]ServiceLease, error) {
 	uses := spec.LanUses()
+	// What it leased and no longer asks for goes back to the router.
+	e.releaseUnused(name, spec)
 	if len(uses) == 0 {
-		return nil
+		return nil, nil
 	}
-	probe := e.LanSegment
-	if probe == nil {
-		probe = HostLanSegment
-	}
-	seg, err := probe()
+	seg, err := e.lanSegment()
 	if err != nil {
-		return rulesError{fmt.Errorf("%s asks for the household LAN, which fog can't find: %w", name, err)}
+		return nil, rulesError{fmt.Errorf("%s asks for the household LAN, which fog can't find: %w", name, err)}
 	}
-	for _, u := range uses {
-		ip, err := ValidateLanAddress(u.Address)
-		if err == nil {
-			err = seg.Admit(ip)
-		}
-		if err != nil {
-			return rulesError{fmt.Errorf("%s (%s): %w", name, u.Service, err)}
-		}
+	held := func(service, addr string) error {
 		for other, os := range specs {
 			if other == name {
 				continue
 			}
 			for _, ou := range os.LanUses() {
-				if ou.Address == u.Address {
-					return rulesError{fmt.Errorf("%s (%s) asks for the LAN address %s, which %s (%s) already holds", name, u.Service, u.Address, other, ou.Service)}
+				if !ou.Lease && ou.Address == addr {
+					return rulesError{fmt.Errorf("%s (%s) asks for the LAN address %s, which %s (%s) already holds", name, service, addr, other, ou.Service)}
 				}
 			}
+		}
+		return nil
+	}
+	for _, u := range uses {
+		if u.Lease {
+			continue
+		}
+		ip, err := ValidateLanAddress(u.Address)
+		if err == nil {
+			err = seg.Admit(ip)
+		}
+		if err != nil {
+			return nil, rulesError{fmt.Errorf("%s (%s): %w", name, u.Service, err)}
+		}
+		if err := held(u.Service, u.Address); err != nil {
+			return nil, err
 		}
 	}
 	if v, err := e.Docker.Version(ctx); err == nil {
 		if major, _ := strconv.Atoi(strings.SplitN(v.Version, ".", 2)[0]); major > 0 && major < lanMinDockerMajor {
-			return rulesError{fmt.Errorf("LAN access needs Docker %d or newer; this server runs %s", lanMinDockerMajor, v.Version)}
+			return nil, rulesError{fmt.Errorf("LAN access needs Docker %d or newer; this server runs %s", lanMinDockerMajor, v.Version)}
 		}
+	}
+	var leases map[string]ServiceLease
+	for _, u := range uses {
+		if !u.Lease {
+			continue
+		}
+		l, err := e.leaseFor(ctx, name, spec, u.Service, seg)
+		if err != nil {
+			return nil, err
+		}
+		if err := held(u.Service, l.Address); err != nil {
+			return nil, err
+		}
+		if leases == nil {
+			leases = map[string]ServiceLease{}
+		}
+		leases[u.Service] = l
 	}
 	if err := e.Docker.EnsureLanNetwork(ctx, LanNetworkName, dockerx.LanNetwork{
 		Parent: seg.Interface, Subnet: seg.Subnet.String(), Gateway: seg.Gateway.String(),
 	}, map[string]string{netLabel: "lan"}); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return leases, nil
 }

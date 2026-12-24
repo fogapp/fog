@@ -10,10 +10,16 @@
 // sidebar). It folds to icons (⌘B); on a phone it is a sheet, opened from
 // the bar across the top of the page.
 //
+// Settings is the one place the column does change. Its pages are many and
+// grouped, and a cog menu away from each other is too far, so on any
+// Settings page the sidebar becomes Settings' own map: Home to leave by,
+// the overview, and the six areas, the one you are in open to its pages
+// (SettingsNav). Leave Settings and the map of fog is back as it was.
+//
 // Basic mode keeps the one thing a household navigates by: the app list.
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, ChevronDown, ChevronRight, Folder, FolderClosed, FolderOpen, House, Inbox, LayoutGrid, Network, Search, Wrench, type LucideIcon } from "lucide-react";
+import { BookOpen, ChevronDown, CircleArrowUp, ChevronRight, Folder, FolderClosed, FolderOpen, Globe, HardDrive, House, Inbox, LayoutGrid, Network, Search, Server, Settings2, SlidersHorizontal, Users, Wrench, type LucideIcon } from "lucide-react";
 import { Link, NavLink, useLocation, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { AppStatus, ShellApp } from "../api";
@@ -24,10 +30,13 @@ import { useSidebarTheme } from "../theme";
 import { useFilePins, usePinActions } from "../lib/useFilePins";
 import { useSidebarFold } from "../lib/useSidebarFold";
 import { useStarredApps } from "../lib/useStarredApps";
-import { APPS, entryHidden, filedUnder, folderOfKey, isPageKey, layoutApps, topEntries, useArrangement } from "../lib/arrangement";
+import { APPS, entryHidden, filedUnder, folderOfKey, isPageKey, layoutApps, topEntries, useArrangement, useArrangementReady, useSaveArrangement } from "../lib/arrangement";
+import { SidebarDragProvider, appRowId, useEntryDrag, useSidebarDrag } from "../lib/sidebarDrag";
 import { liveDeploysQuery, setClosedDeploys, useClosedDeploys } from "../lib/deployTray";
 import { shellIcon, useShell } from "../lib/shell";
 import { peerLabel } from "../lib/format";
+import { SETTINGS_AREAS, settingsPageTo, type SettingsAreaId } from "../lib/settings";
+import { SettingsBadge } from "./SettingsBadges";
 import { Dot } from "../pages/app/cockpit";
 import { peerTone, stateWord } from "../pages/federation/data";
 import { SidebarBrand } from "../fog-ui/fog/sidebar";
@@ -55,6 +64,9 @@ import { Hint } from "@/fog-ui/fog/hint";
 // A row: muted until hovered. The active row is the beacon: its tint
 // behind, its colour on the words.
 const ROW = "text-ink-muted hover:text-ink data-[active=true]:bg-accent/10 data-[active=true]:font-medium data-[active=true]:text-accent";
+
+// A heading an app is about to be dropped into.
+const INTO = "bg-accent/10 text-ink ring-1 ring-inset ring-accent";
 
 // What rides at a row's end — a count, a dot — goes when the sidebar is
 // folded to icons, where the row is only its icon.
@@ -103,6 +115,8 @@ function FoldButton({ fold }: { fold: Fold }) {
 export default function Sidebar({ handle, basic }: { handle: string; basic?: boolean }) {
   const closeSheet = useCloseSheet();
   const own = useSidebarTheme();
+  const { pathname } = useLocation();
+  const inSettings = !basic && (pathname === paths.settings() || pathname.startsWith(`${paths.settings()}/`));
   return (
     <FogSidebar collapsible="icon">
       {/* The sidebar's surface, drawn here rather than left to fog-ui's own
@@ -113,9 +127,15 @@ export default function Sidebar({ handle, basic }: { handle: string; basic?: boo
         <SidebarBrand mark={<Logo className="h-5" />} name="fog" link={<Link to={paths.home} onClick={closeSheet} />} />
 
         <SidebarContent className="gap-0">
-          <nav aria-label="fog" className="contents">
-            <Nav basic={basic} />
-          </nav>
+          {inSettings ? (
+            <nav aria-label="Settings" className="contents">
+              <SettingsNav />
+            </nav>
+          ) : (
+            <nav aria-label="fog" className="contents">
+              <Nav basic={basic} />
+            </nav>
+          )}
         </SidebarContent>
 
         {!basic && <HiddenDeploys />}
@@ -141,9 +161,13 @@ function Nav({ basic }: { basic?: boolean }) {
   // While the Apps list's filter is open its matches are all in that
   // list, so the folders step aside rather than show an app twice.
   const [filtering, setFiltering] = useState(false);
+  const ready = useArrangementReady();
+  const save = useSaveArrangement();
+  const { isMobile, state } = useSidebar();
 
   const layout = useMemo(() => layoutApps(apps.data ?? [], arrangement, starred), [apps.data, arrangement, starred]);
-  const keys = topEntries(apps.data ?? [], arrangement, { shell: shell.map((a) => a.app), maintenance })
+  const top = topEntries(apps.data ?? [], arrangement, { shell: shell.map((a) => a.app), maintenance });
+  const keys = top
     .filter((k) => !entryHidden(k, arrangement))
     .filter((k) => !basic || !isPageKey(k))
     .filter((k) => !(filtering && folderOfKey(k) !== undefined));
@@ -170,7 +194,7 @@ function Nav({ basic }: { basic?: boolean }) {
       case APPS: return <AppList key={k} onFiltering={setFiltering} />;
       case "inbox": return <InboxRow key={k} />;
       case "drive": return <DriveGroup key={k} />;
-      case "docs": return <SidebarMenuItem key={k}><PageRow to={paths.docs} label="Docs" icon={BookOpen} /></SidebarMenuItem>;
+      case "docs": return <DocsRow key={k} />;
       case "connect": return <PeerList key={k} />;
       case "maintenance": return <MaintenanceRow key={k} />;
       default: return null;
@@ -178,8 +202,19 @@ function Nav({ basic }: { basic?: boolean }) {
   };
 
   const home = <SidebarMenuItem><PageRow to={paths.home} end label="Home" icon={House} /></SidebarMenuItem>;
+  // Dragging rows rearranges the sidebar (lib/sidebarDrag.tsx): not folded
+  // to icons, not in the phone's sheet, not while the filter shows its
+  // matches, and only once there is an arrangement to edit.
+  const canDrag = ready && !!apps.data && !isMobile && state !== "collapsed" && !filtering;
   return (
-    <>
+    <SidebarDragProvider
+      enabled={canDrag}
+      arrangement={arrangement}
+      apps={apps.data ?? []}
+      top={top}
+      shown={keys}
+      onMove={save.mutate}
+    >
       {!basic && !homeLeads && (
         <SidebarGroup>
           <SidebarMenu>{home}</SidebarMenu>
@@ -193,6 +228,85 @@ function Nav({ basic }: { basic?: boolean }) {
           </SidebarMenu>
         </SidebarGroup>
       ))}
+    </SidebarDragProvider>
+  );
+}
+
+const AREA_ICONS: Record<SettingsAreaId, LucideIcon> = {
+  server: Server,
+  updates: CircleArrowUp,
+  network: Globe,
+  storage: HardDrive,
+  access: Users,
+  preferences: SlidersHorizontal,
+};
+
+// The sidebar on a Settings page: Home, the way back to the rest of fog;
+// then the overview and every area. The area you are in is open to its
+// pages, each with its badge; the others are one row each, wearing their
+// pages' badges so the row says why it wants a look. Folded to icons the
+// areas are their icons, and the frame's strip of pages stands in for the
+// list (pages/settings/Frame.tsx).
+function SettingsNav() {
+  const { pathname } = useLocation();
+  const closeSheet = useCloseSheet();
+  return (
+    <>
+      <SidebarGroup>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <PageRow to={paths.home} end label="Home" icon={House} />
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarGroup>
+      <SidebarGroup>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <PageRow to={paths.settings()} end label="Settings" icon={Settings2} />
+          </SidebarMenuItem>
+          {SETTINGS_AREAS.map((a) => {
+            const to = paths.settings(a.id);
+            const open = pathname === to || pathname.startsWith(`${to}/`);
+            // An area that is one page is a row of its own, with nothing under it.
+            const single = a.pages.length === 1;
+            return (
+              <SidebarMenuItem key={a.id}>
+                <SidebarMenuButton asChild isActive={open} tooltip={a.label} className={ROW}>
+                  <Link to={paths.settings(settingsPageTo(a, a.pages[0]))} aria-current={single && open ? "page" : undefined} onClick={closeSheet}>
+                    <NavIcon icon={AREA_ICONS[a.id]} />
+                    <span>{a.label}</span>
+                    {(!open || single) && (
+                      <span className={END}>
+                        {a.pages.map((p) => (
+                          <SettingsBadge key={p.id} to={`${a.id}/${p.id}`} />
+                        ))}
+                      </span>
+                    )}
+                  </Link>
+                </SidebarMenuButton>
+                {open && !single && (
+                  <SidebarMenuSub aria-label={`${a.label} settings`}>
+                    {a.pages.map((p) => {
+                      const page = paths.settings(settingsPageTo(a, p));
+                      const here = pathname === page || pathname.startsWith(`${page}/`);
+                      return (
+                        <SidebarMenuSubItem key={p.id}>
+                          <SidebarMenuSubButton asChild isActive={here} className={ROW}>
+                            <Link to={page} aria-current={here ? "page" : undefined} onClick={closeSheet}>
+                              <span className="min-w-0 flex-1 truncate">{p.label}</span>
+                              <SettingsBadge to={`${a.id}/${p.id}`} />
+                            </Link>
+                          </SidebarMenuSubButton>
+                        </SidebarMenuSubItem>
+                      );
+                    })}
+                  </SidebarMenuSub>
+                )}
+              </SidebarMenuItem>
+            );
+          })}
+        </SidebarMenu>
+      </SidebarGroup>
     </>
   );
 }
@@ -252,11 +366,23 @@ function PageRow({ to, end, label, icon, fold, children }: {
 
 function InboxRow() {
   const counts = useInboxCounts();
+  const drag = useEntryDrag("inbox");
   return (
-    <SidebarMenuItem>
+    <SidebarMenuItem {...drag.handlers} className={drag.dim}>
+      {drag.line}
       <PageRow to={paths.inbox()} label="Inbox" icon={Inbox}>
         <Badge count={counts.total} hot={counts.hot} label="waiting in the inbox" />
       </PageRow>
+    </SidebarMenuItem>
+  );
+}
+
+function DocsRow() {
+  const drag = useEntryDrag("docs");
+  return (
+    <SidebarMenuItem {...drag.handlers} className={drag.dim}>
+      {drag.line}
+      <PageRow to={paths.docs} label="Docs" icon={BookOpen} />
     </SidebarMenuItem>
   );
 }
@@ -265,8 +391,10 @@ function DriveGroup() {
   const pins = useFilePins();
   const [folded, toggle] = useSidebarFold("drive");
   const fold = (pins.data?.length ?? 0) > 0 ? { folded, toggle, label: "pins" } : undefined;
+  const drag = useEntryDrag("drive");
   return (
-    <SidebarMenuItem className="group/fold">
+    <SidebarMenuItem {...drag.handlers} className={`group/fold ${drag.dim}`}>
+      {drag.line}
       <PageRow to={paths.files()} label="Drive" icon={FolderClosed} fold={fold} />
       {fold && !folded && <DrivePins />}
     </SidebarMenuItem>
@@ -329,8 +457,10 @@ function DrivePins() {
 // the app itself, on its own address, with the app's count for you.
 function ShellRow({ app: a }: { app: ShellApp }) {
   const Icon = shellIcon(a.nav!.icon);
+  const drag = useEntryDrag(`shell:${a.app}`);
   return (
-    <SidebarMenuItem>
+    <SidebarMenuItem {...drag.handlers} className={drag.dim}>
+      {drag.line}
       <SidebarMenuButton asChild tooltip={a.nav!.label} className={ROW}>
         <a href={a.nav!.url} target="_blank" rel="noreferrer">
           <NavIcon icon={Icon} />
@@ -356,8 +486,10 @@ function MaintenanceRow() {
 function MaintenanceRowOn() {
   const drift = useQuery({ ...driftQuery, refetchInterval: 60_000 });
   const pending = drift.data?.filter((d) => d.pending).length ?? 0;
+  const drag = useEntryDrag("maintenance");
   return (
-    <SidebarMenuItem>
+    <SidebarMenuItem {...drag.handlers} className={drag.dim}>
+      {drag.line}
       <PageRow to={paths.maintenance} label="Maintenance" icon={Wrench}>
         <Badge count={pending} label="with patches waiting for a deploy" />
       </PageRow>
@@ -382,21 +514,32 @@ function MaintenanceRowOn() {
 // the filter closes.
 const FILTER_FROM = 8;
 
-function AppRows({ apps, label = "Apps", note }: {
+function AppRows({ apps, label = "Apps", note, folder }: {
   apps: AppStatus[];
   label?: string;
   /** A word after the name: where a filter's match is filed. */
   note?: (a: AppStatus) => string;
+  /** The list these rows are ("" for Apps), when they can be dragged: not a filter's matches. */
+  folder?: string;
 }) {
   const closeSheet = useCloseSheet();
   const { pathname } = useLocation();
+  const drag = useSidebarDrag();
+  const starred = useStarredApps();
+  const names = apps.map((a) => a.name);
   return (
     <SidebarMenuSub aria-label={label}>
       {apps.map((a) => {
         const to = paths.app(a.name);
         const active = pathname === to || pathname.startsWith(`${to}/`);
+        const id = appRowId(a.name);
         return (
-          <SidebarMenuSubItem key={a.name}>
+          <SidebarMenuSubItem
+            key={a.name}
+            {...(folder !== undefined ? drag.app(a, folder, names, starred.has(a.name)) : {})}
+            className={drag.dragging(id) ? "opacity-40" : undefined}
+          >
+            {folder !== undefined && drag.line(id)}
             <SidebarMenuSubButton asChild isActive={active} className={ROW}>
               <NavLink to={to} onClick={closeSheet}>
                 <span className="min-w-0 flex-1 truncate">
@@ -481,10 +624,13 @@ function AppList({ onFiltering }: { onFiltering: (on: boolean) => void }) {
   // typed — never the whole list.
   const open = !folded || needle !== "";
   const onAdd = location.pathname === paths.newApp;
+  const drag = useEntryDrag(APPS);
+  const dragApps = useSidebarDrag();
 
   return (
     <>
-      <SidebarMenuItem ref={root} className="group/fold">
+      <SidebarMenuItem ref={root} {...drag.handlers} className={`group/fold ${drag.dim}`}>
+        {drag.line}
         {/* The heading is the way in to Add app, with a + at its end. While
             the filter is open it fades out of sight and out of reach, keeping
             its place, and the box lies over it. */}
@@ -492,7 +638,8 @@ function AppList({ onFiltering }: { onFiltering: (on: boolean) => void }) {
           asChild
           isActive={onAdd}
           tooltip="Apps: add an app"
-          className={`${ROW} transition-[opacity,visibility] duration-200 ${filtering ? "invisible opacity-0" : ""} ${canFilter ? "pr-9" : ""}`}
+          className={`${ROW} transition-[opacity,visibility] duration-200 ${filtering ? "invisible opacity-0" : ""} ${canFilter ? "pr-9" : ""} ${dragApps.intoOver("") ? INTO : ""}`}
+          {...dragApps.into("")}
         >
           <Link to={paths.newApp} title="Add app" aria-hidden={filtering || undefined} onClick={closeSheet}>
             <NavIcon icon={LayoutGrid} folds />
@@ -548,7 +695,7 @@ function AppList({ onFiltering }: { onFiltering: (on: boolean) => void }) {
           </>
         )}
         {!open ? (
-          list.length > 0 && <AppRows apps={list} />
+          list.length > 0 && <AppRows apps={list} folder="" />
         ) : apps.isLoading ? (
           <SubNote>Loading apps…</SubNote>
         ) : apps.isError ? (
@@ -560,7 +707,7 @@ function AppList({ onFiltering }: { onFiltering: (on: boolean) => void }) {
           // empty, which is not worth a line.
           needle !== "" && <SubNote>Nothing matches “{q.trim()}”.</SubNote>
         ) : (
-          <AppRows apps={list} note={needle ? (a) => filedUnder(a, prefs) : undefined} />
+          <AppRows apps={list} note={needle ? (a) => filedUnder(a, prefs) : undefined} folder={needle ? undefined : ""} />
         )}
       </SidebarMenuItem>
     </>
@@ -582,13 +729,17 @@ function FolderSection({ folder, apps }: { folder: string; apps: AppStatus[] }) 
   const shown = open ? apps : here;
   const errors = apps.reduce((n, a) => n + (a.openErrors ?? 0), 0);
   const Icon = open ? FolderOpen : Folder;
+  const drag = useEntryDrag(`folder:${folder}`);
+  const dragApps = useSidebarDrag();
   return (
-    <SidebarMenuItem className="group-data-[collapsible=icon]:hidden">
+    <SidebarMenuItem {...drag.handlers} className={`group-data-[collapsible=icon]:hidden ${drag.dim}`}>
+      {drag.line}
       <SidebarMenuButton
         onClick={toggle}
         aria-expanded={open}
         aria-label={`${folder}: ${open ? "hide" : "show"} its ${apps.length === 1 ? "app" : `${apps.length} apps`}`}
-        className={ROW}
+        className={`${ROW} ${dragApps.intoOver(folder) ? INTO : ""}`}
+        {...dragApps.into(folder)}
       >
         <Icon className="opacity-80" aria-hidden />
         <span>{folder}</span>
@@ -597,7 +748,7 @@ function FolderSection({ folder, apps }: { folder: string; apps: AppStatus[] }) 
           {!open && <span className="text-[11px] tabular-nums text-ink-faint">{apps.length}</span>}
         </span>
       </SidebarMenuButton>
-      {shown.length > 0 && <AppRows apps={shown} label={folder} />}
+      {shown.length > 0 && <AppRows apps={shown} label={folder} folder={folder} />}
     </SidebarMenuItem>
   );
 }
@@ -620,8 +771,10 @@ function PeerList() {
   const onPage = location.pathname === paths.federation;
   const [folded, toggle] = useSidebarFold("connect");
   const fold = peers.length > 0 ? { folded, toggle, label: "peers" } : undefined;
+  const drag = useEntryDrag("connect");
   return (
-    <SidebarMenuItem className="group/fold">
+    <SidebarMenuItem {...drag.handlers} className={`group/fold ${drag.dim}`}>
+      {drag.line}
       <SidebarMenuButton asChild isActive={onPage && !params.get("peer")} tooltip="Connect" className={ROW}>
         <Link to={paths.federation} onClick={closeSheet}>
           <NavIcon icon={Network} folds={!!fold} />

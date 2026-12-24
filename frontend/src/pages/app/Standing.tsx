@@ -21,6 +21,7 @@ import { diskKey, diskOf, isLow, type DriveDisk } from "../../lib/driveDisk";
 import { toneClass } from "../../lib/updates";
 import type { AppActions } from "./Actions";
 import { AddressGroup } from "./Address";
+import { HomeNetworkGroup } from "./HomeNetwork";
 import { NeedsGroup, useNeeds } from "./Overview";
 import { SourceLine } from "./Source";
 import { Bar, Dot, Group, Key, Pill, SlotLink, whenShort } from "./cockpit";
@@ -58,6 +59,7 @@ export function StandingColumn({ name, detail, status, statusKnown, container, c
       <Version name={name} detail={detail} status={status} statusKnown={statusKnown} container={container} actions={actions} onUpdate={onUpdate} />
       <NeedsGroup needs={needs} gap={GAP} first={false} />
       <AddressGroup name={name} detail={detail} status={status} gap={GAP} onSaved={onSaved} />
+      <HomeNetworkGroup name={name} detail={detail} gap={GAP} onSaved={onSaved} />
       <ContainerGroup detail={detail} status={status} container={container} containerError={containerError} />
       <DriveGroup volumes={volumes} filesStatus={filesStatus} onGoDrive={onGoDrive} />
       <FederationGroup name={name} volumes={volumes} onGoFed={onGoFed} />

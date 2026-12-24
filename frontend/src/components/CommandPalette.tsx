@@ -17,7 +17,7 @@ import {
   APP_SECTIONS, APP_SECTION_LABELS, INBOX_TABS, INBOX_TAB_LABELS,
   appNameFromPath, paths,
 } from "../lib/paths";
-import { SETTINGS_AREAS, type SettingsTo } from "../lib/settings";
+import { SETTINGS_AREAS, settingsPageTo } from "../lib/settings";
 import { appsKey, useApps } from "../lib/useApps";
 import { filesKey } from "../lib/useFiles";
 import { displayName } from "../lib/displayName";
@@ -191,8 +191,8 @@ export default function CommandPalette({ basic }: { basic?: boolean }) {
       for (const a of SETTINGS_AREAS) {
         for (const p of a.pages) {
           out.push({
-            id: `set:${a.id}/${p.id}`, label: `Settings › ${a.label} › ${p.label}`, group: "Settings",
-            to: paths.settings(`${a.id}/${p.id}` as SettingsTo), terms: p.terms,
+            id: `set:${a.id}/${p.id}`, label: a.pages.length === 1 ? `Settings › ${a.label}` : `Settings › ${a.label} › ${p.label}`, group: "Settings",
+            to: paths.settings(settingsPageTo(a, p)), terms: p.terms,
           });
         }
       }

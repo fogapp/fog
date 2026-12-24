@@ -181,7 +181,7 @@ release signed by the old key pins both, and a later one drops the old.
 |---|---|
 | **`install.sh`** | `FOG_SOURCE=…` (the old `FOG_REPO_URL` still works) |
 | **`proxmox-lxc.sh`, `proxmox-vm.sh`** | `--source …` or `FOG_SOURCE`; they resolve and verify once on the node and carry the verified `install.sh` into the container or VM |
-| **fogd's self-update** | Settings › Server › Updates › *Update source* › *Repository URL*. `install.sh` seeds it from wherever it installed from — a drop-in on the unit setting `FOG_UPDATE_BASE_URL` (the source, or `FOG_MANIFEST_URL` when that was given) and `FOG_UPDATE_BRANCH` — so a fresh server already updates from the right place, whatever shape its source is; the setting, once written, wins |
+| **fogd's self-update** | Settings › Updates › *Update source* › *Repository URL*. `install.sh` seeds it from wherever it installed from — a drop-in on the unit setting `FOG_UPDATE_BASE_URL` (the source, or `FOG_MANIFEST_URL` when that was given) and `FOG_UPDATE_BRANCH` — so a fresh server already updates from the right place, whatever shape its source is; the setting, once written, wins |
 | **`scripts/release.sh`** | `FOG_GIT_HOST`, `FOG_GIT_OWNER`, `FOG_GIT_REPO`, `FOG_GIT_USER`, `FOG_GIT_TOKEN`; `FOG_ARTIFACT_BASE` serves the binaries from a mirror or CDN; `FOG_SIGNING_KEY`. It sends the git credential over `http://` only to the one host this clone names in `git config fog.insecureCredentialHost` (a server on your own network; never committed), and refuses to build a tree with untracked files |
 | **`scripts/publish-public.sh`** | pushes the released tree to `github.com/fogapp/fog` and publishes `bin/release/` as the GitHub release of the same version (`scripts/publish-github-release`, as the `fogapp` account through `gh`) — the `/release` skill |
 
@@ -272,7 +272,7 @@ fails.
 A fork does the same with its own repo (`FOG_PUBLIC_REPO`,
 `FOG_PUBLIC_GH_USER`) and its own key, or uploads its `bin/release/*` with
 `gh release create`. To move an existing server to a GitHub source, set
-Settings › Server › Updates › *Update source* › *Repository URL* to the repo
+Settings › Updates › *Update source* › *Repository URL* to the repo
 URL; nothing else changes: the manifest format, the signature, the
 checksums, and the unit are identical.
 

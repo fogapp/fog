@@ -263,22 +263,22 @@ func TestPrepareLanRefusals(t *testing.T) {
 	e := &Engine{LanSegment: func() (LanSegment, error) { return seg, nil }}
 	spec := lanSpec()
 	other := lanSpec()
-	err := e.prepareLan(t.Context(), "homehub", spec, map[string]*AppSpec{"homehub": spec, "matter": other})
+	_, err := e.prepareLan(t.Context(), "homehub", spec, map[string]*AppSpec{"homehub": spec, "matter": other})
 	if err == nil || !strings.Contains(err.Error(), "which matter (adapters) already holds") {
 		t.Errorf("err = %v, want the address refused as taken", err)
 	}
 	elsewhere := lanSpec()
 	elsewhere.Processes[1].Lan.Address = "10.0.0.9"
-	err = e.prepareLan(t.Context(), "homehub", elsewhere, map[string]*AppSpec{"homehub": elsewhere})
+	_, err = e.prepareLan(t.Context(), "homehub", elsewhere, map[string]*AppSpec{"homehub": elsewhere})
 	if err == nil || !strings.Contains(err.Error(), "not on this server's network") {
 		t.Errorf("err = %v, want an address off the LAN refused", err)
 	}
 	e.LanSegment = func() (LanSegment, error) { return LanSegment{}, errors.New("this server has no default route") }
-	if err := e.prepareLan(t.Context(), "homehub", spec, map[string]*AppSpec{"homehub": spec}); err == nil || !strings.Contains(err.Error(), "can't find") {
+	if _, err := e.prepareLan(t.Context(), "homehub", spec, map[string]*AppSpec{"homehub": spec}); err == nil || !strings.Contains(err.Error(), "can't find") {
 		t.Errorf("err = %v, want the missing LAN reported", err)
 	}
 	// An app that asks for nothing is asked nothing.
-	if err := (&Engine{}).prepareLan(t.Context(), "plain", &AppSpec{}, nil); err != nil {
+	if _, err := (&Engine{}).prepareLan(t.Context(), "plain", &AppSpec{}, nil); err != nil {
 		t.Errorf("an app with no LAN use: %v", err)
 	}
 }

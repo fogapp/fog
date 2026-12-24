@@ -44,8 +44,9 @@ export function crumbsFor(pathname: string, search: string, opts: { basic: boole
   if (pathname === "/settings" || pathname.startsWith("/settings/")) {
     const [areaId = "", pageId = ""] = pathname.slice("/settings/".length).split("/");
     const area = settingsArea(areaId);
-    const page = area && settingsPage(areaId, pageId);
+    const page = area && (area.pages.length === 1 ? area.pages[0] : settingsPage(areaId, pageId));
     if (!area || !page) return [{ label: "Settings" }];
+    if (area.pages.length === 1) return [{ label: "Settings", to: paths.settings() }, { label: area.label }];
     return [
       { label: "Settings", to: paths.settings() },
       { label: area.label, to: paths.settings(area.id as SettingsTo) },

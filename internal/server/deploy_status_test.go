@@ -108,6 +108,13 @@ func TestLiveDeploysListsAppsInFlight(t *testing.T) {
 	}
 	if got := read(); len(got) != 1 || got[0].ElapsedMs <= 0 {
 		t.Fatalf("with a running deploy: got %+v", got)
+	} else if got[0].Queued {
+		t.Fatalf("a deploy at work reads as queued: %+v", got)
+	}
+	// A build waiting its turn is queued: the tray counts it, with no bar.
+	srv.engine.OpStage("web", apps.StageBuildQueued)
+	if got := read(); len(got) != 1 || !got[0].Queued {
+		t.Fatalf("waiting for a build turn: got %+v", got)
 	}
 	srv.engine.EndOp("web")
 	if got := read(); len(got) != 0 {

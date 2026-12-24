@@ -337,6 +337,10 @@ type route struct {
 	Auth     bool // gate behind Fog's session via forward_auth
 	LanOnly  bool // answer private addresses only, 403 the rest
 	Fog      bool // fogd's own route
+	// Redirect is the host this name sends a browser to, path and query
+	// kept: the base domain's own route, when an app is chosen for it
+	// (store.SettingRootApp). Nothing is proxied; Upstream is empty.
+	Redirect string
 }
 
 // collectRoutes gathers every route the Caddyfile serves. One app's bad
@@ -347,6 +351,38 @@ type route struct {
 // the issues sweep, reading the same state by the same rules, files each
 // one where the operator sees it.
 func (p *Proxy) collectRoutes(domain string) ([]route, error) {
+	return p.routesFor(domain, p.warn)
+}
+
+// RootRedirect says where the base domain sends people, as the proxy
+// would serve it now: the host it redirects to, or why it redirects
+// nowhere ("" for both when no app is chosen for it).
+func (p *Proxy) RootRedirect() (to, why string, err error) {
+	domain, _ := p.Store.GetSetting(store.SettingBaseDomain)
+	if domain == "" {
+		return "", "", nil
+	}
+	routes, err := p.routesFor(domain, func(msg string, args ...any) {
+		if strings.HasPrefix(msg, rootWarning) {
+			why = strings.TrimPrefix(msg, rootWarning)
+		}
+	})
+	if err != nil {
+		return "", "", err
+	}
+	for _, r := range routes {
+		if r.Redirect != "" && strings.EqualFold(r.Host, domain) {
+			return r.Redirect, "", nil
+		}
+	}
+	return "", why, nil
+}
+
+// rootWarning begins every log line saying why the base domain redirects
+// nowhere; RootRedirect hands the rest to the page.
+const rootWarning = "proxy: base domain: "
+
+func (p *Proxy) routesFor(domain string, warn func(string, ...any)) ([]route, error) {
 	routes := []route{{Host: "fog." + domain, Upstream: p.FogUpstream, Fog: true}}
 
 	list, err := apps.WithSpecs(p.Store)
@@ -368,7 +404,7 @@ func (p *Proxy) collectRoutes(domain string) ([]route, error) {
 				continue // just created, no revision yet — legitimately routeless
 			}
 			if err != nil {
-				p.warn("proxy: leaving an app out: its spec cannot be read", "app", a.Name, "err", err)
+				warn("proxy: leaving an app out: its spec cannot be read", "app", a.Name, "err", err)
 				continue
 			}
 			list[i].Spec = one
@@ -377,7 +413,7 @@ func (p *Proxy) collectRoutes(domain string) ([]route, error) {
 	}
 	conflicts := apps.RouteConflicts(claimants, domain)
 	for _, c := range conflicts {
-		p.warn("proxy: leaving a route out: "+c.Error(), "app", c.App, "host", c.Host)
+		warn("proxy: leaving a route out: "+c.Error(), "app", c.App, "host", c.Host)
 	}
 	for _, c := range claimants {
 		for _, r := range c.Spec.Routes {
@@ -386,7 +422,7 @@ func (p *Proxy) collectRoutes(domain string) ([]route, error) {
 				continue
 			}
 			if !apps.ValidRouteHost(host) || r.Port < 1 || r.Port > 65535 {
-				p.warn("proxy: leaving a route out: not a hostname and port", "app", c.Name, "host", host, "port", r.Port)
+				warn("proxy: leaving a route out: not a hostname and port", "app", c.Name, "host", host, "port", r.Port)
 				continue
 			}
 			if apps.LosesRoute(conflicts, c.ID, c.Name, r, domain) {
@@ -404,8 +440,48 @@ func (p *Proxy) collectRoutes(domain string) ([]route, error) {
 			})
 		}
 	}
+	if root := p.rootRoute(domain, claimants, routes, warn); root != nil {
+		routes = append(routes, *root)
+	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Host < routes[j].Host })
 	return routes, nil
+}
+
+// rootRoute is the base domain's own route: a redirect to the address of
+// the app the operator chose for it (store.SettingRootApp), or nil. The
+// app keeps its one address, <app>.<domain> or its route's own host, so
+// choosing another app for the domain later, or none, breaks no link,
+// sign-in or connection anyone holds to it.
+//
+// It goes to the app's first route, the one PublicURL names, as that
+// route is served: lanOnly carries over, so outside the house the bare
+// domain refuses as the app would. Left out, and logged, when the app is
+// gone, held, routeless or lost that route; and when an app's route
+// claims the domain itself, which is a real address and wins.
+func (p *Proxy) rootRoute(domain string, claimants []apps.RouteClaimant, routes []route, warn func(string, ...any)) *route {
+	name, _ := p.Store.GetSetting(store.SettingRootApp)
+	if name == "" {
+		return nil
+	}
+	for _, r := range routes {
+		if strings.EqualFold(r.Host, domain) {
+			warn(rootWarning+"it is "+r.App+"'s own address, so it isn't redirected", "root_app", name, "app", r.App)
+			return nil
+		}
+	}
+	first := ""
+	for _, c := range claimants {
+		if c.Name == name && len(c.Spec.Routes) > 0 {
+			first = apps.RouteHost(c.Name, c.Spec.Routes[0], domain)
+		}
+	}
+	for _, r := range routes {
+		if r.App == name && first != "" && strings.EqualFold(r.Host, first) {
+			return &route{App: name, Host: domain, Redirect: r.Host, LanOnly: r.LanOnly}
+		}
+	}
+	warn(rootWarning+name+" has no address fog serves: it has no route, is held for review, or its first route lost its name", "root_app", name)
+	return nil
 }
 
 func (p *Proxy) warn(msg string, args ...any) {
@@ -631,6 +707,18 @@ func servedBodyAs(r route, fogUp, indent, client, via string) string {
 	var b strings.Builder
 	line := func(depth int, format string, args ...any) {
 		b.WriteString(indent + strings.Repeat("\t", depth) + fmt.Sprintf(format, args...) + "\n")
+	}
+	if r.Redirect != "" {
+		// 302, never 301: a browser keeps a permanent redirect for good,
+		// and the operator may point the domain at another app tomorrow.
+		// The visitor arrived on https at Cloudflare when on the tunnel,
+		// whatever this socket's scheme; on the edge, the scheme they used.
+		scheme := "{scheme}"
+		if via == ViaTunnel {
+			scheme = "https"
+		}
+		line(0, "redir %s://%s{uri} 302", scheme, r.Redirect)
+		return b.String()
 	}
 	// On the tunnel socket the visitor is on https at Cloudflare, whatever
 	// the socket's own scheme.

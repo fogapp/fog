@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
 	"gitea.lan/matthew/fog/internal/apps"
@@ -285,6 +286,34 @@ func (m *Manager) RestoreStaged(appName string) bool {
 	return len(m.stagedMarkers(appName)) > 0
 }
 
+// stagedLookers bounds how many apps' volumes RestoresStaged looks in at once.
+const stagedLookers = 8
+
+// RestoresStaged is RestoreStaged for every app in list at once, for the
+// dashboard's status poll. Each app's spec comes from specs — the batch the
+// caller already read (apps.LatestSpecs: nil exactly where LatestSpec would
+// fail) — rather than two queries per app, and the apps are looked at side
+// by side: a Drive volume can sit on a NAS (Apps placed there, or the Large
+// app files), and one slow share should cost the poll one slow look, not one
+// per app. It answers from disk exactly as RestoreStaged does.
+func (m *Manager) RestoresStaged(list []store.App, specs map[int64]*apps.AppSpec) map[string]bool {
+	staged := make([]bool, len(list))
+	var g errgroup.Group
+	g.SetLimit(stagedLookers)
+	for i, a := range list {
+		g.Go(func() error {
+			staged[i] = len(m.stagedMarkersIn(a.Name, specs[a.ID])) > 0
+			return nil
+		})
+	}
+	g.Wait()
+	out := make(map[string]bool, len(list))
+	for i, a := range list {
+		out[a.Name] = staged[i]
+	}
+	return out
+}
+
 // stagedMarkers finds the staging directories holding an arming marker
 // across the app's own volumes. The staging convention puts it in the first
 // own volume, but cancel must clear whatever is actually armed — including a
@@ -297,6 +326,20 @@ func (m *Manager) RestoreStaged(appName string) bool {
 // skipped, never followed, so one app's planted link can neither show
 // another app's restore as its own nor get it disarmed.
 func (m *Manager) stagedMarkers(appName string) []volumeLoc {
+	var spec *apps.AppSpec
+	if m.Store != nil {
+		if app, err := m.Store.AppByName(appName); err == nil {
+			if s, err := apps.LatestSpec(m.Store, app.ID); err == nil {
+				spec = s
+			}
+		}
+	}
+	return m.stagedMarkersIn(appName, spec)
+}
+
+// stagedMarkersIn is stagedMarkers with the app's newest spec in hand; nil
+// (no spec to be had) looks under the data dir only.
+func (m *Manager) stagedMarkersIn(appName string, spec *apps.AppSpec) []volumeLoc {
 	var hits []volumeLoc
 	seen := map[string]bool{}
 	add := func(vol volumeLoc) {
@@ -322,15 +365,7 @@ func (m *Manager) stagedMarkers(appName string) []volumeLoc {
 			}
 		}
 	}
-	if m.Store == nil {
-		return hits
-	}
-	app, err := m.Store.AppByName(appName)
-	if err != nil {
-		return hits
-	}
-	spec, err := apps.LatestSpec(m.Store, app.ID)
-	if err != nil {
+	if spec == nil {
 		return hits
 	}
 	for _, v := range spec.AllVolumes() {

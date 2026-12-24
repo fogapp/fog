@@ -35,6 +35,7 @@ import {
   type SystemStatus,
   type ConnectivityStatus,
   type DnsView,
+  type RootApp,
   type TunnelStatus,
   type VpnStatus,
 } from "./api";
@@ -190,6 +191,11 @@ export const reachQuery = queryOptions({
 // The domain page's status read (typed where it is read, in Domain.tsx);
 // the reach section refreshes it after a change.
 export const domainStatusKey = ["domain-status"] as const;
+
+export const rootAppQuery = queryOptions({
+  queryKey: ["domain-root-app"],
+  queryFn: () => get<RootApp>("/api/domain/root-app"),
+});
 
 export const disksQuery = queryOptions({
   queryKey: ["disks"],

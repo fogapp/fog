@@ -656,8 +656,8 @@ func BuildReview(app string, s *AppSpec, dataDirs ...string) Review {
 		}
 	}
 	for _, u := range s.LanUses() {
-		r.Lan = append(r.Lan, u.Service+" at "+u.Address)
-		r.Warnings = append(r.Warnings, fmt.Sprintf("%s joins your home network at %s — it can see and talk to every device on it", u.Service, u.Address))
+		r.Lan = append(r.Lan, u.Service+" "+u.Where())
+		r.Warnings = append(r.Warnings, fmt.Sprintf("%s joins your home network %s — it can see and talk to every device on it", u.Service, u.Where()))
 	}
 	for _, u := range s.DeviceUses() {
 		r.Devices = append(r.Devices, u.Service+": "+u.Device.Path)

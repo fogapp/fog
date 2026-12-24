@@ -28,6 +28,6 @@ function AppUpdatesBadge() {
 // and the sidebar ask the same question.
 export function SettingsBadge({ to }: { to: string }) {
   if (to === "storage/backups") return <StaleBackupsBadge />;
-  if (to === "server/updates") return <AppUpdatesBadge />;
+  if (to === "updates/updates") return <AppUpdatesBadge />;
   return null;
 }

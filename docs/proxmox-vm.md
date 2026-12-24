@@ -28,9 +28,11 @@ In the Proxmox web UI, open the node → **Shell**, and paste:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-vm.sh)"
 ```
 
-You get a menu: **default settings** (VM at the next free id, `fog`, 4 cores,
-8 GB RAM, 64 GB disk, DHCP) or **advanced**, which asks for every value. Then
-it downloads the Debian image (once — later runs reuse it), creates the VM,
+You get one menu, showing what it will create: a VM at the next free id called
+`fog`, with 4 cores, 8 GB RAM, a 64 GB disk and DHCP. A node with fewer than 4
+cores gives all it has, and one with less than 16 GB of memory gives half.
+**Default** creates it with no more questions; **advanced** asks for every
+value. Then it downloads the Debian image (once — later runs reuse it), creates the VM,
 watches the install inside it, and prints the dashboard URL.
 
 Nothing outside the new VM is touched, apart from the cached image in
@@ -40,9 +42,14 @@ discard.
 
 ## Parameters
 
-Every value has a flag and an environment variable. With a terminal you're
-asked; without one the defaults and environment are used. `--help` prints
-this table.
+Every value has a flag and an environment variable. Flags go on the end of the
+same line, after a `--`; with `--yes` nothing is asked:
+
+```sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-vm.sh)" -- --ram 4096 --disk 128 --yes
+```
+
+`--help` prints this table.
 
 | Flag | Env var | Default |
 |---|---|---|
@@ -50,11 +57,11 @@ this table.
 | `--hostname NAME` | `FOG_HOSTNAME` | `fog` — also `http://<name>.local` |
 | `--root-password PW` | `FOG_ROOT_PASSWORD` | none; root can't log in on the console |
 | `--disk GB` | `FOG_DISK` | `64` |
-| `--cores N` | `FOG_CORES` | `4` |
-| `--ram MB` | `FOG_RAM` | `8192` |
+| `--cores N` | `FOG_CORES` | `4`, or all of a smaller node's |
+| `--ram MB` | `FOG_RAM` | `8192`, or half of a node with under 16 GB |
 | `--cpu TYPE` | `FOG_CPU` | `host` |
-| `--storage NAME` | `FOG_STORAGE` | asked, or the only `images` storage |
-| `--iso-storage NAME` | `FOG_ISO_STORAGE` | asked, or the only `iso` storage |
+| `--storage NAME` | `FOG_STORAGE` | `local-lvm`, `local-zfs` or `local`, whichever first has room; else the `images` storage with the most free |
+| `--iso-storage NAME` | `FOG_ISO_STORAGE` | `local`, else the `iso` storage with the most free |
 | `--image-url URL` | `FOG_IMAGE_URL` | Debian 13 `generic` amd64 cloud image |
 | `--no-onboot` | `FOG_ONBOOT=0` | starts at boot |
 | `--tags A;B` | `FOG_TAGS` | `fog` |

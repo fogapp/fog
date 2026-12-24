@@ -7,24 +7,29 @@ package janitor
 // the disk, shared by every builder fog made, and a builder whose app is
 // gone goes with its network.
 //
-// The budget is shared by need, not split evenly. Most builders hold far
-// less than an even share (a Go app's is a few hundred MB), and an even
-// split stranded what they left: with sixteen builders on a 200GB disk each
-// was cut to 2.9GB, just under what a Rails build with a Node stage and its
-// cache mounts holds, so every sweep took layers its next build ran again.
-// Each builder is measured first; one under its share keeps what it has and
-// isn't touched, and what it leaves goes to the ones that hold more.
+// The budget goes to the apps built most recently. A cache is only worth its
+// disk to the app that is about to build again, so when they don't all fit,
+// the builder idle the longest loses its cache first, and the ones in use
+// keep the whole of theirs.
+//
+// A builder is stopped between builds, and buildx neither sizes nor prunes a
+// stopped one. So the size is taken when it is free to take: right after a
+// build, while the builder still runs and the deploy holds the app's lock
+// (TrimBuilder). It is kept in a setting, and since only a build makes a
+// cache grow, it holds until the next one. The pass over all of them
+// (pruneBuilders) then boots only a builder it must cut, or has no size for.
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
-	"gitea.lan/matthew/fog/internal/apps"
 	"gitea.lan/matthew/fog/internal/build"
 	"gitea.lan/matthew/fog/internal/fsx"
 )
@@ -48,11 +53,9 @@ import (
 // layers the next build needed.
 const minBuildCacheBudget int64 = 5 << 30
 
-// builderFloor is the least one builder is cut to, however many share the
-// budget: below it a rebuild loses its base layers and dependency caches,
-// and each build pays the whole download again. With many large builders
-// the floor wins and the total goes over the budget — slower builds would
-// cost more than the disk.
+// builderFloor is what the builder built last keeps even when the budget is
+// smaller: below it a rebuild loses its base layers and dependency caches,
+// and each build pays the whole download again.
 const builderFloor int64 = 1 << 30
 
 // builderCeiling is the most one builder keeps, however large the disk and
@@ -68,35 +71,113 @@ func cacheBudget(size, free, held int64) int64 {
 }
 
 // unmeasured is the usage of a builder whose cache couldn't be sized: it is
-// counted as holding the ceiling, and pruned to whatever share that earns.
+// counted as holding the ceiling.
 const unmeasured int64 = -1
+
+// builderTimeout bounds the work on one builder, so that one that hangs
+// costs its own turn and not everyone's after it.
+const builderTimeout = 2 * time.Minute
+
+// buildersKey is the setting the builders' sizes are kept in.
+const buildersKey = "janitor_builders"
+
+// failingKey is the setting that holds since when every pass over the
+// builders has failed in part, RFC3339; empty when the last one didn't.
+const failingKey = "janitor_builders_failing"
+
+// BuildersFailing is since when no pass over the builders has gone through
+// whole, zero when the last one did.
+func (j *Janitor) BuildersFailing() time.Time {
+	raw, _ := j.Store.GetSetting(failingKey)
+	t, _ := time.Parse(time.RFC3339, raw)
+	return t
+}
+
+// passed keeps whether a pass over the builders went through whole.
+func (j *Janitor) passed(ok bool) {
+	since := j.BuildersFailing()
+	val := ""
+	switch {
+	case ok == since.IsZero():
+		return // no change
+	case !ok:
+		val = j.clock().UTC().Format(time.RFC3339)
+	}
+	if err := j.Store.SetSetting(failingKey, val); err != nil {
+		j.Log.Warn("saving how the builders' pass went", "err", err)
+	}
+}
+
+// builderRecord is what is known of one app's builder between builds.
+type builderRecord struct {
+	// Bytes is what its cache held when last sized, after a build or a cut.
+	Bytes int64 `json:"bytes"`
+	// BuiltAt is when it last built, RFC3339.
+	BuiltAt string `json:"builtAt"`
+}
+
+func (r builderRecord) built() time.Time {
+	t, _ := time.Parse(time.RFC3339, r.BuiltAt)
+	return t
+}
+
+// builderRecords is every builder's record, by app.
+func (j *Janitor) builderRecords() map[string]builderRecord {
+	j.recordsMu.Lock()
+	defer j.recordsMu.Unlock()
+	return j.readRecords()
+}
+
+func (j *Janitor) readRecords() map[string]builderRecord {
+	out := map[string]builderRecord{}
+	if raw, err := j.Store.GetSetting(buildersKey); err == nil && raw != "" {
+		json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+// updateRecords changes the records under their lock: a build finishing and
+// the pass over all the builders both write them.
+func (j *Janitor) updateRecords(change func(map[string]builderRecord)) {
+	j.recordsMu.Lock()
+	defer j.recordsMu.Unlock()
+	recs := j.readRecords()
+	change(recs)
+	raw, _ := json.Marshal(recs)
+	if err := j.Store.SetSetting(buildersKey, string(raw)); err != nil {
+		j.Log.Warn("saving the builders' sizes", "err", err)
+	}
+}
 
 // builderShares divides budget between builders by what each holds (used,
 // in bytes, unmeasured for one that couldn't be sized), answering each
-// one's cap in the same order. The smallest are served first: a builder
-// holding less than an even split of what is left keeps exactly that, and
-// the rest of its split passes to the ones after it. So the builders that
-// hold the most divide what the small ones leave, evenly, between the
-// floor and the ceiling.
+// one's cap in the same order. They are given newest build first, and each
+// keeps all it holds, up to the ceiling, until the budget runs out: the
+// ones idle the longest are left with what remains, or nothing. The first
+// keeps the floor whatever the budget.
+//
+// When they don't all fit, the cut goes a tenth below the budget, so the
+// next build's few hundred megabytes don't have another builder booted and
+// cut again.
 func builderShares(budget int64, used []int64) []int64 {
-	want := func(i int) int64 {
-		if used[i] == unmeasured {
-			return builderCeiling
-		}
-		return min(used[i], builderCeiling)
-	}
-	order := make([]int, len(used))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool { return want(order[a]) < want(order[b]) })
 	out := make([]int64, len(used))
-	left := budget
-	for n, i := range order {
-		even := max(left/int64(len(order)-n), builderFloor)
-		// Cut, if it holds more, to the even split: never under the floor,
-		// and never over the ceiling, which want already keeps to.
-		out[i] = min(want(i), even)
+	var total int64
+	for i, n := range used {
+		out[i] = min(n, builderCeiling)
+		if n == unmeasured {
+			out[i] = builderCeiling
+		}
+		total += out[i]
+	}
+	if total <= budget {
+		return out
+	}
+	left := budget - budget/10
+	for i, want := range out {
+		out[i] = min(want, left)
+		if i == 0 {
+			out[i] = min(want, max(left, builderFloor))
+		}
 		left = max(left-out[i], 0)
 	}
 	return out
@@ -129,28 +210,29 @@ func sizeArg(b int64) string { return fmt.Sprintf("%dMB", b>>20) }
 
 // fogBuilders names every builder fog made: what buildx lists, and what the
 // builders' labelled networks say, so a builder whose container is gone but
-// whose network stayed is still found and removed with its app.
-func (j *Janitor) fogBuilders(ctx context.Context) []string {
+// whose network stayed is still found and removed with its app. ok is false
+// when buildx didn't answer.
+func (j *Janitor) fogBuilders(ctx context.Context) (names []string, ok bool) {
 	seen := map[string]bool{}
-	var out []string
 	add := func(lines string) {
 		for _, name := range strings.Fields(lines) {
 			name = strings.TrimSuffix(name, "*") // buildx marks the current builder
 			if strings.HasPrefix(name, build.BuilderPrefix) && !seen[name] {
 				seen[name] = true
-				out = append(out, name)
+				names = append(names, name)
 			}
 		}
 	}
 	if s, err := j.docker(ctx, "buildx", "ls", "--format", "{{.Name}}"); err == nil {
 		add(s)
+		ok = true
 	} else {
 		j.Log.Warn("listing builders", "err", err)
 	}
 	if s, err := j.docker(ctx, "network", "ls", "--filter", "label="+build.BuilderLabel, "--format", "{{.Name}}"); err == nil {
 		add(s)
 	}
-	return out
+	return names, ok
 }
 
 // duTotalRE finds the total in buildx du's listing: "Total:  2.646GB".
@@ -175,17 +257,57 @@ func duTotal(out string) (int64, bool) {
 	return int64(n * math.Pow(base, exp)), true
 }
 
-// pruneBuilders holds the builders to one budget between them, shared by
-// what each holds (builderShares), and removes the builders of apps that
-// are gone or no longer built from git (the app delete removes its builder,
-// but one that failed, or predates that, would otherwise sit there with its
-// cache for good).
-func (j *Janitor) pruneBuilders(ctx context.Context, specs map[string]*apps.AppSpec) {
-	var keep []string
-	for _, name := range j.fogBuilders(ctx) {
+// TrimBuilder sizes app's builder after a build, cutting it to the ceiling
+// if it holds more, and has the pass over all the builders run soon. The
+// caller holds the app's lock and the builder is running (build.Builder.Trim).
+func (j *Janitor) TrimBuilder(ctx context.Context, app string) {
+	name := build.BuilderName(app)
+	n := j.builderUsage(ctx, name)
+	if n > builderCeiling {
+		n = j.cutBuilder(ctx, name, builderCeiling)
+	}
+	builtAt := j.clock().UTC().Format(time.RFC3339)
+	j.updateRecords(func(recs map[string]builderRecord) {
+		recs[app] = builderRecord{Bytes: n, BuiltAt: builtAt}
+	})
+	select {
+	case j.buildersKick() <- struct{}{}:
+	default: // one is already due
+	}
+}
+
+func (j *Janitor) buildersKick() chan struct{} {
+	j.kickOnce.Do(func() { j.kick = make(chan struct{}, 1) })
+	return j.kick
+}
+
+// pruneBuilders holds the builders to one budget between them, newest build
+// first (builderShares), and removes the builders of apps that are gone or
+// no longer built from git (the app delete removes its builder, but one that
+// failed, or predates that, would otherwise sit there with its cache for
+// good). How it went is kept (BuildersFailing), unless fog is stopping.
+func (j *Janitor) pruneBuilders(ctx context.Context) {
+	ok := j.pruneBuildersOnce(ctx)
+	if ctx.Err() == nil {
+		j.passed(ok)
+	}
+}
+
+// pruneBuildersOnce is the pass, answering whether all of it was done.
+func (j *Janitor) pruneBuildersOnce(ctx context.Context) bool {
+	// Listed before the apps are read: an app made in between then has a
+	// builder this pass hasn't seen, not one that looks like nobody's.
+	names, ok := j.fogBuilders(ctx)
+	list, specs, err := j.live()
+	if err != nil {
+		j.Log.Warn("listing apps", "err", err)
+		return false
+	}
+	var keep []string // app names
+	for _, name := range names {
 		app := strings.TrimPrefix(name, build.BuilderPrefix)
 		if spec, live := specs[app]; live && spec.Source.Type == "git" {
-			keep = append(keep, name)
+			keep = append(keep, app)
 			continue
 		}
 		j.docker(ctx, "buildx", "rm", "--force", name)
@@ -193,69 +315,162 @@ func (j *Janitor) pruneBuilders(ctx context.Context, specs map[string]*apps.AppS
 			j.Log.Info("removed the builder of an app that is gone", "builder", name)
 		}
 	}
-	locked := func(name string, fn func()) {
-		if j.AppLock != nil {
-			j.AppLock(strings.TrimPrefix(name, build.BuilderPrefix), func() error { fn(); return nil })
-		} else {
-			fn()
-		}
-	}
 
-	// What each holds: the apps' builders, then the default one (what a
-	// build runs on when an app's own can't be had), last in used.
-	used := make([]int64, len(keep)+1)
-	for i, name := range keep {
-		locked(name, func() { used[i] = j.builderUsage(ctx, name) })
+	// One with no size yet (made by an older fog, or whose size couldn't be
+	// read) is booted to take it. Its last deploy stands in for its last
+	// build.
+	recs := j.builderRecords()
+	ids := map[string]int64{}
+	for _, a := range list {
+		ids[a.Name] = a.ID
 	}
-	used[len(keep)] = unmeasured
-	if out, err := j.docker(ctx, "buildx", "du"); err == nil {
-		if n, ok := duTotal(out); ok {
-			used[len(keep)] = n
+	for _, app := range keep {
+		if r, ok := recs[app]; ok && r.Bytes != unmeasured {
+			continue
+		}
+		builtAt := recs[app].BuiltAt
+		if builtAt == "" {
+			if d, err := j.Store.ListDeploySummaries(ids[app], 1, 1); err == nil && len(d) > 0 {
+				builtAt = d[0].StartedAt
+			}
+		}
+		if !j.onBuilder(ctx, app, recs[app], func(ctx context.Context, name string) int64 {
+			return j.builderUsage(ctx, name)
+		}, builtAt) {
+			ok = false
 		}
 	}
+	recs = j.builderRecords()
+	j.updateRecords(func(all map[string]builderRecord) {
+		for app := range all {
+			if _, live := specs[app]; !live {
+				delete(all, app)
+			}
+		}
+	})
+
+	sort.SliceStable(keep, func(a, b int) bool { return recs[keep[a]].built().After(recs[keep[b]].built()) })
+	used := make([]int64, len(keep)+1)
 	// What they hold between them, counting what can't be sized as
 	// nothing: overstating it could only grow the budget past the disk.
 	var held int64
-	for _, n := range used {
-		held += max(n, 0)
+	for i, app := range keep {
+		used[i] = unmeasured
+		if r, ok := recs[app]; ok {
+			used[i] = r.Bytes
+		}
+		held += max(used[i], 0)
 	}
+	// The default builder (what a build runs on when an app's own can't be
+	// had) comes after them all.
+	last := len(keep)
+	used[last] = j.defaultUsage(ctx)
+	held += max(used[last], 0)
 	shares := builderShares(j.buildCacheBudget(ctx, held), used)
 
-	// One within its share is left alone: there is nothing to cut, and a
-	// prune to a cap it is already under could only take what it needs.
-	// Docker 29 renamed --keep-storage to --max-used-space; try new, then
-	// old.
-	if d := len(keep); used[d] == unmeasured || used[d] > shares[d] {
-		share := sizeArg(shares[d])
-		if _, err := j.docker(ctx, "builder", "prune", "-f", "--all", "--max-used-space", share); err != nil {
-			if _, err2 := j.docker(ctx, "builder", "prune", "-f", "--all", "--keep-storage", share); err2 != nil {
-				j.Log.Warn("builder prune", "err", err, "fallbackErr", err2)
-			}
-		}
-	}
-	for i, name := range keep {
+	for i, app := range keep {
 		if used[i] != unmeasured && used[i] <= shares[i] {
 			continue
 		}
-		locked(name, func() { j.pruneBuilder(ctx, name, sizeArg(shares[i])) })
+		if !j.onBuilder(ctx, app, recs[app], func(ctx context.Context, name string) int64 {
+			n := j.cutBuilder(ctx, name, shares[i])
+			j.Log.Info("cut a builder's cache", "builder", name, "from", used[i], "to", n)
+			return n
+		}, recs[app].BuiltAt) {
+			ok = false
+		}
 	}
+	if used[last] == unmeasured || used[last] > shares[last] {
+		ok = j.cutDefault(ctx, shares[last]) && ok
+	}
+	return ok
+}
+
+// defaultUsage sizes the default builder's cache.
+func (j *Janitor) defaultUsage(ctx context.Context) int64 {
+	ctx, cancel := context.WithTimeout(ctx, builderTimeout)
+	defer cancel()
+	if out, err := j.docker(ctx, "buildx", "du"); err == nil {
+		if n, ok := duTotal(out); ok {
+			return n
+		}
+	}
+	return unmeasured
+}
+
+// cutDefault cuts the default builder's cache down to share. Docker 29
+// renamed --keep-storage to --max-used-space; try new, then old.
+func (j *Janitor) cutDefault(ctx context.Context, share int64) bool {
+	ctx, cancel := context.WithTimeout(ctx, builderTimeout)
+	defer cancel()
+	if _, err := j.docker(ctx, "builder", "prune", "-f", "--all", "--max-used-space", sizeArg(share)); err != nil {
+		if _, err2 := j.docker(ctx, "builder", "prune", "-f", "--all", "--keep-storage", sizeArg(share)); err2 != nil {
+			j.Log.Warn("builder prune", "err", err, "fallbackErr", err2)
+			return false
+		}
+	}
+	return true
 }
 
 // runningRE finds a running node in buildx inspect's description.
 var runningRE = regexp.MustCompile(`(?m)^Status:\s+running\s*$`)
 
-// builderUsage sizes one app's builder's cache: 0 for one with no container
-// (it holds nothing), unmeasured when buildx can't say. Like a prune, du
-// boots a stopped builder, so one that was stopped is stopped again after.
-// The caller holds the app's lock (AppLock).
+// onBuilder runs work on app's builder and records the size it answers,
+// with builtAt. It holds the app's lock, so no build starts on the builder
+// meanwhile, and boots the builder for it: buildx answers for a stopped one
+// only with an error. One that was stopped is stopped again after, for the
+// janitor must not leave a builder container running for every git app.
+//
+// The lock can be a whole deploy in coming. If the builder built something
+// since was read, what was decided from it is stale and nothing is done; the
+// pass that build asked for decides again. It answers false when the work
+// could not be done.
+func (j *Janitor) onBuilder(ctx context.Context, app string, was builderRecord, work func(ctx context.Context, name string) int64, builtAt string) bool {
+	name := build.BuilderName(app)
+	ok := true
+	do := func() error {
+		if j.builderRecords()[app] != was {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, builderTimeout)
+		defer cancel()
+		var n int64 // no builder any more holds nothing
+		if inspect, err := j.docker(ctx, "buildx", "inspect", name); err == nil {
+			if !runningRE.MatchString(inspect) {
+				defer func() {
+					// Also when the work ran out of time.
+					ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+					defer cancel()
+					if _, err := j.docker(ctx, "buildx", "stop", name); err != nil {
+						j.Log.Warn("stopping a builder", "builder", name, "err", err)
+						ok = false
+					}
+				}()
+				if _, err := j.docker(ctx, "buildx", "inspect", "--bootstrap", name); err != nil {
+					j.Log.Warn("starting a builder", "builder", name, "err", err)
+					ok = false
+					return nil
+				}
+			}
+			n = work(ctx, name)
+			ok = n != unmeasured
+		}
+		j.updateRecords(func(recs map[string]builderRecord) {
+			recs[app] = builderRecord{Bytes: n, BuiltAt: builtAt}
+		})
+		return nil
+	}
+	if j.AppLock != nil {
+		j.AppLock(app, do)
+	} else {
+		do()
+	}
+	return ok
+}
+
+// builderUsage sizes a running builder's cache, unmeasured when buildx
+// can't say.
 func (j *Janitor) builderUsage(ctx context.Context, name string) int64 {
-	inspect, err := j.docker(ctx, "buildx", "inspect", name)
-	if err != nil {
-		return 0
-	}
-	if !runningRE.MatchString(inspect) {
-		defer j.docker(ctx, "buildx", "stop", name)
-	}
 	out, err := j.docker(ctx, "buildx", "du", "--builder", name)
 	if err != nil {
 		j.Log.Warn("sizing a builder's cache", "builder", name, "err", err)
@@ -269,25 +484,16 @@ func (j *Janitor) builderUsage(ctx context.Context, name string) int64 {
 	return n
 }
 
-// pruneBuilder cuts one app's builder down to share. buildx boots a stopped
-// builder to prune it, so one that was stopped is stopped again after: the
-// janitor must not leave a builder container running for every git app.
-// The caller holds the app's lock (AppLock), so no build starts on the
-// builder between the inspect and that stop.
-func (j *Janitor) pruneBuilder(ctx context.Context, name, share string) {
-	inspect, err := j.docker(ctx, "buildx", "inspect", name)
-	if err != nil {
-		return // no builder container any more: no cache to prune
-	}
-	wasRunning := runningRE.MatchString(inspect)
+// cutBuilder cuts a running builder's cache down to share, answering what
+// it then holds.
+func (j *Janitor) cutBuilder(ctx context.Context, name string, share int64) int64 {
 	// buildx's own prune takes the same pair of flags as docker builder
 	// prune, renamed at the same point.
-	if _, err := j.docker(ctx, "buildx", "prune", "--builder", name, "-f", "--all", "--max-used-space", share); err != nil {
-		if _, err2 := j.docker(ctx, "buildx", "prune", "--builder", name, "-f", "--all", "--keep-storage", share); err2 != nil {
+	if _, err := j.docker(ctx, "buildx", "prune", "--builder", name, "-f", "--all", "--max-used-space", sizeArg(share)); err != nil {
+		if _, err2 := j.docker(ctx, "buildx", "prune", "--builder", name, "-f", "--all", "--keep-storage", sizeArg(share)); err2 != nil {
 			j.Log.Warn("builder prune", "builder", name, "err", err, "fallbackErr", err2)
+			return unmeasured
 		}
 	}
-	if !wasRunning {
-		j.docker(ctx, "buildx", "stop", name)
-	}
+	return j.builderUsage(ctx, name)
 }

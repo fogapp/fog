@@ -431,10 +431,22 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 	// address, and leaves by it: discovery libraries send a multicast
 	// query or a broadcast out of whichever interface holds the default
 	// route, and it has to be the LAN's.
-	lanAttach := func(networks map[string]any, lan *LanAccess) {
-		if lan != nil {
-			networks["lan"] = map[string]any{"ipv4_address": lan.Address, "gw_priority": 1}
+	// A leased place (Lease) is at the address the deploy leased, under the
+	// MAC the router gave it to.
+	lanAttach := func(networks map[string]any, service string, lan *LanAccess) error {
+		if lan == nil {
+			return nil
 		}
+		if !lan.Lease {
+			networks["lan"] = map[string]any{"ipv4_address": lan.Address, "gw_priority": 1}
+			return nil
+		}
+		l, ok := nets.lanLeases[service]
+		if !ok {
+			return rulesError{fmt.Errorf("%s (%s) joins the household LAN at an address leased from the router, and this deploy has none", name, service)}
+		}
+		networks["lan"] = map[string]any{"ipv4_address": l.Address, "mac_address": l.MAC, "gw_priority": 1}
+		return nil
 	}
 	// With its default route on the LAN, such a service no longer reaches
 	// the host by Docker's bridge gateway, and a macvlan never reaches its
@@ -523,7 +535,9 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		w["command"] = p.Command
 		// Workers don't serve routes; drop the DNS alias to keep it unambiguous.
 		pn := attach(nil)
-		lanAttach(pn, p.Lan)
+		if err := lanAttach(pn, p.Name, p.Lan); err != nil {
+			return err
+		}
 		w["networks"] = pn
 		if p.Lan != nil {
 			w["extra_hosts"] = lanHosts()
@@ -574,7 +588,9 @@ func (m *Materializer) RenderWith(name string, spec *AppSpec, env map[string]str
 		if a.ShmSize != "" {
 			s["shm_size"] = a.ShmSize
 		}
-		lanAttach(s["networks"].(map[string]any), a.Lan)
+		if err := lanAttach(s["networks"].(map[string]any), a.Name, a.Lan); err != nil {
+			return err
+		}
 		if err := addDevices(s, a.Name, a.Devices); err != nil {
 			return err
 		}

@@ -129,7 +129,16 @@ type Status struct {
 	ConfirmedAt time.Time `json:"confirmedAt,omitzero"`
 	LastAction  string    `json:"lastAction,omitempty" ts:"\"created\" | \"updated\" | \"ok\""`
 	LastError   string    `json:"lastError,omitempty"`
-	Failing     bool      `json:"failing"` // the streak has crossed the notice threshold
+	// RootRecordIP is what the base domain's own record was last confirmed
+	// to hold, while an app is chosen for the domain (store.SettingRootApp);
+	// RootRecordError says why it could not be. Fog keeps that record only
+	// while an app is chosen, and leaves it alone after.
+	RootRecordIP    string `json:"rootRecordIp,omitempty"`
+	RootRecordError string `json:"rootRecordError,omitempty"`
+	// RootRecordTunnel: the domain's record is a Cloudflare Tunnel's, so
+	// fog leaves it to the tunnel (cloudflare.EnsureRootAddress).
+	RootRecordTunnel bool `json:"rootRecordTunnel,omitempty"`
+	Failing          bool `json:"failing"` // the streak has crossed the notice threshold
 	// NAT is "none" (this box holds the public address), "nat" (one
 	// router between us and the internet), "cgnat" (the ISP NATs too —
 	// forwarding cannot work), or "unknown".
@@ -202,7 +211,11 @@ type Keeper struct {
 	// rewrites rather than trusting a stale match.
 	confirmed       string
 	confirmedTarget Target
-	lastPatrol      time.Time
+	// confirmedRoot is the address the base domain's own record was last
+	// known to hold ("" when it isn't kept), so choosing an app for the
+	// domain is not skipped by the "nothing changed" shortcut.
+	confirmedRoot string
+	lastPatrol    time.Time
 	// mapped remembers a live mapping so a switch back to lan releases
 	// it, together with the network it was made on: a mapping is only as
 	// good as the router that holds it and the address it points at, so a
@@ -471,10 +484,16 @@ func (k *Keeper) reconcile(ctx context.Context, force, patrol bool) string {
 		// A switch: the record's last known content is for the other
 		// address family, so it can't be trusted to match.
 		k.confirmed = ""
+		k.confirmedRoot = ""
 		k.confirmedTarget = target
 	}
 	if domain == "" {
 		return ""
+	}
+	rootApp, _ := k.Store.GetSetting(store.SettingRootApp)
+	if rootApp == "" {
+		k.confirmedRoot = ""
+		k.update(func(st *Status) { st.RootRecordIP, st.RootRecordError, st.RootRecordTunnel = "", "", false })
 	}
 	cf, err := k.CloudflareClient()
 	if err != nil {
@@ -514,7 +533,7 @@ func (k *Keeper) reconcile(ctx context.Context, force, patrol bool) string {
 	k.setRetrying(false)
 	k.update(func(st *Status) { st.DesiredIP = desired })
 
-	if desired == k.confirmed && !thorough {
+	if desired == k.confirmed && !thorough && (rootApp == "" || desired == k.confirmedRoot) {
 		if target == TargetWAN {
 			if portMap {
 				k.ensureMapping(ctx, lanIP, false)
@@ -539,6 +558,9 @@ func (k *Keeper) reconcile(ctx context.Context, force, patrol bool) string {
 		return ""
 	}
 	k.noteSuccess(domain)
+	if rootApp != "" {
+		k.ensureRoot(cctx, cf, zone.ID, domain, desired, ttl)
+	}
 	k.update(func(st *Status) {
 		st.RecordIP = desired
 		st.ConfirmedAt = k.now()
@@ -569,6 +591,31 @@ func (k *Keeper) reconcile(ctx context.Context, force, patrol bool) string {
 		})
 	}
 	return desired
+}
+
+// ensureRoot points the base domain's own name where the wildcard points,
+// while an app is chosen for it: the wildcard covers every name under the
+// domain but not the domain itself. A failure here is the bare domain's
+// alone — the wildcard, and every app's own address, are fine — so it is
+// recorded and retried next pass rather than counted as the keeper failing.
+func (k *Keeper) ensureRoot(ctx context.Context, cf *cloudflare.Client, zoneID, domain, ip string, ttl int) {
+	action, err := cf.EnsureRootAddress(ctx, zoneID, domain, ip, ttl)
+	if err != nil {
+		k.Log.Warn("dns reconcile: ensuring the base domain's record", "domain", domain, "err", err)
+		k.confirmedRoot = ""
+		k.update(func(st *Status) { st.RootRecordIP, st.RootRecordError, st.RootRecordTunnel = "", err.Error(), false })
+		return
+	}
+	k.confirmedRoot = ip
+	if action == cloudflare.ActionTunnel {
+		k.update(func(st *Status) { st.RootRecordIP, st.RootRecordError, st.RootRecordTunnel = "", "", true })
+		return
+	}
+	k.update(func(st *Status) { st.RootRecordIP, st.RootRecordError, st.RootRecordTunnel = ip, "", false })
+	if action != "ok" {
+		k.Log.Info("dns reconcile: base domain re-pointed", "record", domain, "ip", ip, "action", action)
+		k.Store.Audit("system", "domain.dns.reconcile", domain+" → "+ip, "root")
+	}
 }
 
 // checkHairpin runs the from-inside self-test. A failed test is retried

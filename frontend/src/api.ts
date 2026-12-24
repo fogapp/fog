@@ -16,6 +16,7 @@ import type {
   FileNode,
   Fit,
   GitInfo,
+  HomeNetworkState,
   Issue,
   Job,
   MetricSample,
@@ -255,6 +256,9 @@ export interface AppDetail {
   // A manifest was applied to it from outside, with the fog command or
   // another client of /admin/v1: by which token, and when.
   declared?: { by: string; at: string };
+  // The app's fog.yaml says one of its processes does more on the home
+  // network: the switch that gives it a place there.
+  homeNetwork?: HomeNetworkState;
 }
 
 // GET /api/capacity: the machine, the apps on it, and how each catalog
@@ -317,6 +321,6 @@ export interface DependenciesStatus {
   proxy: ContainerFactsT;
 }
 
-// ---- fleet views (Settings › Storage › Backups, Settings › Server › Updates) ----
+// ---- fleet views (Settings › Storage › Backups, Settings › Updates) ----
 
 // ---- feedback (the header's bug button; Inbox › Feedback) ----

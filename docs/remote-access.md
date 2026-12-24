@@ -29,6 +29,36 @@ browser sees.
 Toggling the switch saves the target and runs one reconcile immediately;
 the response the page shows is the state that reconcile produced.
 
+## The domain itself
+
+`*.<domain>` covers every name under the domain but not `<domain>` itself,
+which answers nothing of its own until the operator picks an app for it
+on the Domain & HTTPS page ("<domain> opens"). Then `<domain>` sends
+people on to that app's own address with a 302 that keeps the path and
+query: `https://<domain>/x?y` goes to `https://<app>.<domain>/x?y`.
+
+It is a redirect, not a second address. An app keeps exactly one origin
+(`{{fqdn}}`, its sign-in client, its passkeys, its sessions, the URL its
+connections hold), so pointing the domain at another app, or at none,
+breaks nothing anyone saved. A 302 rather than a 301 for the same reason:
+browsers keep a permanent redirect for good.
+
+- **Where it goes:** the app's first route, the one its public URL names,
+  as fog serves it. A LAN-only route makes the domain LAN-only too.
+- **When it goes nowhere:** the app was deleted (which also clears the
+  choice), is held for review, has no route, or lost that route's name.
+  The page says which.
+- **An app's own route on `<domain>`** (`host: <domain>`) is a real
+  address, and it wins: the domain can't be redirected past it.
+- **DNS:** while an app is chosen, the keeper keeps an A record on
+  `<domain>` beside the wildcard, with the same address and TTL. Clearing
+  the choice leaves that record in place, because it may be the
+  operator's. Home DNS already answers `<domain>`.
+- **Through a Cloudflare Tunnel:** the tunnel's public hostname for
+  `<domain>` is a proxied CNAME on the same name. Cloudflare refuses to
+  add it over fog's A record, so delete that record first. After that the
+  keeper sees the tunnel's CNAME and leaves it alone (`rootRecordTunnel`).
+
 ## The keeper (`internal/dnssync`)
 
 One loop keeps the record honest for both targets. Every five minutes it
@@ -188,6 +218,7 @@ What each tab checks without asking anyone:
 | `dns_target` | `lan` (default when empty), `wan` |
 | `port_map` | empty (ask the router, default), `off` |
 | `reach_beacon_token` | minted on first use |
+| `root_app` | the app `<domain>` redirects to; empty for none |
 | `reach_beacon_seen` | JSON of the last beacon visit, with the public address it was proof for |
 
 | Call | Does |
@@ -199,6 +230,8 @@ What each tab checks without asking anyone:
 | `GET /api/away` | the beacon URL and the last sighting on each road |
 | `GET /api/tunnel` | the connector's state, its own account of connections and hostnames (`live`), and when a tunnel visitor last arrived |
 | `POST /api/tunnel/test` | asks for every tunnel hostname from the internet's side; returns what came back for each |
+| `GET /api/domain/root-app` | the app `<domain>` opens, where it redirects now (or why not), the apps it could open, and the domain's own record |
+| `PUT /api/domain/root-app {app}` | choose the app (`""` for none); applies the proxy, kicks the keeper, returns the new state |
 | `GET /api/domain/status` | now carries `dnsTarget` and `desiredIp`; `wildcardRecord` is judged against the desired address |
 
 ## Not done

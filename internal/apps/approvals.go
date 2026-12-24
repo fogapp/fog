@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -86,7 +87,7 @@ func (e *Engine) requiredApprovals(name string, spec *AppSpec) []store.Approval 
 	}
 	// What the services ask for, not what the spec says of itself.
 	for _, u := range spec.LanUses() {
-		out = append(out, store.Approval{Kind: ApproveLan, Value: u.Address})
+		out = append(out, store.Approval{Kind: ApproveLan, Value: u.Ack()})
 	}
 	for _, u := range spec.DeviceUses() {
 		out = append(out, store.Approval{Kind: ApproveDevice, Value: u.Device.Path})
@@ -116,7 +117,11 @@ func (e *Engine) checkApprovals(app *store.App, spec *AppSpec) error {
 		case ApproveRaw:
 			missing = append(missing, "raw sockets")
 		case ApproveLan:
-			missing = append(missing, "the household LAN at "+a.Value)
+			if _, err := netip.ParseAddr(a.Value); err == nil {
+				missing = append(missing, "the household LAN at "+a.Value)
+			} else {
+				missing = append(missing, "the household LAN for "+a.Value)
+			}
 		case ApproveDevice:
 			missing = append(missing, "the device "+a.Value)
 		}

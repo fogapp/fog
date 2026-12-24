@@ -518,6 +518,53 @@ func TestIntegrationConsent(t *testing.T) {
 	}
 }
 
+// Setting the credential can wait behind a deploy of the consumer (which
+// holds its lock): the person isn't kept waiting for it. They land on the
+// tab with ?connecting=, the state is already spent, and fog finishes in
+// the background.
+func TestIntegrationConsentFinishesOffTheRequest(t *testing.T) {
+	t.Parallel()
+
+	f := newIntegrationFixture(t)
+	f.s.integrationReturnWait = 0 // as if the consumer's lock were held
+	f.s.store.SetSetting(store.SettingBaseDomain, "home.test")
+	withSpec(t, f.s, f.newtabID, apps.AppSpec{
+		Source: apps.Source{Type: "image", Image: "newtab"},
+		Wants:  []apps.Want{{Offer: "glass/read"}},
+	})
+	w := do(t, f.h, "POST", "/api/apps/newtab/integrations", `{"provider":"glass","deploy":true}`,
+		withCookie(f.cookie), withOrigin("http://example.com"))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("ask: %d %s", w.Code, w.Body)
+	}
+	ret := strings.TrimPrefix(f.provider.returnTo, "http://example.com")
+	back := func() string {
+		t.Helper()
+		w := do(t, f.h, "GET", ret+"&result=approved", "", withCookie(f.cookie))
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("return: %d %s", w.Code, w.Body)
+		}
+		return w.Header().Get("Location")
+	}
+
+	if loc := back(); loc != "/apps/newtab/integrations?connecting=glass" {
+		t.Fatalf("approved lands on %q", loc)
+	}
+	if loc := back(); loc != "/apps" {
+		t.Fatalf("a reload while it is set lands on %q", loc)
+	}
+	f.s.bgWG.Wait()
+	if f.provider.claimed != 1 {
+		t.Fatalf("claimed %d times", f.provider.claimed)
+	}
+	if v, _ := f.s.secrets().Get(f.newtabID, "GLASS_READ_TOKEN"); v != "glass_read" {
+		t.Fatalf("vault: %q", v)
+	}
+	if c := f.list(t).Connected; len(c) != 1 || c[0].State != integrations.StateConnected || c[0].Problem != "" {
+		t.Fatalf("connected: %+v", c)
+	}
+}
+
 // Without a domain the provider has no page anyone can open: refused, and
 // the request revoked.
 func TestIntegrationConsentNeedsDomain(t *testing.T) {

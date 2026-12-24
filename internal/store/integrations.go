@@ -93,6 +93,25 @@ func (s *Store) IntegrationByReturnDigest(digest string) (*Integration, error) {
 		IntegrationPending, digest))
 }
 
+// SpendIntegrationReturn uses up a pending connection's return state, so
+// only one return acts on it: it answers false when the state was already
+// spent (a reload of the return address, or two at once). The connection
+// stays pending until it is marked connected or forgotten.
+func (s *Store) SpendIntegrationReturn(id int64, digest string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE app_integrations SET return_digest = '' WHERE id = ? AND state = ? AND return_digest = ? AND return_digest != ''`,
+		id, IntegrationPending, digest)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// IntegrationByID answers one connection.
+func (s *Store) IntegrationByID(id int64) (*Integration, error) {
+	return ptr(queryOne(s.db, scanIntegration, `SELECT `+integrationCols+` FROM app_integrations WHERE id = ?`, id))
+}
+
 // MarkIntegrationConnected records that fog claimed a pending connection's
 // credential and set it under env and secrets.
 func (s *Store) MarkIntegrationConnected(id int64, env, secrets []string) error {

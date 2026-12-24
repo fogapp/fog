@@ -288,6 +288,9 @@ func (e *Engine) bringUp(ctx context.Context, app *store.App, restart bool) erro
 	}
 	lctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
+	// Taken before the up: what exits from here on was running under this
+	// fogd, and is the exit supervisor's to start again.
+	began := time.Now().UnixNano()
 	if err := execx.Step(lctx, lifecycleTimeout, "start", e.Mat.ComposeCmd(lctx, app.Name, "up", "-d", "--no-build", "--pull", "never")); err != nil {
 		e.rulesRefused.Store(app.Name, err.Error())
 		return err
@@ -300,6 +303,7 @@ func (e *Engine) bringUp(ctx context.Context, app *store.App, restart bool) erro
 	e.rulesRefused.Delete(app.Name)
 	e.waiting.Delete(app.Name)
 	e.recordContainers(ctx, app.Name, e.deployedImage(app, spec), spec)
+	e.upSince.Store(app.Name, began)
 	return e.rewire(ctx, app.Name, spec, "start", nil)
 }
 

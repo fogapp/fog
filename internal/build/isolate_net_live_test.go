@@ -83,7 +83,7 @@ func TestLiveBuildersCannotReachEachOther(t *testing.T) {
 
 	// The victim's builder, made now; then the attacker's build, which
 	// replaces its old builder first.
-	if err := ensureBuilder(ctx, victim, filepath.Join(t.TempDir(), "buildkitd.toml")); err != nil {
+	if err := ensureBuilder(ctx, victim, filepath.Join(t.TempDir(), "buildkitd.toml"), ""); err != nil {
 		t.Fatal(err)
 	}
 	victimIP := ip("buildx_buildkit_" + BuilderName(victim) + "0")
@@ -100,7 +100,7 @@ func TestLiveBuildersCannotReachEachOther(t *testing.T) {
 			t.Errorf("the attacker's build reached %s:\n%s", target, got)
 		}
 	}
-	if out, _ := docker("buildx", "inspect", BuilderName(attacker)); !builderCurrent(out, BuilderName(attacker)) {
+	if out, _ := docker("buildx", "inspect", BuilderName(attacker)); !builderCurrent(out, BuilderName(attacker), "") {
 		t.Errorf("the old builder wasn't replaced:\n%s", out)
 	}
 	if out, _ := docker("inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", "buildx_buildkit_"+BuilderName(attacker)+"0"); strings.TrimSpace(out) != BuilderName(attacker) {

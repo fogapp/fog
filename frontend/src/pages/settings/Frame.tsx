@@ -1,8 +1,9 @@
 // The Settings frame. An area (Storage) is a short list of pages (Disks &
-// shares, Drive, Backups…): the list stands at the left of the page, the
-// page fills the rest, and only one subject is ever on screen. Below the
-// lg breakpoint the list becomes the pill strip every other page uses for
-// peer views.
+// shares, Drive, Backups…), and the list is in the sidebar, under the
+// area's own row (components/Sidebar.tsx's SettingsNav), with every other
+// area beside it. Where the sidebar can't show it — a phone, where it is a
+// sheet, or folded to icons — the list is the pill strip every other page
+// uses for peer views, across the top of the page.
 //
 // Every page opens the same way — SettingsPage: its name, one line on what
 // it is for, its status, the actions that belong to the whole page — so
@@ -10,45 +11,29 @@
 // page instead of each one deciding where.
 
 import { createContext, useContext, useEffect, type ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import PageHeader from "../../components/PageHeader";
-import { SettingsBadge } from "../../components/SettingsBadges";
 import { TabNav } from "../../components/Tabs";
+import { useSidebar } from "../../fog-ui/ui/sidebar";
 import { paths } from "../../lib/paths";
-import type { SettingsArea, SettingsPageDef, SettingsTo } from "../../lib/settings";
+import { settingsPageTo, type SettingsArea, type SettingsPageDef } from "../../lib/settings";
 
 const Here = createContext<{ area: SettingsArea; page: SettingsPageDef } | null>(null);
 
-const itemClass = ({ isActive }: { isActive: boolean }) =>
-  `flex h-8 items-center gap-2 rounded-md px-3 text-sm transition-colors ${
-    isActive ? "bg-accent/10 font-medium text-accent" : "text-ink-muted hover:bg-hover hover:text-ink"
-  }`;
-
 export function SettingsFrame({ area, page, children }: { area: SettingsArea; page: SettingsPageDef; children: ReactNode }) {
   useHashLanding();
-  const to = (p: SettingsPageDef) => paths.settings(`${area.id}/${p.id}` as SettingsTo);
+  const { isMobile, state } = useSidebar();
+  const strip = (isMobile || state === "collapsed") && area.pages.length > 1;
+  const to = (p: SettingsPageDef) => paths.settings(settingsPageTo(area, p));
   return (
     <Here.Provider value={{ area, page }}>
-      <div className="flex gap-10">
-        <nav aria-label={`${area.label} settings`} className="sticky top-20 hidden w-48 shrink-0 self-start lg:block">
-          <p className="group-label px-3 pb-2">{area.label}</p>
-          <ul className="space-y-0.5">
-            {area.pages.map((p) => (
-              <li key={p.id}>
-                <NavLink to={to(p)} className={itemClass}>
-                  <span className="min-w-0 flex-1 truncate">{p.label}</span>
-                  <SettingsBadge to={`${area.id}/${p.id}`} />
-                </NavLink>
-              </li>
-            ))}
-          </ul>
-        </nav>
-        <div className="min-w-0 max-w-4xl flex-1">
-          <div className="mb-6 lg:hidden">
+      <div className="min-w-0 max-w-4xl">
+        {strip && (
+          <div className="mb-6">
             <TabNav label={`${area.label} settings`} items={area.pages.map((p) => ({ id: p.id, label: p.label, to: to(p) }))} />
           </div>
-          {children}
-        </div>
+        )}
+        {children}
       </div>
     </Here.Provider>
   );

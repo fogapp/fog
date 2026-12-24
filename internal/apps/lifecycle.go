@@ -122,6 +122,9 @@ func (e *Engine) Delete(ctx context.Context, name string, deleteData bool, actor
 	if _, err := execx.Run(e.Mat.ComposeCmd(dctx, name, "down")); err != nil {
 		e.Log.Warn("compose down during delete", "app", name, "err", err)
 	}
+	// Its addresses on the home network go back to the router before the
+	// records of them cascade away.
+	e.releaseLeases(app.ID, name, nil)
 	e.RemoveAppNetworks(dctx, name)
 	// fog's names for the images it last ran (rerender.go).
 	for _, p := range e.readRecord(name).Images {
@@ -180,6 +183,13 @@ func (e *Engine) Delete(ctx context.Context, name string, deleteData bool, actor
 	}
 	if err := e.Store.DeleteApp(app.ID); err != nil {
 		return err
+	}
+	// The domain no longer leads to it: a later app of the same name must
+	// be chosen for the domain again, not inherit it.
+	if root, _ := e.Store.GetSetting(store.SettingRootApp); root == name {
+		if err := e.Store.SetSetting(store.SettingRootApp, ""); err != nil {
+			e.Log.Warn("clearing the base domain's app", "app", name, "err", err)
+		}
 	}
 	// After the row is gone, so Drive no longer counts the folder as one
 	// this app mounts — the guard that refuses to trash a mounted folder is

@@ -6,9 +6,12 @@
 #
 # It creates an unprivileged Debian 13 container with nesting+keyctl, installs
 # Docker and fogd inside it, and leaves Fog's setup waiting on
-# :8080. With a terminal it asks (default settings / advanced); without one it
-# takes every value from the FOG_* environment variables below. Run it again
-# with a different --ctid to build a second server.
+# :8080. With a terminal it asks once (default settings / advanced); without
+# one it takes every value from the FOG_* environment variables below. Run it
+# again with a different --hostname to build a second server. Flags go after
+# the pasted line, behind a --:
+#
+#   bash -c "$(curl -fsSL …/proxmox-lxc.sh)" -- --ram 4096 --yes
 #
 #   ./proxmox-lxc.sh --help            every parameter, its flag and env var
 #   ./proxmox-lxc.sh --dry-run         print the pct command and stop
@@ -67,10 +70,10 @@ CTID="${FOG_CTID:-}"                        # default: cluster's next free id
 CT_HOSTNAME="${FOG_HOSTNAME:-fog}"          # also the .local name
 CT_PASSWORD="${FOG_ROOT_PASSWORD:-}"        # empty: no root password, use `pct enter`
 DISK="${FOG_DISK:-64}"                      # GB — apps, images, backups live here
-CORES="${FOG_CORES:-4}"
-RAM="${FOG_RAM:-8192}"                      # MB
+CORES="${FOG_CORES:-}"                      # default: 4, or all of a smaller node's
+RAM="${FOG_RAM:-}"                          # MB; default: 8192, or half of a smaller node's
 SWAP="${FOG_SWAP:-512}"                     # MB
-STORAGE="${FOG_STORAGE:-}"                  # rootfs storage; asked/auto-picked
+STORAGE="${FOG_STORAGE:-}"                  # rootfs storage; default: a local one with room
 TEMPLATE_STORAGE="${FOG_TEMPLATE_STORAGE:-}"
 TEMPLATE="${FOG_TEMPLATE:-}"                # full vztmpl name, else newest debian-13
 UNPRIVILEGED="${FOG_UNPRIVILEGED:-1}"
@@ -112,7 +115,7 @@ usage() {
   cat <<EOF
 ${VERSION_NOTE} — create a Fog LXC on this Proxmox VE node.
 
-  bash -c "\$(curl -fsSL <wherever you host proxmox-lxc.sh>)"
+  bash -c "\$(curl -fsSL https://raw.githubusercontent.com/fogapp/fog/main/proxmox-lxc.sh)" -- [flags]
 
 Every parameter has a flag and an environment variable; anything not given is
 asked for (with a terminal) or defaulted (without one).
@@ -122,11 +125,11 @@ asked for (with a terminal) or defaulted (without one).
   --hostname NAME           FOG_HOSTNAME           fog
   --root-password PW        FOG_ROOT_PASSWORD      (none — use 'pct enter')
   --disk GB                 FOG_DISK               64
-  --cores N                 FOG_CORES              4
-  --ram MB                  FOG_RAM                8192
+  --cores N                 FOG_CORES              4, or all of a smaller node's
+  --ram MB                  FOG_RAM                8192, or half of a smaller node's
   --swap MB                 FOG_SWAP               512
-  --storage NAME            FOG_STORAGE            asked / only rootdir storage
-  --template-storage NAME   FOG_TEMPLATE_STORAGE   first vztmpl storage
+  --storage NAME            FOG_STORAGE            local-lvm, local-zfs or local with room
+  --template-storage NAME   FOG_TEMPLATE_STORAGE   local, or another vztmpl storage
   --template NAME           FOG_TEMPLATE           newest debian-13-standard
   --privileged              FOG_UNPRIVILEGED=0     unprivileged
   --no-onboot               FOG_ONBOOT=0           start at boot
@@ -607,10 +610,16 @@ storages_for() {
   pvesm status -content "$1" 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}'
 }
 
+storage_free() {  # <storage> → whole GB free on it
+  pvesm status -storage "$1" 2>/dev/null | awk 'NR==2 {printf "%d", $6/1048576}' || true
+}
+
 # Sets PICKED. Like optval, it deliberately isn't a subshell: a die() in
 # $(...) would surface as an "error at line N" instead of its own message.
-pick_storage() {  # <content> <prompt> <preselected>
-  local content=$1 prompt=$2 chosen=$3 list menu=() s
+# A name that was given is checked; otherwise the conventional local storages
+# come first, then whichever has the most free, among those with room.
+pick_storage() {  # <content> <GB needed> <given>
+  local content=$1 need=$2 chosen=$3 list s free most=-1
   list=$(storages_for "$content")
   [ -n "$list" ] || die "no active storage on this node accepts '$content' content."
   if [ -n "$chosen" ]; then
@@ -618,20 +627,28 @@ pick_storage() {  # <content> <prompt> <preselected>
       die "storage '$chosen' is not active or doesn't accept '$content' content. Available: $(printf '%s' "$list" | tr '\n' ' ')"
     PICKED="$chosen"; return
   fi
-  if [ "$(printf '%s\n' "$list" | wc -l)" -eq 1 ]; then PICKED="$list"; return; fi
-  if [ "$INTERACTIVE" = 1 ]; then
-    while read -r s; do
-      menu+=("$s" "$(pvesm status -storage "$s" | awk 'NR>1 {printf "%s, %.0f GB free", $2, $6/1048576}')")
-    done <<< "$list"
-    PICKED=$(whiptail --backtitle "fog" --title "$prompt" --menu "$prompt" 16 70 6 \
-      "${menu[@]}" 3>&1 1>&2 2>&3) || die "cancelled."
-    return
-  fi
-  # No terminal: prefer the conventional local ones, else the first listed.
   for s in local-lvm local-zfs local; do
-    printf '%s\n' "$list" | grep -qx -- "$s" && { PICKED="$s"; return; }
+    printf '%s\n' "$list" | grep -qx -- "$s" || continue
+    free=$(storage_free "$s")
+    if [ "${free:-0}" -ge "$need" ]; then PICKED="$s"; return; fi
   done
-  PICKED=$(printf '%s\n' "$list" | head -1)
+  while read -r s; do
+    free=$(storage_free "$s"); free=${free:-0}
+    if [ "$free" -gt "$most" ]; then most=$free; PICKED="$s"; fi
+  done <<< "$list"
+}
+
+# The advanced dialog's question, when there is more than one answer.
+ask_storage() {  # <content> <prompt> <preselected>
+  local content=$1 prompt=$2 list menu=() s
+  PICKED=$3
+  list=$(storages_for "$content")
+  [ "$(printf '%s\n' "$list" | wc -l)" -gt 1 ] || return 0
+  while read -r s; do
+    menu+=("$s" "$(pvesm status -storage "$s" | awk 'NR>1 {printf "%s, %.0f GB free", $2, $6/1048576}')")
+  done <<< "$list"
+  PICKED=$(whiptail --backtitle "fog" --title "$prompt" --default-item "$PICKED" --menu "$prompt" 16 70 6 \
+    "${menu[@]}" 3>&1 1>&2 2>&3) || die "cancelled."
 }
 
 # ------------------------------------------------------------ the wizard ---
@@ -653,14 +670,37 @@ ask() {  # <varname> <prompt> [default]
 [ -n "$CTID" ] || CTID=$(next_ctid)
 [ -n "$FOG_TZ" ] || FOG_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)
 
+# Sizes nobody chose are fitted to the node. A container shares the node's
+# memory instead of reserving its own, but one allowed all of a small node's
+# can still leave Proxmox itself without any.
+NODE_CORES=$(nproc 2>/dev/null || echo 0)
+NODE_RAM=$(awk '$1=="MemTotal:" {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || true)
+NODE_RAM=${NODE_RAM:-0}
+if [ -z "$CORES" ]; then
+  CORES=4
+  if [ "$NODE_CORES" -gt 0 ] && [ "$NODE_CORES" -lt 4 ]; then CORES=$NODE_CORES; fi
+fi
+if [ -z "$RAM" ]; then
+  RAM=8192
+  # A "16 GB" machine reports a little less, and still gets the full 8.
+  if [ "$NODE_RAM" -gt 0 ] && [ "$NODE_RAM" -lt 15000 ]; then
+    RAM=$((NODE_RAM / 2 / 512 * 512))
+    [ "$RAM" -ge 2048 ] || RAM=2048
+  fi
+fi
+printf '%s' "$DISK" | grep -Eq '^[0-9]+$' || die "disk size must be a whole number of GB."
+pick_storage rootdir "$DISK" "$STORAGE"; STORAGE="$PICKED"
+
+CONFIRMED=0
 if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
   choice=$(whiptail --backtitle "fog" --title "Fog on Proxmox" --menu \
-    "A new Fog server as an LXC container on this node." 14 70 3 \
-    "default"  "CT $CTID · $CT_HOSTNAME · $CORES cores · $RAM MB · $DISK GB · $IPV4" \
+    "A new Fog server as an LXC container on this node:\n\n  container $CTID, called $CT_HOSTNAME\n  $CORES cores, $RAM MB of memory\n  $DISK GB disk on $STORAGE\n  network $IPV4 on $BRIDGE" 18 70 3 \
+    "default"  "Create it with these settings" \
     "advanced" "Choose every setting" \
     "cancel"   "Change nothing" 3>&1 1>&2 2>&3) || die "cancelled."
   case "$choice" in
     cancel) msg "nothing was created."; exit 0 ;;
+    default) CONFIRMED=1 ;;
     advanced)
       ask CTID        "Container ID"                              "$CTID"
       ask CT_HOSTNAME "Hostname (also http://<name>.local)"       "$CT_HOSTNAME"
@@ -668,7 +708,7 @@ if [ "$INTERACTIVE" = 1 ] && [ "$ASSUME_YES" != 1 ]; then
       ask CORES       "CPU cores"                                 "$CORES"
       ask RAM         "Memory in MB"                              "$RAM"
       ask SWAP        "Swap in MB"                                "$SWAP"
-      pick_storage rootdir "Storage for the container" "$STORAGE"; STORAGE="$PICKED"
+      ask_storage rootdir "Storage for the container" "$STORAGE"; STORAGE="$PICKED"
       ask BRIDGE      "Network bridge"                            "$BRIDGE"
       ask IPV4        "IPv4: 'dhcp' or a static address like 192.168.1.50/24" "$IPV4"
       case "$IPV4" in dhcp) ;; *) ask GATEWAY "Gateway" "$GATEWAY" ;; esac
@@ -703,7 +743,7 @@ printf '%s' "$CTID" | grep -Eq '^[0-9]{3,}$' || die "container id must be a numb
 printf '%s' "$CT_HOSTNAME" | grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$' || \
   die "hostname '$CT_HOSTNAME' isn't a valid DNS label."
 printf '%s' "$DISK"  | grep -Eq '^[0-9]+$' || die "disk size must be a whole number of GB."
-printf '%s' "$CORES" | grep -Eq '^[0-9]+$' || die "cores must be a number."
+printf '%s' "$CORES" | grep -Eq '^[1-9][0-9]*$' || die "cores must be a number of 1 or more."
 printf '%s' "$RAM"   | grep -Eq '^[0-9]+$' || die "memory must be a number of MB."
 printf '%s' "$SWAP"  | grep -Eq '^[0-9]+$' || die "swap must be a number of MB."
 printf '%s' "$FOG_PORT" | grep -Eq '^[0-9]{2,5}$' && [ "$FOG_PORT" -le 65535 ] || die "port must be a number from 10 to 65535."
@@ -726,6 +766,13 @@ printf '%s' "$BRIDGE" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "bridge '$BRIDGE' is
   || die "timezone '$FOG_TZ' isn't a zone name like Europe/London."
 [ "$DISK" -ge 8 ]   || die "8 GB is the floor for the root disk; Docker images alone outgrow less."
 [ "$RAM"  -ge 1024 ] || die "1024 MB is the floor for memory."
+# Neither of these stops a container, as it would a VM: Proxmox gives one with
+# more cores than the node has all of them, and its memory is a limit, not a
+# reservation. So they are said, not refused.
+[ "$NODE_CORES" -eq 0 ] || [ "$CORES" -le "$NODE_CORES" ] || \
+  warn "this node has $NODE_CORES cores; a container given $CORES uses all of them, and no more."
+[ "$NODE_RAM" -eq 0 ] || [ "$RAM" -lt "$NODE_RAM" ] || \
+  warn "this node has $NODE_RAM MB of memory in all; a container allowed $RAM MB can use it up and take the node down with it."
 [ "$RAM"  -ge 2048 ] || warn "$RAM MB is tight once apps run; 8192 is comfortable."
 [ "$DISK" -ge 16 ]  || warn "$DISK GB fills quickly once images and backups accumulate."
 
@@ -758,8 +805,10 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   die "bridge '$BRIDGE' doesn't exist on this node."
 fi
 
-pick_storage rootdir "Storage for the container" "$STORAGE"; STORAGE="$PICKED"
-pick_storage vztmpl "Storage for the container template" "$TEMPLATE_STORAGE"; TEMPLATE_STORAGE="$PICKED"
+pick_storage rootdir "$DISK" "$STORAGE"; STORAGE="$PICKED"
+FREE=$(storage_free "$STORAGE")
+[ "${FREE:-0}" -ge "$DISK" ] || warn "$STORAGE has ${FREE:-0} GB free, less than the $DISK GB disk can grow to."
+pick_storage vztmpl 1 "$TEMPLATE_STORAGE"; TEMPLATE_STORAGE="$PICKED"
 
 # Docker's overlay2 driver can't stack on a ZFS or Ceph-backed container root
 # in an unprivileged namespace; fuse-overlayfs is the working substitute and
@@ -922,7 +971,7 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-if [ "$ASSUME_YES" != 1 ]; then
+if [ "$ASSUME_YES" != 1 ] && [ "$CONFIRMED" != 1 ]; then
   if [ "$INTERACTIVE" = 1 ]; then
     whiptail --backtitle "fog" --title "Create it?" --yesno \
       "Create container $CTID on $STORAGE and install Fog into it?" 9 70 || { msg "nothing was created."; exit 0; }

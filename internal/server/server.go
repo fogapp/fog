@@ -172,6 +172,10 @@ type Server struct {
 	bgWG     sync.WaitGroup
 	bgMu     sync.Mutex
 	bgClosed bool
+	// integrationReturnWait is how long a person coming back from approving
+	// a connection waits for it to be set before landing on the tab with
+	// ?connecting= (handleIntegrationReturn). Zero doesn't wait.
+	integrationReturnWait time.Duration
 
 	// Notices to apps: federation directory changes (peers_notify.go) and
 	// Files changes (files_notify.go).
@@ -339,6 +343,7 @@ func New(cfg config.Config, st *store.Store, deps Deps, log *slog.Logger) *Serve
 		startedAt:     time.Now(),
 	}
 	srv.bgCtx, srv.bgCancel = context.WithCancel(context.Background())
+	srv.integrationReturnWait = 5 * time.Second
 	srv.diskSizer.docker = srv.dockerDiskUsage
 	srv.flareProc.Notify = srv.notify
 	if deps.PGWatch != nil {
@@ -771,6 +776,7 @@ func (s *Server) Handler() http.Handler {
 	admin("GET /api/apps/{name}/deploys/{id}", s.handleAppDeploy)
 	admin("POST /api/apps/{name}/rollback", s.handleAppRollback)
 	admin("POST /api/apps/{name}/update-policy", s.handleAppUpdatePolicy)
+	admin("POST /api/apps/{name}/home-network", s.handleAppHomeNetwork)
 	admin("GET /api/system/recovery-kit", s.handleRecoveryKit)
 	// Offsite: the locker in the cloud (offsite_handlers.go).
 	admin("GET /api/offsite/presets", s.handleOffsitePresets)
@@ -926,6 +932,8 @@ func (s *Server) Handler() http.Handler {
 	admin("POST /api/domain/dns", s.handleDomainDNS)
 	admin("POST /api/domain/apply", s.handleDomainApply)
 	admin("POST /api/domain/verify", s.handleDomainVerify)
+	admin("GET /api/domain/root-app", s.handleRootAppGet)
+	admin("PUT /api/domain/root-app", s.handleRootAppPut)
 	// Where DNS points (LAN or the public address), the router's port
 	// mapping, and the proof-from-outside beacon.
 	admin("GET /api/domain/reach", s.handleReachStatus)
